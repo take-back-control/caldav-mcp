@@ -9,6 +9,18 @@ Tags from `v0.3.0` are signed. `v0.2.0`, `v0.2.1` and `v0.2.2` are annotated and
 until now. They are not re-cut, because forcing a ref an image already points at
 makes it briefly ambiguous which image it names.
 
+## Unreleased
+
+### Added
+
+- `dav-share`, an owner-run command (not an MCP tool) that grants, verifies or
+  revokes one named delegate's `read` or `read-write` access to exactly one
+  calendar or address book over WebDAV ACL. Dry run by default; refuses broad,
+  group, unconfirmable and non-owner grants and any collection already shared
+  with someone else; verifies the read-back and removes a grant that does not
+  read back as asked. Not built into the container image. Procedure,
+  prerequisites and rollback: `docs/sharing.md`.
+
 ## 0.3.0 - 2026-09-06
 
 ### Added

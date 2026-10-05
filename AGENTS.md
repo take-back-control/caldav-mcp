@@ -567,3 +567,17 @@ cargo test --all-features --locked
 
   Both are the repair carrying a defect of the family it repaired, which is why
   that question is asked of the diff and not of the code it fixes.
+- **Stalwart's `ACL` method replaces the collection's whole ACE list, and its
+  read-back cannot reproduce what it replaces.** `handle_acl_request` stores
+  exactly the ACEs in the body, so a grant is read-modify-write. The read-back
+  renders rights through `current_user_privilege_set`, which has no spelling
+  for several JMAP rights (`ModifyItemsOwn`, `SchedulingInvite`, ...), so
+  re-sending what was read can change another grantee's access with a 200.
+  `dav-share` therefore refuses any collection carrying a grantee other than
+  the one named. Two more traps in the same handler: an ACE principal resolves
+  only as `/dav/pal/<e-mail>/` or `/dav/pal/_<id>/` (a login name has no `@`
+  and `account_id_from_email` finds nothing), yet the read-back names it
+  `/dav/pal/<login name>/`, so a grant is checked against a different string
+  from the one sent; and the `_<id>` form skips every lookup, so it is refused
+  rather than trusted. Read at `v0.16.19` on 2026-10-05; see
+  `docs/sharing.md`.

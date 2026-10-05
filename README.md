@@ -137,6 +137,10 @@ hosts may use `http://`.
 - Logs and traces contain pseudonymous identity/resource hashes, tool names,
   outcomes and latency. They never contain access tokens or calendar content.
 
+- Sharing a calendar or address book with a delegate is an owner-run
+  operation, not an MCP tool: see [docs/sharing.md](docs/sharing.md) and
+  `cargo run --release --bin dav-share -- --help`.
+
 See [examples/docker-compose.yml](examples/docker-compose.yml) and
 [examples/kubernetes.yaml](examples/kubernetes.yaml) for deployment starting
 points.
