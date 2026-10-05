@@ -20,6 +20,11 @@ that deployment's identity provider; it is not a public calendar service.
 - `update_event`
 - `delete_event`
 - `free_busy`
+- `share_collection` (owner only; see [docs/sharing.md](docs/sharing.md))
+
+`list_calendars` includes calendars shared with the caller, each with `owner`,
+`rights` and `shared`. `create_event` on a shared calendar can invite on the
+owner's behalf (`on_behalf_of`); see [docs/sharing.md](docs/sharing.md).
 
 Offset-free date-times default to `Asia/Singapore`. RFC 3339 offsets are
 preserved as instants and rendered as UTC. All-day end dates are exclusive.

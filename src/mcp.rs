@@ -19,9 +19,11 @@ use crate::audit::{self, outcome};
 use crate::auth::AccessToken;
 use crate::caldav_client::{
     BusyInterval, CaldavClient, CaldavError, Calendar, Event, EventPatch, NewEvent, RecurrenceDate,
+    ShareOutcome,
 };
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
 use crate::rate_limit::{Category, Limiter};
+use crate::sharing::Rights;
 
 const DEFAULT_TIMEZONE: &str = "Asia/Singapore";
 
@@ -51,6 +53,38 @@ impl CaldavMcpService {
             rate_limiter,
             tool_router: Self::caldav_router(),
         }
+    }
+
+    /// Who organizes an event with attendees. On the caller's own calendar it
+    /// is the caller. On a calendar shared with them it is the owner, marked
+    /// SENT-BY the caller, unless they ask to organize as themselves; the
+    /// owner's address cannot be discovered over DAV on this server, so it is
+    /// an explicit input rather than a guess.
+    async fn choose_organizer(
+        &self,
+        token: &str,
+        calendar_href: &str,
+        has_attendees: bool,
+        caller_email: Option<String>,
+        on_behalf_of: Option<String>,
+        organizer_as_self: bool,
+    ) -> Result<(Option<String>, Option<String>), ErrorData> {
+        if !has_attendees {
+            if on_behalf_of.is_some() || organizer_as_self {
+                return Err(ErrorData::invalid_params(
+                    "on_behalf_of and organizer_as_self apply only to an event with attendees",
+                    None,
+                ));
+            }
+            return Ok((caller_email, None));
+        }
+        let own = self
+            .caldav
+            .is_own_calendar(token, calendar_href)
+            .await
+            .map_err(map_caldav_err)?;
+        pick_organizer(own, caller_email, on_behalf_of, organizer_as_self)
+            .map_err(|message| ErrorData::invalid_params(message, None))
     }
 
     fn rate_limit_check(
@@ -137,9 +171,49 @@ fn map_caldav_err(error: CaldavError) -> ErrorData {
         | CaldavError::InvalidInput(_)
         | CaldavError::NotFound
         | CaldavError::Conflict
-        | CaldavError::SchedulingRefused(_) => ErrorData::invalid_params(error.to_string(), None),
+        | CaldavError::SchedulingRefused(_)
+        | CaldavError::ShareRefused(_)
+        | CaldavError::ShareMismatch(_) => ErrorData::invalid_params(error.to_string(), None),
         other => ErrorData::internal_error(other.to_string(), None),
     }
+}
+
+/// `(organizer, sent_by)` for an event with attendees. `own` is whether the
+/// calendar lies under the caller's principal.
+fn pick_organizer(
+    own: bool,
+    caller_email: Option<String>,
+    on_behalf_of: Option<String>,
+    organizer_as_self: bool,
+) -> Result<(Option<String>, Option<String>), String> {
+    match (own, on_behalf_of, organizer_as_self) {
+        (_, Some(_), true) => Err("give on_behalf_of or organizer_as_self, not both".to_owned()),
+        (true, Some(_), _) | (true, None, true) => Err(
+            "on_behalf_of and organizer_as_self apply only to a calendar shared with you"
+                .to_owned(),
+        ),
+        (true, None, false) | (false, None, true) => Ok((caller_email, None)),
+        (false, Some(owner), false) => {
+            let caller = caller_email.ok_or_else(|| {
+                "inviting on the owner's behalf needs your own address as SENT-BY, and the token \
+                 carries no email claim"
+                    .to_owned()
+            })?;
+            Ok((Some(owner.trim().to_owned()), Some(caller)))
+        }
+        (false, None, false) => Err(
+            "this calendar belongs to someone else. Pass on_behalf_of=<the owner's address> to \
+             invite on their behalf (organizer = owner, SENT-BY = you), or organizer_as_self=true \
+             to invite as yourself"
+                .to_owned(),
+        ),
+    }
+}
+
+/// `SENT-BY` as written, read back from the created event's organizer line
+/// rather than assumed from the request.
+fn sent_by_of(created: &crate::caldav_client::CreatedEvent) -> Option<String> {
+    created.event.organizer_sent_by.clone()
 }
 
 fn make_tool_span(tool: &'static str, user: &str, resource: Option<&str>) -> Span {
@@ -230,6 +304,26 @@ struct EventResult {
 }
 
 #[derive(Debug, Serialize)]
+struct CreateEventResult {
+    event: Event,
+    /// Present when the event has attendees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheduling: Option<SchedulingReport>,
+}
+
+#[derive(Debug, Serialize)]
+struct SchedulingReport {
+    organizer: Option<String>,
+    sent_by: Option<String>,
+    /// Whether Stalwart queued invitations (it returned `Schedule-Tag`).
+    invitations_queued: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    organizer_fallback: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warning: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
 struct DeleteResult {
     deleted: bool,
     event_href: String,
@@ -284,6 +378,34 @@ struct CreateEventParams {
     /// Optional RFC 5545 RRULE beginning with FREQ=.
     #[serde(default)]
     recurrence_rule: Option<String>,
+    /// For a calendar shared with you that you add attendees to: the calendar
+    /// owner's e-mail address. The event is organized by the owner and marked
+    /// SENT-BY you, so the invitation goes out on the owner's behalf.
+    #[serde(default)]
+    on_behalf_of: Option<String>,
+    /// For a calendar shared with you that you add attendees to: organize the
+    /// invitation as yourself instead of on the owner's behalf.
+    #[serde(default)]
+    organizer_as_self: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ShareCollectionParams {
+    /// Href of a calendar you own, as `list_calendars` returns it.
+    collection_href: String,
+    /// The grantee's e-mail address (required to grant) or principal href
+    /// (`/dav/pal/<name>/`, as their `whoami` reports it).
+    principal: String,
+    /// The grantee's principal href when `principal` is an e-mail address and
+    /// Stalwart does not let you look the address up.
+    #[serde(default)]
+    principal_href: Option<String>,
+    /// `read` or `read-write`. Required unless `remove` is true.
+    #[serde(default)]
+    rights: Option<Rights>,
+    /// Remove the grantee's access instead of granting it.
+    #[serde(default)]
+    remove: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -436,7 +558,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "List every VEVENT-capable calendar belonging to the authenticated user.",
+        description = "List the authenticated user's VEVENT-capable calendars and those shared with them. Each carries owner (principal href), rights (owner, read, read-write, custom) and shared. Event tools accept every href returned here unchanged.",
         annotations(
             title = "List calendars",
             read_only_hint = true,
@@ -600,16 +722,29 @@ impl CaldavMcpService {
                 return Err(ErrorData::invalid_params("summary must not be empty", None));
             }
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
-            let event = self
+            let caller_email = identity.as_ref().and_then(|value| value.email.clone());
+            let has_attendees = !params.attendees.is_empty();
+            let (organizer, sent_by) = self
+                .choose_organizer(
+                    &token.0,
+                    &params.calendar_href,
+                    has_attendees,
+                    caller_email,
+                    params.on_behalf_of,
+                    params.organizer_as_self,
+                )
+                .await?;
+            let created = self
                 .caldav
                 .create_event(
                     &token.0,
                     &params.calendar_href,
                     &NewEvent {
-                        // The authenticated principal. Without it an event
-                        // carrying ATTENDEE is not a scheduling object and
-                        // invites nobody, while every signal says it worked.
-                        organizer: identity.as_ref().and_then(|value| value.email.clone()),
+                        // Without an organizer an event carrying ATTENDEE is
+                        // not a scheduling object and invites nobody, while
+                        // every signal says it worked.
+                        organizer,
+                        sent_by,
                         summary: params.summary,
                         start: params.start,
                         end: params.end,
@@ -622,7 +757,22 @@ impl CaldavMcpService {
                 )
                 .await
                 .map_err(map_caldav_err)?;
-            structured_result(&EventResult { event })
+            let scheduling = has_attendees.then(|| SchedulingReport {
+                organizer: created.event.organizer.clone(),
+                sent_by: sent_by_of(&created),
+                invitations_queued: created.invitations_queued,
+                warning: (!created.invitations_queued).then(|| {
+                    "Stalwart queued no invitations: the event is stored but nobody was invited. \
+                     An organizer address Stalwart does not recognise as the calendar owner's or \
+                     the caller's, a past event, or disabled scheduling all look like this"
+                        .to_owned()
+                }),
+                organizer_fallback: created.organizer_fallback.clone(),
+            });
+            structured_result(&CreateEventResult {
+                event: created.event,
+                scheduling,
+            })
         }
         .instrument(span.clone())
         .await;
@@ -802,6 +952,72 @@ impl CaldavMcpService {
     }
 
     #[tool(
+        description = "Owner only: grant one person read or read-write access to one calendar you own, or remove it (remove=true). Returns the resulting ACL. Refuses, writing nothing, if the calendar already carries an access entry for anyone else: Stalwart's ACL method replaces the whole list and cannot take another grantee's entry back as it reads it. read-write sends DAV:read, write, write-content, bind and unbind; in Stalwart DAV:write also lets the grantee delete the calendar itself.",
+        annotations(
+            title = "Share calendar",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true
+        )
+    )]
+    async fn share_collection(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<ShareCollectionParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let identity = identity_from_ctx(&ctx);
+        let user = user_label(identity.as_ref());
+        let resource = params.collection_href.clone();
+        let span = make_tool_span("share_collection", &user, Some(&resource));
+        let mut result = async {
+            self.rate_limit_check(&ctx, Category::Write)?;
+            let rights = match (params.remove, params.rights) {
+                (true, None) => None,
+                (false, Some(rights)) => Some(rights),
+                (true, Some(_)) => {
+                    return Err(ErrorData::invalid_params(
+                        "remove=true takes no rights",
+                        None,
+                    ));
+                }
+                (false, None) => {
+                    return Err(ErrorData::invalid_params(
+                        "rights is required unless remove=true",
+                        None,
+                    ));
+                }
+            };
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let outcome: ShareOutcome = self
+                .caldav
+                .share_collection(
+                    &token.0,
+                    &params.collection_href,
+                    &params.principal,
+                    params.principal_href.as_deref(),
+                    rights,
+                )
+                .await
+                .map_err(map_caldav_err)?;
+            structured_result(&outcome)
+        }
+        .instrument(span.clone())
+        .await;
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "share_collection",
+            &user,
+            Some(&resource),
+            started,
+            result.is_ok().then_some(1),
+            &span,
+            &result,
+        );
+        result
+    }
+
+    #[tool(
         description = "Delete an event by href, optionally guarded by its ETag.",
         annotations(
             title = "Delete event",
@@ -930,6 +1146,34 @@ impl ServerHandler for CaldavMcpService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn organizer_choice_for_own_and_shared_calendars() {
+        let me = || Some("lucy@example.org".to_owned());
+        let julian = || Some("julian@example.org".to_owned());
+        assert_eq!(
+            pick_organizer(true, me(), None, false).unwrap(),
+            (me(), None)
+        );
+        assert_eq!(
+            pick_organizer(false, me(), julian(), false).unwrap(),
+            (julian(), me())
+        );
+        assert_eq!(
+            pick_organizer(false, me(), None, true).unwrap(),
+            (me(), None)
+        );
+        for (own, caller, on_behalf, as_self) in [
+            (false, me(), None, false),
+            (false, me(), julian(), true),
+            (true, me(), julian(), false),
+            (true, me(), None, true),
+            (false, None, julian(), false),
+        ] {
+            assert!(pick_organizer(own, caller, on_behalf, as_self).is_err());
+        }
+    }
 
     #[test]
     fn default_timezone_is_singapore() {

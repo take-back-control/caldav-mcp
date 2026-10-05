@@ -16,6 +16,7 @@ mod oauth_proxy;
 mod oauth_redirect;
 mod rate_limit;
 mod session;
+mod sharing;
 mod telemetry;
 mod token_introspect;
 

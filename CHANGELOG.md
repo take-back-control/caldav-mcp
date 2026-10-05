@@ -9,6 +9,27 @@ Tags from `v0.3.0` are signed. `v0.2.0`, `v0.2.1` and `v0.2.2` are annotated and
 until now. They are not re-cut, because forcing a ref an image already points at
 makes it briefly ambiguous which image it names.
 
+## Unreleased
+
+### Added
+
+- `share_collection`: the owner grants one person `read` or `read-write` on
+  one calendar, or removes it, and gets the resulting ACL back. Refuses,
+  writing nothing, if the calendar carries an ACE for anyone else, because
+  Stalwart's `ACL` replaces the whole list and cannot take another grantee's
+  entry back as it reads it. Verifies the read-back and never undoes a write
+  automatically.
+- `list_calendars` returns calendars shared with the caller, with `owner`,
+  `rights` and `shared`, and reads every `calendar-home-set` href.
+- `create_event` `on_behalf_of` / `organizer_as_self` for calendars shared with
+  the caller, writing `ORGANIZER;SENT-BY=`, and `scheduling.invitations_queued`
+  from Stalwart's `Schedule-Tag`.
+
+### Fixed
+
+- iCalendar content lines were split at the first colon, so a quoted parameter
+  containing one (`SENT-BY="mailto:…"`) corrupted the parsed property.
+
 ## 0.3.0 - 2026-09-06
 
 ### Added

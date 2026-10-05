@@ -567,3 +567,22 @@ cargo test --all-features --locked
 
   Both are the repair carrying a defect of the family it repaired, which is why
   that question is asked of the diff and not of the code it fixes.
+- **Stalwart's `ACL` replaces the whole ACE list, and another grantee's entry
+  cannot be restated from its read-back.** The read-back names a principal
+  `/dav/pal/<login name>/`; the handler resolves one only as
+  `/dav/pal/<e-mail>/` or `/dav/pal/_<id>/`, and the rendered privileges drop
+  rights such as `SchedulingInvite`. So `share_collection` refuses any
+  collection holding an ACE other than the grantee's, re-checks that after the
+  write, and on a mismatch reports without a cleanup write, which would be a
+  second whole-list replacement. `ACL` takes no precondition, so a concurrent
+  change cannot be detected at all. Read at `v0.16.19` on 2026-10-05; see
+  `docs/sharing.md`. The spec asked to keep other ACEs; this is the documented
+  deviation.
+- **An organizer Stalwart does not recognise is stored and schedules nobody.**
+  On a shared calendar Stalwart merges the owner's addresses into the actor's
+  scheduling identity, so `ORGANIZER:<owner>;SENT-BY=<actor>` schedules; any
+  other address produces `NotOrganizer`, which maps to no precondition and no
+  error. `Schedule-Tag` on the create response is the only signal, and
+  `create_event` reports it as `invitations_queued`.
+- **Split iCalendar content lines with `split_content_line`, never
+  `split_once(':')`.** A quoted parameter value may contain a colon.

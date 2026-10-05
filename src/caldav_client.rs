@@ -20,6 +20,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
 
+use crate::sharing::{self, PlainEntry, Plan, PrincipalLookup, Rights};
+
 #[allow(unknown_lints)]
 #[allow(clippy::duration_suboptimal_units)]
 const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
@@ -72,12 +74,26 @@ pub enum CaldavError {
         .0.join(", ")
     )]
     SchedulingRefused(Vec<String>),
+    /// `share_collection` refused before writing anything.
+    #[error("share refused, nothing written: {0}")]
+    ShareRefused(String),
+    /// The ACL was written but did not read back as asked. Nothing is undone
+    /// automatically: a cleanup write would replace the whole list again and
+    /// could drop an entry that appeared concurrently.
+    #[error("the ACL was written but the read-back did not match, and nothing was undone: {0}")]
+    ShareMismatch(String),
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Discovery {
     pub principal_href: String,
     pub calendar_home_href: String,
+    /// Every href in `calendar-home-set`. Stalwart lists one per account the
+    /// user can reach when its assisted discovery is off; with it on (the
+    /// default) this is the user's own home and shared calendars appear
+    /// inside it.
+    #[serde(skip)]
+    pub calendar_home_hrefs: Vec<String>,
     pub display_name: Option<String>,
 }
 
@@ -87,6 +103,36 @@ pub struct Calendar {
     pub name: String,
     pub color: Option<String>,
     pub ctag: Option<String>,
+    /// Principal href of the owner, from `DAV:owner`.
+    pub owner: Option<String>,
+    /// `owner`, `read`, `read-write`, `custom` or `none`, from the caller's
+    /// `current-user-privilege-set` on this calendar.
+    pub rights: &'static str,
+    /// True when the calendar belongs to someone else and is shared with the
+    /// caller.
+    pub shared: bool,
+}
+
+/// The result of a create, with what Stalwart did about scheduling.
+#[derive(Clone, Debug)]
+pub struct CreatedEvent {
+    pub event: Event,
+    /// Stalwart returns `Schedule-Tag` on a create exactly when it queued
+    /// iTIP messages (`crates/dav/src/calendar/update.rs`).
+    pub invitations_queued: bool,
+    /// Set when Stalwart refused the on-behalf organizer and the event was
+    /// created with the caller as organizer instead.
+    pub organizer_fallback: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ShareOutcome {
+    pub collection: String,
+    pub owner: String,
+    pub grantee: String,
+    pub rights: Option<Rights>,
+    pub changed: bool,
+    pub acl: Vec<PlainEntry>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -104,6 +150,9 @@ pub struct Event {
     pub status: Option<String>,
     pub transparency: Option<String>,
     pub organizer: Option<String>,
+    /// `SENT-BY` on `ORGANIZER`: who acted for the organizer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organizer_sent_by: Option<String>,
     pub attendees: Vec<String>,
     pub recurrence_rule: Option<String>,
     /// `RECURRENCE-ID` normalised to a UTC instant for display. **Not usable
@@ -174,6 +223,9 @@ pub struct NewEvent {
     /// write says it worked, which is why this is a field rather than a
     /// convention.
     pub organizer: Option<String>,
+    /// The caller, written as `SENT-BY` on `ORGANIZER` when the organizer is
+    /// the calendar's owner rather than the caller.
+    pub sent_by: Option<String>,
     pub summary: String,
     pub start: String,
     pub end: String,
@@ -316,6 +368,7 @@ impl CaldavClient {
             {
                 let value = Discovery {
                     principal_href,
+                    calendar_home_hrefs: descendant_hrefs(&document, "calendar-home-set"),
                     calendar_home_href,
                     display_name: first_text(&document, "displayname"),
                 };
@@ -349,6 +402,7 @@ impl CaldavClient {
                 Document::parse(&principal.body).map_err(|e| CaldavError::Xml(e.to_string()))?;
             let value = Discovery {
                 principal_href,
+                calendar_home_hrefs: descendant_hrefs(&document, "calendar-home-set"),
                 calendar_home_href: descendant_href(&document, "calendar-home-set")
                     .ok_or(CaldavError::MissingProperty("calendar-home-set"))?,
                 display_name: first_text(&document, "displayname"),
@@ -362,9 +416,11 @@ impl CaldavClient {
         })
     }
 
+    /// The caller's calendars and those shared with them, each with its
+    /// owner and the caller's rights.
     pub async fn list_calendars(&self, token: &str) -> Result<Vec<Calendar>, CaldavError> {
         let discovery = self.discover(token).await?;
-        let url = self.resolve_href(&discovery.calendar_home_href)?;
+        let me = sharing::normalize_href(&discovery.principal_href, &self.base_url);
         let body = r#"<?xml version="1.0" encoding="UTF-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"
  xmlns:cs="http://calendarserver.org/ns/" xmlns:x="http://apple.com/ns/ical/">
@@ -374,20 +430,267 @@ impl CaldavClient {
     <c:supported-calendar-component-set/>
     <cs:getctag/>
     <x:calendar-color/>
+    <d:owner/>
+    <d:current-user-privilege-set/>
   </d:prop>
 </d:propfind>"#;
+        let mut homes = discovery.calendar_home_hrefs.clone();
+        if homes.is_empty() {
+            homes.push(discovery.calendar_home_href.clone());
+        }
+        let mut seen = HashSet::new();
+        let mut calendars = Vec::new();
+        for home in &homes {
+            let url = self.resolve_href(home)?;
+            let response = self
+                .dav_request(
+                    token,
+                    propfind_method(),
+                    url,
+                    Some(body),
+                    "application/xml",
+                    &[("Depth", "1")],
+                )
+                .await?;
+            Self::require_success(&response)?;
+            for mut calendar in parse_calendars_xml(&response.body)? {
+                let key = sharing::normalize_href(&calendar.href, &self.base_url)
+                    .unwrap_or_else(|| calendar.href.clone());
+                if !seen.insert(key) {
+                    continue;
+                }
+                calendar.shared = calendar
+                    .owner
+                    .as_deref()
+                    .and_then(|owner| sharing::normalize_href(owner, &self.base_url))
+                    .is_some_and(|owner| Some(owner) != me);
+                calendars.push(calendar);
+            }
+        }
+        calendars
+            .sort_by(|left, right| (left.shared, &left.name).cmp(&(right.shared, &right.name)));
+        Ok(calendars)
+    }
+
+    /// Whether `calendar_href` lies under the caller's own principal name.
+    /// Unparseable hrefs count as the caller's, which keeps every existing
+    /// behaviour for them.
+    pub async fn is_own_calendar(
+        &self,
+        token: &str,
+        calendar_href: &str,
+    ) -> Result<bool, CaldavError> {
+        let discovery = self.discover(token).await?;
+        let Ok((_, owner)) = sharing::parse_collection_href(calendar_href, "cal", &self.base_url)
+        else {
+            return Ok(true);
+        };
+        Ok(
+            sharing::normalize_href(&discovery.principal_href, &self.base_url)
+                == Some(format!("{}{owner}/", sharing::PRINCIPAL_PREFIX)),
+        )
+    }
+
+    /// Grant (`rights: Some`) or remove (`None`) one principal's access to
+    /// one calendar the caller owns. See `crate::sharing` for the Stalwart
+    /// semantics and why any unrelated ACE refuses the change.
+    pub async fn share_collection(
+        &self,
+        token: &str,
+        collection_href: &str,
+        principal: &str,
+        principal_href: Option<&str>,
+        rights: Option<Rights>,
+    ) -> Result<ShareOutcome, CaldavError> {
+        let refuse = CaldavError::ShareRefused;
+        let (path, owner) = sharing::parse_collection_href(collection_href, "cal", &self.base_url)
+            .map_err(CaldavError::InvalidInput)?;
+        let grantee = sharing::parse_grantee(principal, principal_href, &self.base_url)
+            .map_err(CaldavError::InvalidInput)?;
+
+        // Owner only: the bearer's principal must be the path's owner, and
+        // the collection must report that principal as DAV:owner.
+        let discovery = self.discover(token).await?;
+        let me = sharing::normalize_href(&discovery.principal_href, &self.base_url)
+            .ok_or_else(|| refuse("the caller's principal href is unusable".to_owned()))?;
+        let owner_href = format!("{}{owner}/", sharing::PRINCIPAL_PREFIX);
+        if me != owner_href {
+            return Err(refuse(format!(
+                "{path} belongs to {owner_href}, not to the caller ({me}); only the owner shares a \
+                 collection"
+            )));
+        }
+        if grantee.href.as_deref() == Some(me.as_str()) {
+            return Err(refuse("the grantee is the owner".to_owned()));
+        }
+        let before = self.collection_acl(token, &path).await?;
+        if !before.is_calendar {
+            return Err(refuse(format!("{path} is not a calendar")));
+        }
+        let reported_owner = before
+            .owner
+            .as_deref()
+            .and_then(|o| sharing::normalize_href(o, &self.base_url));
+        if reported_owner.as_deref() != Some(me.as_str()) {
+            return Err(refuse(format!(
+                "{path} reports owner {}, not the caller",
+                reported_owner.as_deref().unwrap_or("none")
+            )));
+        }
+
+        // Identify the grantee's principal href, which is how the read-back
+        // names them. An address is confirmed when Stalwart lets the owner
+        // read the principal; otherwise the caller must supply the href.
+        let target = self.resolve_grantee(token, &grantee).await?;
+        if target == me {
+            return Err(refuse("the grantee is the owner".to_owned()));
+        }
+
+        let plan = sharing::plan(
+            &before,
+            &target,
+            grantee.email.as_deref(),
+            rights,
+            &self.base_url,
+        )
+        .map_err(refuse)?;
+        let Plan::Write(body) = plan else {
+            return Ok(ShareOutcome {
+                collection: path,
+                owner: me,
+                grantee: target,
+                rights,
+                changed: false,
+                acl: sharing::plain(&before),
+            });
+        };
+
+        let url = self.resolve_href(&path)?;
+        let response = self
+            .dav_request_keep_forbidden(
+                token,
+                acl_method(),
+                url,
+                Some(&body),
+                "application/xml; charset=utf-8",
+                &[],
+            )
+            .await?;
+        if !response.status.is_success() {
+            let condition = sharing::condition_of(&response.body)
+                .map(|c| format!(" ({c})"))
+                .unwrap_or_default();
+            return Err(refuse(format!(
+                "Stalwart refused the ACL with HTTP {}{condition}",
+                response.status.as_u16()
+            )));
+        }
+
+        let after = self
+            .collection_acl(token, &path)
+            .await
+            .map_err(|e| CaldavError::ShareMismatch(format!("could not read the ACL back: {e}")))?;
+        sharing::verify(&after, &target, rights, &self.base_url).map_err(|reason| {
+            let observed: Vec<String> = sharing::plain(&after)
+                .into_iter()
+                .map(|e| format!("{} ({})", e.principal, e.rights))
+                .collect();
+            CaldavError::ShareMismatch(format!(
+                "{reason}; the collection now holds [{}]",
+                observed.join(", ")
+            ))
+        })?;
+        Ok(ShareOutcome {
+            collection: path,
+            owner: me,
+            grantee: target,
+            rights,
+            changed: true,
+            acl: sharing::plain(&after),
+        })
+    }
+
+    async fn collection_acl(
+        &self,
+        token: &str,
+        path: &str,
+    ) -> Result<sharing::CollectionAcl, CaldavError> {
+        let url = self.resolve_href(path)?;
         let response = self
             .dav_request(
                 token,
                 propfind_method(),
                 url,
-                Some(body),
-                "application/xml",
-                &[("Depth", "1")],
+                Some(sharing::COLLECTION_ACL_PROPFIND),
+                "application/xml; charset=utf-8",
+                &[("Depth", "0")],
             )
             .await?;
-        Self::require_success(&response)?;
-        parse_calendars_xml(&response.body)
+        match response.status {
+            StatusCode::MULTI_STATUS => {
+                sharing::parse_collection_acl(&response.body).map_err(CaldavError::ShareRefused)
+            }
+            StatusCode::NOT_FOUND => Err(CaldavError::NotFound),
+            other => Err(CaldavError::Upstream {
+                status: other.as_u16(),
+            }),
+        }
+    }
+
+    async fn resolve_grantee(
+        &self,
+        token: &str,
+        grantee: &sharing::Grantee,
+    ) -> Result<String, CaldavError> {
+        let lookup = match &grantee.email {
+            Some(email) => {
+                let url = self.path_url(&format!("{}{email}/", sharing::PRINCIPAL_PREFIX))?;
+                let response = self
+                    .dav_request_keep_forbidden(
+                        token,
+                        propfind_method(),
+                        url,
+                        Some(sharing::PRINCIPAL_PROPFIND),
+                        "application/xml; charset=utf-8",
+                        &[("Depth", "0")],
+                    )
+                    .await?;
+                if response.status == StatusCode::MULTI_STATUS {
+                    sharing::parse_principal_lookup(&response.body)
+                } else {
+                    PrincipalLookup::Unavailable(format!("HTTP {}", response.status.as_u16()))
+                }
+            }
+            None => PrincipalLookup::Unavailable("no address given".to_owned()),
+        };
+        match lookup {
+            PrincipalLookup::Found { principal_url, user_type } => {
+                let resolved = principal_url
+                    .as_deref()
+                    .and_then(|href| sharing::normalize_href(href, &self.base_url))
+                    .ok_or_else(|| CaldavError::ShareRefused("the grantee's principal has no principal-URL".to_owned()))?;
+                if user_type.as_deref() != Some("INDIVIDUAL") {
+                    return Err(CaldavError::ShareRefused(format!(
+                        "{resolved} is a {} principal; only individuals are shared with",
+                        user_type.as_deref().unwrap_or("untyped")
+                    )));
+                }
+                if let Some(given) = &grantee.href
+                    && given != &resolved
+                {
+                    return Err(CaldavError::ShareRefused(format!(
+                        "the address resolves to {resolved}, not {given}"
+                    )));
+                }
+                Ok(resolved)
+            }
+            PrincipalLookup::Unavailable(status) => grantee.href.clone().ok_or_else(|| {
+                CaldavError::ShareRefused(format!(
+                    "cannot confirm whose principal the address names (Stalwart answered {status}). \
+                     Pass principal_href from the grantee's whoami so the read-back can be checked"
+                ))
+            }),
+        }
     }
 
     pub async fn list_events(
@@ -475,7 +778,30 @@ impl CaldavClient {
         token: &str,
         calendar_href: &str,
         event: &NewEvent,
-    ) -> Result<Event, CaldavError> {
+    ) -> Result<CreatedEvent, CaldavError> {
+        match self.put_new_event(token, calendar_href, event).await {
+            Err(CaldavError::ShareRefused(reason)) if event.sent_by.is_some() => {
+                // Stalwart refused the owner as organizer. Fall back to the
+                // caller, without SENT-BY, and say so.
+                let fallback = NewEvent {
+                    organizer: event.sent_by.clone(),
+                    sent_by: None,
+                    ..event.clone()
+                };
+                let mut created = self.put_new_event(token, calendar_href, &fallback).await?;
+                created.organizer_fallback = Some(reason);
+                Ok(created)
+            }
+            other => other,
+        }
+    }
+
+    async fn put_new_event(
+        &self,
+        token: &str,
+        calendar_href: &str,
+        event: &NewEvent,
+    ) -> Result<CreatedEvent, CaldavError> {
         validate_timezone(&event.timezone)?;
         let uid = generate_uid();
         let ics = build_new_ics(&uid, event)?;
@@ -490,7 +816,7 @@ impl CaldavClient {
             .map_err(|_| CaldavError::InvalidHref)?;
         self.ensure_same_origin(&event_url)?;
         let response = self
-            .dav_request(
+            .dav_request_keep_forbidden(
                 token,
                 Method::PUT,
                 event_url.clone(),
@@ -499,8 +825,24 @@ impl CaldavClient {
                 &[("If-None-Match", "*")],
             )
             .await?;
+        let organizer_condition = || {
+            sharing::condition_of(&response.body)
+                .filter(|c| c == "valid-organizer" || c == "same-organizer-in-all-components")
+        };
         match response.status {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {}
+            StatusCode::FORBIDDEN | StatusCode::PRECONDITION_FAILED
+                if event.sent_by.is_some() && organizer_condition().is_some() =>
+            {
+                return Err(CaldavError::ShareRefused(format!(
+                    "Stalwart refused the on-behalf organizer ({})",
+                    organizer_condition().unwrap_or_default()
+                )));
+            }
+            StatusCode::FORBIDDEN => {
+                self.evict(token);
+                return Err(CaldavError::Unauthorized);
+            }
             StatusCode::PRECONDITION_FAILED => return Err(CaldavError::Conflict),
             _ => Self::require_success(&response)?,
         }
@@ -511,7 +853,11 @@ impl CaldavClient {
             .get(ETAG)
             .and_then(|value| value.to_str().ok())
             .map(ToOwned::to_owned);
-        Ok(parsed)
+        Ok(CreatedEvent {
+            event: parsed,
+            invitations_queued: response.headers.contains_key("schedule-tag"),
+            organizer_fallback: None,
+        })
     }
 
     /// The calendar object exactly as stored, with its `ETag`.
@@ -766,10 +1112,41 @@ impl CaldavClient {
         &self,
         token: &str,
         method: Method,
+        url: Url,
+        body: Option<&str>,
+        content_type: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<DavResponse, CaldavError> {
+        self.dav_request_inner(token, method, url, body, content_type, headers, true)
+            .await
+    }
+
+    /// As `dav_request`, but a 403 comes back as a response: for `ACL`, a
+    /// principal lookup and a create, a 403 is a refusal with a reason in the
+    /// body, not an expired bearer.
+    async fn dav_request_keep_forbidden(
+        &self,
+        token: &str,
+        method: Method,
+        url: Url,
+        body: Option<&str>,
+        content_type: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<DavResponse, CaldavError> {
+        self.dav_request_inner(token, method, url, body, content_type, headers, false)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dav_request_inner(
+        &self,
+        token: &str,
+        method: Method,
         mut url: Url,
         body: Option<&str>,
         content_type: &str,
         headers: &[(&str, &str)],
+        forbidden_is_auth: bool,
     ) -> Result<DavResponse, CaldavError> {
         self.ensure_same_origin(&url)?;
         for redirect_count in 0..=MAX_REDIRECTS {
@@ -791,7 +1168,9 @@ impl CaldavClient {
             }
             let response = request.send().await?;
             let status = response.status();
-            if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            if status == StatusCode::UNAUTHORIZED
+                || (forbidden_is_auth && status == StatusCode::FORBIDDEN)
+            {
                 self.evict(token);
                 return Err(CaldavError::Unauthorized);
             }
@@ -930,6 +1309,10 @@ fn propfind_method() -> Method {
     Method::from_bytes(b"PROPFIND").unwrap_or(Method::GET)
 }
 
+fn acl_method() -> Method {
+    Method::from_bytes(b"ACL").unwrap_or(Method::GET)
+}
+
 fn report_method() -> Method {
     Method::from_bytes(b"REPORT").unwrap_or(Method::GET)
 }
@@ -962,6 +1345,23 @@ fn descendant_href(document: &Document<'_>, property: &str) -> Option<String> {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
+}
+
+/// Every `href` under the first `property` element.
+fn descendant_hrefs(document: &Document<'_>, property: &str) -> Vec<String> {
+    document
+        .descendants()
+        .find(|node| node.is_element() && node.tag_name().name() == property)
+        .map(|node| {
+            node.descendants()
+                .filter(|child| child.is_element() && child.tag_name().name() == "href")
+                .filter_map(|child| child.text())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn response_property_text(response: Node<'_, '_>, local_name: &str) -> Option<String> {
@@ -997,6 +1397,22 @@ fn parse_calendars_xml(xml: &str) -> Result<Vec<Calendar>, CaldavError> {
         let Some(href) = response_property_text(response, "href") else {
             continue;
         };
+        let owner = response
+            .descendants()
+            .find(|node| node.has_tag_name((sharing::DAV, "owner")))
+            .and_then(|node| {
+                node.children()
+                    .find(|c| c.has_tag_name((sharing::DAV, "href")))
+            })
+            .and_then(|node| node.text())
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        let rights = response
+            .descendants()
+            .find(|node| node.has_tag_name((sharing::DAV, "current-user-privilege-set")))
+            .map_or("none", |node| {
+                sharing::classify(&sharing::privileges_of(node))
+            });
         calendars.push(Calendar {
             href,
             name: response_property_text(response, "displayname")
@@ -1004,6 +1420,9 @@ fn parse_calendars_xml(xml: &str) -> Result<Vec<Calendar>, CaldavError> {
             color: response_property_text(response, "calendar-color")
                 .map(|value| value.chars().take(7).collect()),
             ctag: response_property_text(response, "getctag"),
+            owner,
+            rights,
+            shared: false,
         });
     }
     calendars.sort_by(|left, right| left.name.cmp(&right.name));
@@ -1125,7 +1544,7 @@ fn exclude_occurrence(
     let master = event_lines(&lines);
     let master_properties = direct_event_properties(&master);
     let Some((dtstart_head, _dtstart_value)) = master_properties.iter().find_map(|line| {
-        let (head, value) = line.split_once(':')?;
+        let (head, value) = split_content_line(line)?;
         property_name(head)
             .eq_ignore_ascii_case("DTSTART")
             .then_some((head, value))
@@ -1135,10 +1554,10 @@ fn exclude_occurrence(
         ));
     };
     if master_properties.iter().all(|line| {
-        line.split_once(':')
+        split_content_line(line)
             .is_none_or(|(head, _)| !property_name(head).eq_ignore_ascii_case("RRULE"))
     }) && !master_properties.iter().any(|line| {
-        line.split_once(':')
+        split_content_line(line)
             .is_some_and(|(head, _)| property_name(head).eq_ignore_ascii_case("RDATE"))
     }) {
         return Err(CaldavError::InvalidInput(
@@ -1252,7 +1671,7 @@ fn validate_exclusion_target(lines: &[String], recurrence_id: &str) -> Result<()
 fn all_attendees(lines: &[String]) -> Vec<String> {
     let mut attendees = Vec::new();
     for line in lines {
-        let Some((head, value)) = line.split_once(':') else {
+        let Some((head, value)) = split_content_line(line) else {
             continue;
         };
         if property_name(head).eq_ignore_ascii_case("ATTENDEE") {
@@ -1268,7 +1687,7 @@ fn all_attendees(lines: &[String]) -> Vec<String> {
 /// The `RANGE` parameter on the override for `recurrence_id`, if there is one.
 fn override_range(lines: &[String], recurrence_id: &str) -> Option<String> {
     lines.iter().find_map(|line| {
-        let (head, value) = line.split_once(':')?;
+        let (head, value) = split_content_line(line)?;
         (property_name(head).eq_ignore_ascii_case("RECURRENCE-ID") && value.trim() == recurrence_id)
             .then(|| parameter_value(head, "RANGE").map(str::to_uppercase))
             .flatten()
@@ -1303,7 +1722,7 @@ fn remove_override(lines: &mut Vec<String>, recurrence_id: &str) -> bool {
             }
             start = None;
         } else if start.is_some()
-            && let Some((head, value)) = lines[index].split_once(':')
+            && let Some((head, value)) = split_content_line(&lines[index])
             && property_name(head).eq_ignore_ascii_case("RECURRENCE-ID")
             && value.trim() == recurrence_id
         {
@@ -1317,7 +1736,7 @@ fn remove_override(lines: &mut Vec<String>, recurrence_id: &str) -> bool {
 fn recurrence_dates(lines: &[String], name: &str) -> Vec<RecurrenceDate> {
     let mut dates = Vec::new();
     for line in lines {
-        let Some((head, value)) = line.split_once(':') else {
+        let Some((head, value)) = split_content_line(line) else {
             continue;
         };
         if !property_name(head).eq_ignore_ascii_case(name) {
@@ -1346,7 +1765,7 @@ fn event_from_lines(lines: &[String], href: String) -> Result<Event, CaldavError
     let lines = direct_lines.as_slice();
     let property = |name: &str| -> Option<(&str, &str)> {
         lines.iter().find_map(|line| {
-            let (head, value) = line.split_once(':')?;
+            let (head, value) = split_content_line(line)?;
             property_name(head)
                 .eq_ignore_ascii_case(name)
                 .then_some((head, value))
@@ -1356,7 +1775,7 @@ fn event_from_lines(lines: &[String], href: String) -> Result<Event, CaldavError
         lines
             .iter()
             .filter_map(|line| {
-                let (head, value) = line.split_once(':')?;
+                let (head, value) = split_content_line(line)?;
                 property_name(head)
                     .eq_ignore_ascii_case(name)
                     .then(|| unescape_ical(value))
@@ -1390,6 +1809,9 @@ fn event_from_lines(lines: &[String], href: String) -> Result<Event, CaldavError
         status: property("STATUS").map(|(_, value)| value.to_uppercase()),
         transparency: property("TRANSP").map(|(_, value)| value.to_uppercase()),
         organizer: property("ORGANIZER").map(|(_, value)| strip_mailto(value)),
+        organizer_sent_by: property("ORGANIZER")
+            .and_then(|(head, _)| parameter_value(head, "SENT-BY"))
+            .map(strip_mailto),
         attendees: values("ATTENDEE")
             .into_iter()
             .map(|value| strip_mailto(&value))
@@ -1461,7 +1883,27 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
                 )
             })?;
         validate_attendee(organizer)?;
-        lines.push(format!("ORGANIZER:mailto:{}", escape_ical(organizer)));
+        match event
+            .sent_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            Some(sent_by) => {
+                validate_attendee(sent_by)?;
+                if sent_by.contains('"') {
+                    return Err(CaldavError::InvalidInput(
+                        "SENT-BY address must not contain a double quote".to_owned(),
+                    ));
+                }
+                lines.push(format!(
+                    "ORGANIZER;SENT-BY=\"mailto:{}\":mailto:{}",
+                    escape_ical(sent_by),
+                    escape_ical(organizer)
+                ));
+            }
+            None => lines.push(format!("ORGANIZER:mailto:{}", escape_ical(organizer))),
+        }
     }
     for attendee in &event.attendees {
         validate_attendee(attendee)?;
@@ -1643,8 +2085,7 @@ fn master_event_start(lines: &[String]) -> Option<usize> {
             continue;
         }
         if nested_depth == 0
-            && line
-                .split_once(':')
+            && split_content_line(line)
                 .is_some_and(|(head, _)| property_name(head).eq_ignore_ascii_case("RECURRENCE-ID"))
         {
             has_recurrence_id = true;
@@ -1716,8 +2157,7 @@ fn replace_event_property(lines: &mut Vec<String>, name: &str, replacement: Vec<
         }
         if inside
             && nested_depth == 0
-            && lines[index]
-                .split_once(':')
+            && split_content_line(&lines[index])
                 .is_some_and(|(head, _)| property_name(head).eq_ignore_ascii_case(name))
         {
             lines.remove(index);
@@ -1735,7 +2175,7 @@ fn increment_sequence(lines: &mut Vec<String>) {
     let current = event_lines(lines)
         .iter()
         .find_map(|line| {
-            let (head, value) = line.split_once(':')?;
+            let (head, value) = split_content_line(line)?;
             property_name(head)
                 .eq_ignore_ascii_case("SEQUENCE")
                 .then(|| value.parse::<u64>().ok())
@@ -1931,6 +2371,22 @@ fn unescape_ical(value: &str) -> String {
     output
 }
 
+/// Split an iCalendar content line at the colon that ends its parameters.
+/// A parameter value may be a quoted string containing a colon, such as
+/// `ORGANIZER;SENT-BY="mailto:a@example.org":mailto:b@example.org`, so the
+/// first colon outside double quotes is the separator (RFC 5545 §3.1).
+fn split_content_line(line: &str) -> Option<(&str, &str)> {
+    let mut quoted = false;
+    for (index, c) in line.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            ':' if !quoted => return Some((&line[..index], &line[index + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn strip_mailto(value: &str) -> String {
     value
         .strip_prefix("mailto:")
@@ -2072,6 +2528,7 @@ mod tests {
     #[test]
     fn new_all_day_event_uses_exclusive_date_end() {
         let event = NewEvent {
+            sent_by: None,
             organizer: None,
             summary: "National Day".to_owned(),
             start: "2026-08-09".to_owned(),
@@ -2163,6 +2620,7 @@ mod tests {
     fn discovery_cache_has_a_hard_cap() {
         let client = CaldavClient::new("https://dav.example.test", None).unwrap();
         let discovery = Discovery {
+            calendar_home_hrefs: vec!["/dav/cal/u/".into()],
             principal_href: "/principals/u/".into(),
             calendar_home_href: "/dav/cal/u/".into(),
             display_name: None,
@@ -2232,6 +2690,7 @@ mod tests {
                 "per-user-token",
                 "/dav/cal/u/default/",
                 &NewEvent {
+                    sent_by: None,
                     organizer: None,
                     summary: "Planning".to_owned(),
                     start: "2026-08-18T09:00:00".to_owned(),
@@ -2246,8 +2705,8 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(event.start.as_deref(), Some("2026-08-18T01:00:00Z"));
-        assert_eq!(event.etag.as_deref(), Some("\"new-tag\""));
+        assert_eq!(event.event.start.as_deref(), Some("2026-08-18T01:00:00Z"));
+        assert_eq!(event.event.etag.as_deref(), Some("\"new-tag\""));
     }
 
     #[tokio::test]
@@ -2570,6 +3029,7 @@ mod tests {
 
     fn invited_event(organizer: Option<&str>) -> NewEvent {
         NewEvent {
+            sent_by: None,
             organizer: organizer.map(ToOwned::to_owned),
             summary: "Planning".to_owned(),
             start: "2026-09-01T09:00:00".to_owned(),
@@ -2989,5 +3449,604 @@ mod tests {
             "no override for the excluded occurrence may survive:\n{written}"
         );
         assert!(!written.contains("Moved again"));
+    }
+}
+
+/// `share_collection`, shared-calendar listing and on-behalf creation against
+/// a mock Stalwart. Response shapes follow Stalwart's own rendering
+/// (`crates/dav-proto/src/responses/acl.rs`).
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod share_tests {
+    use super::*;
+    use wiremock::matchers::{body_string, body_string_contains, header, method, path, path_regex};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    const TOKEN: &str = "julian-bearer";
+    const COLLECTION: &str = "/dav/cal/julian/work/";
+    const EMAIL: &str = "lucy@example.org";
+    const LUCY: &str = "/dav/pal/lucy/";
+
+    fn ace(principal: &str, privileges: &[&str]) -> String {
+        let privileges = privileges
+            .iter()
+            .map(|p| format!("<D:privilege><D:{p}/></D:privilege>"))
+            .collect::<Vec<_>>()
+            .concat();
+        format!(
+            "<D:ace><D:principal><D:href>{principal}</D:href></D:principal><D:grant>{privileges}</D:grant></D:ace>"
+        )
+    }
+
+    fn lucy_read() -> String {
+        ace(LUCY, &["read", "read-current-user-privilege-set"])
+    }
+
+    fn collection_xml(aces: &str) -> String {
+        format!(
+            r#"<D:multistatus xmlns:D="DAV:" xmlns:A="urn:ietf:params:xml:ns:caldav"><D:response><D:href>{COLLECTION}</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><A:calendar/></D:resourcetype><D:owner><D:href>/dav/pal/julian/</D:href></D:owner><D:acl>{aces}</D:acl></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#
+        )
+    }
+
+    fn principal_xml(name: &str, user_type: &str) -> String {
+        format!(
+            r#"<D:multistatus xmlns:D="DAV:" xmlns:A="urn:ietf:params:xml:ns:caldav"><D:response><D:href>/dav/pal/{EMAIL}/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><D:principal/></D:resourcetype><D:principal-URL><D:href>/dav/pal/{name}/</D:href></D:principal-URL><A:calendar-user-type>{user_type}</A:calendar-user-type></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#
+        )
+    }
+
+    const PRINCIPAL_FORBIDDEN: &str = r#"<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/pal/x/</D:href><D:status>HTTP/1.1 403 Forbidden</D:status></D:response></D:multistatus>"#;
+
+    async fn mount_discovery(server: &MockServer, who: &str, homes: &[&str]) {
+        let homes = homes
+            .iter()
+            .map(|h| format!("<d:href>{h}</d:href>"))
+            .collect::<Vec<_>>()
+            .concat();
+        Mock::given(method("PROPFIND"))
+            .and(path("/.well-known/caldav"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(format!(
+                r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:propstat><d:prop><d:current-user-principal><d:href>/dav/pal/{who}/</d:href></d:current-user-principal><c:calendar-home-set>{homes}</c:calendar-home-set></d:prop></d:propstat></d:response></d:multistatus>"#
+            )))
+            .mount(server)
+            .await;
+    }
+
+    /// The collection as read before the write, then as read after it.
+    async fn mount_collection(server: &MockServer, before: String, after: Option<String>) {
+        Mock::given(method("PROPFIND"))
+            .and(path(COLLECTION))
+            .respond_with(ResponseTemplate::new(207).set_body_string(before))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(server)
+            .await;
+        if let Some(after) = after {
+            Mock::given(method("PROPFIND"))
+                .and(path(COLLECTION))
+                .respond_with(ResponseTemplate::new(207).set_body_string(after))
+                .with_priority(2)
+                .mount(server)
+                .await;
+        }
+    }
+
+    async fn mount_principal(server: &MockServer, body: String) {
+        Mock::given(method("PROPFIND"))
+            .and(path(format!("/dav/pal/{EMAIL}/")))
+            .respond_with(ResponseTemplate::new(207).set_body_string(body))
+            .mount(server)
+            .await;
+    }
+
+    async fn mount_acl_ok(server: &MockServer) {
+        Mock::given(method("ACL"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(server)
+            .await;
+    }
+
+    fn acl_bodies(requests: &[Request]) -> Vec<String> {
+        requests
+            .iter()
+            .filter(|r| r.method.as_str() == "ACL")
+            .map(|r| String::from_utf8(r.body.clone()).unwrap())
+            .collect()
+    }
+
+    async fn share(
+        server: &MockServer,
+        principal: &str,
+        principal_href: Option<&str>,
+        rights: Option<Rights>,
+    ) -> Result<ShareOutcome, CaldavError> {
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        client
+            .share_collection(TOKEN, COLLECTION, principal, principal_href, rights)
+            .await
+    }
+
+    async fn sent(server: &MockServer) -> Vec<String> {
+        acl_bodies(&server.received_requests().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn grant_on_an_empty_acl_sends_one_ace_and_verifies() {
+        let server = MockServer::start().await;
+        mount_discovery(&server, "julian", &["/dav/cal/julian/"]).await;
+        mount_collection(
+            &server,
+            collection_xml(""),
+            Some(collection_xml(&lucy_read())),
+        )
+        .await;
+        mount_principal(&server, principal_xml("lucy", "INDIVIDUAL")).await;
+        Mock::given(method("ACL"))
+            .and(path(COLLECTION))
+            .and(header("authorization", format!("Bearer {TOKEN}").as_str()))
+            .and(body_string(sharing::acl_body(Some((EMAIL, Rights::Read)))))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let outcome = share(&server, EMAIL, None, Some(Rights::Read))
+            .await
+            .unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.grantee, LUCY);
+        assert_eq!(outcome.acl.len(), 1);
+        assert_eq!(outcome.acl[0].principal, LUCY);
+        assert_eq!(outcome.acl[0].rights, "read");
+    }
+
+    #[tokio::test]
+    async fn unrelated_ace_refuses_before_any_write() {
+        for desired in [Some(Rights::Read), Some(Rights::ReadWrite), None] {
+            let server = MockServer::start().await;
+            mount_discovery(&server, "julian", &["/dav/cal/julian/"]).await;
+            mount_collection(
+                &server,
+                collection_xml(&format!(
+                    "{}{}",
+                    lucy_read(),
+                    ace("/dav/pal/bob/", &["read"])
+                )),
+                None,
+            )
+            .await;
+            mount_principal(&server, principal_xml("lucy", "INDIVIDUAL")).await;
+            mount_acl_ok(&server).await;
+            let error = share(&server, EMAIL, None, desired).await.unwrap_err();
+            assert!(
+                matches!(&error, CaldavError::ShareRefused(m) if m.contains("/dav/pal/bob/")),
+                "{error}"
+            );
+            assert!(
+                sent(&server).await.is_empty(),
+                "an ACL was sent for {desired:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_ace_in_the_readback_fails_without_cleanup() {
+        // Bob's entry appears between the read and the read-back (or the
+        // write went elsewhere). Clearing it would be a second whole-list
+        // replacement, so the tool reports and stops after its one write.
+        let server = MockServer::start().await;
+        mount_discovery(&server, "julian", &["/dav/cal/julian/"]).await;
+        mount_collection(
+            &server,
+            collection_xml(""),
+            Some(collection_xml(&format!(
+                "{}{}",
+                lucy_read(),
+                ace("/dav/pal/bob/", &["read"])
+            ))),
+        )
+        .await;
+        mount_principal(&server, principal_xml("lucy", "INDIVIDUAL")).await;
+        mount_acl_ok(&server).await;
+
+        let error = share(&server, EMAIL, None, Some(Rights::Read))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CaldavError::ShareMismatch(m) if m.contains("/dav/pal/bob/")),
+            "{error}"
+        );
+        assert_eq!(
+            sent(&server).await,
+            vec![sharing::acl_body(Some((EMAIL, Rights::Read)))]
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_rights_in_the_readback_fail_without_cleanup() {
+        let server = MockServer::start().await;
+        mount_discovery(&server, "julian", &["/dav/cal/julian/"]).await;
+        mount_collection(
+            &server,
+            collection_xml(""),
+            Some(collection_xml(&lucy_read())),
+        )
+        .await;
+        mount_principal(&server, principal_xml("lucy", "INDIVIDUAL")).await;
+        mount_acl_ok(&server).await;
+        let error = share(&server, EMAIL, None, Some(Rights::ReadWrite))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CaldavError::ShareMismatch(_)), "{error}");
+        assert_eq!(sent(&server).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn remove_sends_an_empty_acl_only_when_the_grantee_is_alone() {
+        let server = MockServer::start().await;
+        mount_discovery(&server, "julian", &["/dav/cal/julian/"]).await;
+        mount_collection(
+            &server,
+            collection_xml(&lucy_read()),
+            Some(collection_xml("")),
+        )
+        .await;
+        mount_acl_ok(&server).await;
+        let outcome = share(&server, LUCY, None, None).await.unwrap();
+        assert!(outcome.changed);
+        assert!(outcome.acl.is_empty());
+        assert_eq!(sent(&server).await, vec![sharing::acl_body(None)]);
+    }
+
+    #[tokio::test]
+    async fn identical_grant_is_not_rewritten() {
+        let server = MockServer::start().await;
+        mount_discovery(&server, "julian", &["/dav/cal/julian/"]).await;
+        mount_collection(&server, collection_xml(&lucy_read()), None).await;
+        mount_principal(&server, principal_xml("lucy", "INDIVIDUAL")).await;
+        let outcome = share(&server, EMAIL, None, Some(Rights::Read))
+            .await
+            .unwrap();
+        assert!(!outcome.changed);
+        assert!(sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_owner_is_refused_before_any_write() {
+        let server = MockServer::start().await;
+        mount_discovery(&server, "lucy", &["/dav/cal/lucy/"]).await;
+        mount_collection(&server, collection_xml(""), None).await;
+        mount_principal(&server, principal_xml("lucy", "INDIVIDUAL")).await;
+        mount_acl_ok(&server).await;
+        let error = share(&server, "bob@example.org", None, Some(Rights::Read))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CaldavError::ShareRefused(m) if m.contains("only the owner")),
+            "{error}"
+        );
+        assert!(sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn collection_reporting_another_owner_is_refused() {
+        let server = MockServer::start().await;
+        mount_discovery(&server, "julian", &["/dav/cal/julian/"]).await;
+        mount_collection(
+            &server,
+            collection_xml("").replace("/dav/pal/julian/", "/dav/pal/bob/"),
+            None,
+        )
+        .await;
+        mount_principal(&server, principal_xml("lucy", "INDIVIDUAL")).await;
+        mount_acl_ok(&server).await;
+        let error = share(&server, EMAIL, None, Some(Rights::Read))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CaldavError::ShareRefused(m) if m.contains("reports owner")),
+            "{error}"
+        );
+        assert!(sent(&server).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn group_or_mismatched_grantee_is_refused() {
+        for (name, user_type, href) in [
+            ("lucy", "GROUP", None),
+            ("lucinda", "INDIVIDUAL", Some(LUCY)),
+        ] {
+            let server = MockServer::start().await;
+            mount_discovery(&server, "julian", &["/dav/cal/julian/"]).await;
+            mount_collection(&server, collection_xml(""), None).await;
+            mount_principal(&server, principal_xml(name, user_type)).await;
+            mount_acl_ok(&server).await;
+            let result = share(&server, EMAIL, href, Some(Rights::Read)).await;
+            assert!(
+                matches!(result, Err(CaldavError::ShareRefused(_))),
+                "{name}/{user_type}: {result:?}"
+            );
+            assert!(sent(&server).await.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn unconfirmable_address_needs_a_principal_href() {
+        let server = MockServer::start().await;
+        mount_discovery(&server, "julian", &["/dav/cal/julian/"]).await;
+        mount_collection(
+            &server,
+            collection_xml(""),
+            Some(collection_xml(&lucy_read())),
+        )
+        .await;
+        mount_principal(&server, PRINCIPAL_FORBIDDEN.to_owned()).await;
+        mount_acl_ok(&server).await;
+        let error = share(&server, EMAIL, None, Some(Rights::Read))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CaldavError::ShareRefused(m) if m.contains("principal_href")),
+            "{error}"
+        );
+        assert!(sent(&server).await.is_empty());
+
+        // With the href from the grantee's whoami, the read-back is checked
+        // against it instead.
+        let server = MockServer::start().await;
+        mount_discovery(&server, "julian", &["/dav/cal/julian/"]).await;
+        mount_collection(
+            &server,
+            collection_xml(""),
+            Some(collection_xml(&lucy_read())),
+        )
+        .await;
+        mount_principal(&server, PRINCIPAL_FORBIDDEN.to_owned()).await;
+        mount_acl_ok(&server).await;
+        let outcome = share(&server, EMAIL, Some(LUCY), Some(Rights::Read))
+            .await
+            .unwrap();
+        assert!(outcome.changed);
+    }
+
+    #[tokio::test]
+    async fn stalwart_refusal_is_reported_and_does_not_read_as_auth_expiry() {
+        let server = MockServer::start().await;
+        mount_discovery(&server, "julian", &["/dav/cal/julian/"]).await;
+        mount_collection(&server, collection_xml(""), None).await;
+        mount_principal(&server, principal_xml("lucy", "INDIVIDUAL")).await;
+        Mock::given(method("ACL"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_string(r#"<D:error xmlns:D="DAV:"><D:allowed-principal/></D:error>"#),
+            )
+            .mount(&server)
+            .await;
+        let error = share(&server, EMAIL, None, Some(Rights::Read))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, CaldavError::ShareRefused(m) if m.contains("403") && m.contains("allowed-principal")),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_calendars_reports_owner_rights_and_reads_every_home() {
+        let server = MockServer::start().await;
+        // Assisted discovery off: Stalwart lists one home per account.
+        mount_discovery(&server, "lucy", &["/dav/cal/lucy/", "/dav/cal/julian/"]).await;
+        let item = |href: &str, name: &str, owner: &str, privileges: &[&str]| {
+            let privileges = privileges
+                .iter()
+                .map(|p| format!("<d:privilege><d:{p}/></d:privilege>"))
+                .collect::<Vec<_>>()
+                .concat();
+            format!(
+                "<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:displayname>{name}</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:owner><d:href>{owner}</d:href></d:owner><d:current-user-privilege-set>{privileges}</d:current-user-privilege-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            )
+        };
+        let wrap = |items: String| {
+            format!(
+                r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">{items}</d:multistatus>"#
+            )
+        };
+        let shared_work = item(
+            "/dav/cal/julian/work/",
+            "Work",
+            "/dav/pal/julian/",
+            &[
+                "read",
+                "read-current-user-privilege-set",
+                "write",
+                "write-content",
+                "write-properties",
+            ],
+        );
+        Mock::given(method("PROPFIND"))
+            .and(path("/dav/cal/lucy/"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(wrap(format!(
+                "{}{}",
+                item(
+                    "/dav/cal/lucy/default/",
+                    "Lucy",
+                    "/dav/pal/lucy/",
+                    &["all", "read", "write", "write-acl"]
+                ),
+                // Assisted discovery would also list it here; it must appear once.
+                shared_work
+            ))))
+            .mount(&server)
+            .await;
+        Mock::given(method("PROPFIND"))
+            .and(path("/dav/cal/julian/"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(wrap(format!(
+                "{}{}",
+                shared_work,
+                item(
+                    "/dav/cal/julian/family/",
+                    "Family",
+                    "/dav/pal/julian/",
+                    &["read", "read-current-user-privilege-set"]
+                )
+            ))))
+            .mount(&server)
+            .await;
+
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let calendars = client.list_calendars(TOKEN).await.unwrap();
+        let summary: Vec<(&str, &str, bool)> = calendars
+            .iter()
+            .map(|c| (c.href.as_str(), c.rights, c.shared))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("/dav/cal/lucy/default/", "owner", false),
+                ("/dav/cal/julian/family/", "read", true),
+                ("/dav/cal/julian/work/", "read-write", true),
+            ]
+        );
+        assert_eq!(calendars[1].owner.as_deref(), Some("/dav/pal/julian/"));
+    }
+
+    fn invited(sent_by: Option<&str>, organizer: &str) -> NewEvent {
+        NewEvent {
+            organizer: Some(organizer.to_owned()),
+            sent_by: sent_by.map(ToOwned::to_owned),
+            summary: "Lunch".to_owned(),
+            start: "2030-01-10T12:00:00".to_owned(),
+            end: "2030-01-10T13:00:00".to_owned(),
+            timezone: "Asia/Singapore".to_owned(),
+            description: None,
+            location: None,
+            attendees: vec!["nat@example.net".to_owned()],
+            recurrence_rule: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn on_behalf_create_writes_sent_by_and_reports_queued_invitations() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path_regex(r"^/dav/cal/julian/work/.+\.ics$"))
+            .and(body_string_contains(
+                "ORGANIZER;SENT-BY=\"mailto:lucy@example.org\":mailto:julian@example.org",
+            ))
+            .respond_with(ResponseTemplate::new(201).insert_header("schedule-tag", "\"1\""))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let created = client
+            .create_event(
+                TOKEN,
+                COLLECTION,
+                &invited(Some(EMAIL), "julian@example.org"),
+            )
+            .await
+            .unwrap();
+        assert!(created.invitations_queued);
+        assert!(created.organizer_fallback.is_none());
+        assert_eq!(
+            created.event.organizer.as_deref(),
+            Some("julian@example.org")
+        );
+        assert_eq!(created.event.organizer_sent_by.as_deref(), Some(EMAIL));
+    }
+
+    #[tokio::test]
+    async fn create_without_schedule_tag_reports_no_invitations() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let created = client
+            .create_event(
+                TOKEN,
+                COLLECTION,
+                &invited(Some(EMAIL), "julian@example.org"),
+            )
+            .await
+            .unwrap();
+        assert!(!created.invitations_queued);
+    }
+
+    #[tokio::test]
+    async fn refused_on_behalf_organizer_falls_back_to_the_caller() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(body_string_contains("SENT-BY="))
+            .respond_with(ResponseTemplate::new(412).set_body_string(
+                r#"<D:error xmlns:D="DAV:" xmlns:A="urn:ietf:params:xml:ns:caldav"><A:valid-organizer/></D:error>"#,
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(body_string_contains("ORGANIZER:mailto:lucy@example.org"))
+            .respond_with(ResponseTemplate::new(201).insert_header("schedule-tag", "\"1\""))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let created = client
+            .create_event(
+                TOKEN,
+                COLLECTION,
+                &invited(Some(EMAIL), "julian@example.org"),
+            )
+            .await
+            .unwrap();
+        assert!(
+            created
+                .organizer_fallback
+                .as_deref()
+                .is_some_and(|r| r.contains("valid-organizer"))
+        );
+        assert_eq!(created.event.organizer.as_deref(), Some(EMAIL));
+        assert!(created.event.organizer_sent_by.is_none());
+    }
+
+    #[tokio::test]
+    async fn other_create_failures_do_not_fall_back() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(412))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let error = client
+            .create_event(
+                TOKEN,
+                COLLECTION,
+                &invited(Some(EMAIL), "julian@example.org"),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, CaldavError::Conflict), "{error}");
+    }
+
+    #[test]
+    fn content_lines_split_outside_quotes() {
+        assert_eq!(
+            split_content_line("ORGANIZER;SENT-BY=\"mailto:a@x.org\":mailto:b@x.org"),
+            Some(("ORGANIZER;SENT-BY=\"mailto:a@x.org\"", "mailto:b@x.org"))
+        );
+        assert_eq!(split_content_line("SUMMARY:a:b"), Some(("SUMMARY", "a:b")));
+        assert_eq!(split_content_line("NOCOLON"), None);
+    }
+
+    #[test]
+    fn sent_by_must_not_break_out_of_its_quotes() {
+        let mut event = invited(Some("lucy\"@example.org"), "julian@example.org");
+        assert!(build_new_ics("uid-1", &event).is_err());
+        event.sent_by = Some(EMAIL.to_owned());
+        let ics = build_new_ics("uid-1", &event).unwrap();
+        let parsed = parse_ical_event(&ics, "/x.ics").unwrap();
+        assert_eq!(parsed.organizer.as_deref(), Some("julian@example.org"));
+        assert_eq!(parsed.organizer_sent_by.as_deref(), Some(EMAIL));
     }
 }
