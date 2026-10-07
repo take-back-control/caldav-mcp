@@ -2322,7 +2322,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(result.is_empty());
+        assert_eq!(result.len(), 0);
         server.verify().await;
     }
 

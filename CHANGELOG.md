@@ -9,6 +9,19 @@ Tags from `v0.3.0` are signed. `v0.2.0`, `v0.2.1` and `v0.2.2` are annotated and
 until now. They are not re-cut, because forcing a ref an image already points at
 makes it briefly ambiguous which image it names.
 
+## 0.3.1 - 2026-10-07
+
+### Fixed
+
+- Reclaim MCP sessions whose worker transport is gone. rmcp creates a session
+  for every session-less POST and drops it without `close_session` when the
+  body is not `initialize`; those dead handles counted against the cap until,
+  after weeks of uptime, every new `initialize` was refused with "session cap
+  reached" while `/health` stayed green. Dead sessions are now closed before
+  every cap check and by a 60-second background sweeper; live sessions are
+  never touched, and rmcp's 30-minute keep-alive still ends idle ones.
+- Raise the session cap from 256 to 2048.
+
 ## 0.3.0 - 2026-09-06
 
 ### Added
