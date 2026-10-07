@@ -725,6 +725,6 @@ mod reclaim_tests {
         let (id, _worker) = manager.create_session().await.unwrap();
         manager.close_session(&id).await.unwrap();
         assert_eq!(manager.session_count().await, 0);
-        assert!(manager.workers().is_empty());
+        assert_eq!(manager.workers().len(), 0);
     }
 }
