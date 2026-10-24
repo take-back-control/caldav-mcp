@@ -969,14 +969,15 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         for (tool, (name, read_only, destructive)) in tools.iter().zip(expected) {
-            let hints = tool
-                .annotations
-                .as_ref()
-                .unwrap_or_else(|| panic!("{name} has no annotations"));
-            assert_eq!(hints.read_only_hint, Some(read_only), "{name} read_only");
+            let hints = tool.annotations.as_ref();
             assert_eq!(
-                hints.destructive_hint.unwrap_or(false),
-                destructive,
+                hints.map(|hints| hints.read_only_hint),
+                Some(Some(read_only)),
+                "{name} read_only"
+            );
+            assert_eq!(
+                hints.map(|hints| hints.destructive_hint.unwrap_or(false)),
+                Some(destructive),
                 "{name} destructive"
             );
         }

@@ -2435,10 +2435,10 @@ mod tests {
             .list_events("token", "/dav/cal/u/default/", "2026-08-01", "2026-08-31")
             .await;
 
-        let Err(CaldavError::InvalidInput(message)) = result else {
-            panic!("expected InvalidInput, got {result:?}");
-        };
-        assert!(message.contains("narrow"), "{message}");
+        assert!(
+            matches!(&result, Err(CaldavError::InvalidInput(message)) if message.contains("narrow")),
+            "{result:?}"
+        );
     }
 
     /// The cap is on what the tool returns, not on what it reads: a search
@@ -2520,10 +2520,10 @@ mod tests {
             .free_busy("token", &hrefs, "2026-08-01", "2026-08-31")
             .await;
 
-        let Err(CaldavError::InvalidInput(message)) = result else {
-            panic!("expected InvalidInput, got {result:?}");
-        };
-        assert!(message.contains("narrow"), "{message}");
+        assert!(
+            matches!(&result, Err(CaldavError::InvalidInput(message)) if message.contains("narrow")),
+            "{result:?}"
+        );
     }
 
     #[tokio::test]
