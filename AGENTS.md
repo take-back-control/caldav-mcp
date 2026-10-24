@@ -71,6 +71,10 @@ cargo test --all-features --locked
 - A clean, previously verified lockfile can become vulnerable when RustSec
   publishes a new advisory. Keep `cargo audit` in CI and use the narrowest
   compatible transitive update when the patched release needs no API change.
+  A push-triggered audit is only as fresh as the last push: v0.3.1 stayed
+  green on its exact head while seven advisories landed against its rustls
+  stack. `.forgejo/workflows/advisories.yml` runs daily for that reason; read
+  its latest run, not the commit status, before calling the lockfile clean.
 - A security-critical allowlist that is absent must fail visibly at startup;
   silently turning it into an empty list makes every OAuth attempt fail later
   with a misleading client error and hides operator misconfiguration.

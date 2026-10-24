@@ -97,7 +97,9 @@ After deployment:
 3. Complete OAuth from every supported MCP client.
 4. Run `whoami` and `list_calendars`.
 5. Create a uniquely named disposable event, then list, search, update and
-   delete it using the returned href and ETag.
+   delete it using the returned href and ETag. Do this as a dedicated fixture
+   identity in a calendar created for the run, never in a person's real
+   calendar: a test event there syncs to their devices and can notify.
 6. Run `free_busy` across the same window.
 7. Confirm metrics advanced and logs contain no bearer or calendar content.
 
