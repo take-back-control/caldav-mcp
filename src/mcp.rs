@@ -479,7 +479,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "List events in one calendar whose instances overlap a time window. Recurrences are expanded by the CalDAV server.",
+        description = "List events in one calendar whose instances overlap a time window. Recurrences are expanded by the CalDAV server. Refuses a window holding more than 5000 instances; narrow it and call again.",
         annotations(title = "List events", read_only_hint = true, idempotent_hint = true)
     )]
     async fn list_events(
@@ -520,7 +520,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Search event text within one calendar and a required time window.",
+        description = "Search event text within one calendar and a required time window. Refuses more than 5000 matches; narrow the window or the query.",
         annotations(title = "Search events", read_only_hint = true, idempotent_hint = true)
     )]
     async fn search_events(
@@ -848,7 +848,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Return busy event intervals across selected calendars for a time window. Cancelled and transparent events are excluded.",
+        description = "Return busy event intervals across selected calendars for a time window. Cancelled and transparent events are excluded. Refuses more than 5000 intervals in total, rather than returning a partial list that would read as free time.",
         annotations(title = "Free busy", read_only_hint = true, idempotent_hint = true)
     )]
     async fn free_busy(
@@ -934,5 +934,64 @@ mod tests {
     #[test]
     fn default_timezone_is_singapore() {
         assert_eq!(default_timezone(), "Asia/Singapore");
+    }
+
+    /// (name, read-only, destructive). Clients decide whether to ask before a
+    /// call from these hints, so a write that loses `read_only_hint = false`
+    /// or a delete that loses `destructive_hint` runs unconfirmed.
+    const CATALOGUE: [(&str, bool, bool); 10] = [
+        ("whoami", true, false),
+        ("list_calendars", true, false),
+        ("list_events", true, false),
+        ("search_events", true, false),
+        ("get_event_raw", true, false),
+        ("free_busy", true, false),
+        ("create_event", false, false),
+        ("update_event", false, false),
+        ("delete_occurrence", false, true),
+        ("delete_event", false, true),
+    ];
+
+    #[test]
+    fn tool_catalogue_and_hints_are_exact() {
+        let mut tools = CaldavMcpService::caldav_router().list_all();
+        tools.sort_by(|left, right| left.name.cmp(&right.name));
+        let mut expected = CATALOGUE.to_vec();
+        expected.sort_by_key(|(name, _, _)| *name);
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_ref())
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|(name, _, _)| *name)
+                .collect::<Vec<_>>(),
+        );
+        for (tool, (name, read_only, destructive)) in tools.iter().zip(expected) {
+            let hints = tool
+                .annotations
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name} has no annotations"));
+            assert_eq!(hints.read_only_hint, Some(read_only), "{name} read_only");
+            assert_eq!(
+                hints.destructive_hint.unwrap_or(false),
+                destructive,
+                "{name} destructive"
+            );
+        }
+    }
+
+    /// The README listed eight of ten tools for two releases. Each tool must
+    /// appear there as a table row, not merely somewhere in the prose.
+    #[test]
+    fn readme_documents_every_tool() {
+        let readme = include_str!("../README.md");
+        for (name, _, _) in CATALOGUE {
+            assert!(
+                readme.contains(&format!("| `{name}` |")),
+                "README.md has no row for `{name}`"
+            );
+        }
     }
 }
