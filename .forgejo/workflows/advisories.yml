@@ -1,11 +1,11 @@
 name: Advisories
 
 # RustSec publishes on its own schedule, not on ours. CI ran `cargo audit`
-# green on v0.3.1 on 2026-10-07; between 2026-10-13 and 2026-10-20 seven
-# advisories landed against crates in that lockfile, four of them in the rustls
-# production uses for every request to Stalwart and Logto, and nothing ran to
-# notice because nothing was pushed. A green status that predates the advisory
-# database is not a clean audit.
+# green on v0.3.1 on 2026-10-07; by 2026-10-23 twelve advisories had been added
+# against that lockfile, six of them in the rustls stack production uses for
+# every request to Stalwart and Logto, and nothing ran to notice because nothing
+# was pushed. A green status that predates the advisory database is not a clean
+# audit.
 #
 # Daily, and `workflow_dispatch` so it can be run on demand after a disclosure.
 # No docker job: this reports, it does not build or publish.
@@ -41,12 +41,15 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-
-      # Same advisory checks the push pipeline runs, deliberately duplicated
-      # rather than shared: a scheduled run that silently stopped covering one
-      # would look identical to one that passed.
+      # The same advisory checks ci.yml runs on push (`cargo audit` and the
+      # `advisories` section of cargo-deny), deliberately duplicated rather than
+      # shared: a scheduled run that silently stopped covering one would look
+      # identical to one that passed. `--force` because the cached binary is
+      # otherwise reused until the lockfile changes, and a binary older than
+      # the advisory-db format fails every run until someone pushes.
       - name: audit
         run: |
-          [ -x ~/.cargo/bin/cargo-audit ] || cargo install --locked cargo-audit
+          cargo install --locked --force cargo-audit
           cargo audit
       - uses: EmbarkStudios/cargo-deny-action@6c8f9facfa5047ec02d8485b6bf52b587b7777d1  # v2
         with: { command: check advisories }

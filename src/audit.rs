@@ -69,6 +69,10 @@ pub const RATE_LIMITED_CODE: i32 = -32029;
 /// JSON-RPC application code: the Logto bearer expired / was rejected by
 /// Stalwart. Used by `react_to_auth_expiry` to mark the rewritten error.
 pub const AUTH_EXPIRED_CODE: i32 = -32028;
+/// JSON-RPC application code: a read matched more event instances than one
+/// tool call returns. Distinct from `invalid_params` so a user repeatedly
+/// hitting the cap is visible in the audit log.
+pub const RESULT_CAP_CODE: i32 = -32027;
 
 #[must_use]
 pub const fn error_class(err: &ErrorData) -> &'static str {
@@ -80,6 +84,7 @@ pub const fn error_class(err: &ErrorData) -> &'static str {
         -32603 => "internal",
         RATE_LIMITED_CODE => "rate_limited",
         AUTH_EXPIRED_CODE => "auth_expired",
+        RESULT_CAP_CODE => "result_cap",
         _ => "other",
     }
 }
@@ -152,6 +157,7 @@ pub fn introspect(token_hash: &str, outcome: &'static str, started: Instant, use
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use rmcp::model::ErrorCode;
 
     #[test]
     fn token_hash_is_16_hex_chars() {
@@ -190,6 +196,10 @@ mod tests {
         assert_eq!(
             error_class(&ErrorData::invalid_params("x", None)),
             "invalid_params"
+        );
+        assert_eq!(
+            error_class(&ErrorData::new(ErrorCode(RESULT_CAP_CODE), "x", None)),
+            "result_cap"
         );
     }
 

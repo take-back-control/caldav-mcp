@@ -19,26 +19,33 @@ makes it briefly ambiguous which image it names.
   the TLS stack every request to Stalwart and the identity provider uses;
   `tokio` 1.54.1 (RUSTSEC-2026-0386, unsound); `quinn-proto` 0.11.19
   (RUSTSEC-2026-0338 to -0342, lockfile only, not compiled in); and the yanked
-  `chacha20` 0.10.1 to 0.10.2.
+  `chacha20` 0.10.1 to 0.10.2. Re-resolution also moved the dev-only
+  `tempfile`'s `getrandom` from 0.4.3 to 0.3.4.
 
 ### Changed
 
 - `list_events`, `search_events` and `free_busy` refuse a result of more than
   5000 event instances and ask the caller to narrow the window. They refuse
   rather than truncate, because a truncated `free_busy` reads as free time.
-  `search_events` counts matches, not the instances it scans.
+  `search_events` counts matches, not the instances it scans. The refusal
+  carries JSON-RPC code -32027 and is audited as `result_cap`, so a user
+  repeatedly hitting the cap is distinguishable from a malformed request.
 
 ### Added
 
 - A daily `Advisories` workflow running `cargo audit` and `cargo deny check
   advisories`, so an advisory published between pushes is reported rather
-  than hidden behind the last green run.
+  than hidden behind the last green run. Push CI's `cargo deny` now checks
+  `advisories` as well, which it previously skipped, so a yanked crate fails
+  both.
 
 ### Documentation
 
 - The README documents all ten tools; `get_event_raw` and `delete_occurrence`
-  were missing. A test now fails if a tool has no README row or if a tool's
-  read-only or destructive hint changes.
+  were missing, and `delete_occurrence` now says that
+  `send_scheduling_messages: true` proceeds past its attendee refusal. A test
+  now fails if a tool has no README row or if a tool's read-only or
+  destructive hint changes, including a hint being dropped.
 
 ## 0.3.1 - 2026-10-07
 

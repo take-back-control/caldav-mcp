@@ -21,7 +21,7 @@ that deployment's identity provider; it is not a public calendar service.
 | `get_event_raw` | Returns a calendar object exactly as stored, with its ETag; the only read that shows a series' `RRULE`, `EXDATE` and `RDATE`. |
 | `create_event` | Creates an event; writes `ORGANIZER` when there are attendees, so they are actually invited. |
 | `update_event` | Patches an event under ETag concurrency, preserving untouched properties and alarms. |
-| `delete_occurrence` | Removes one occurrence of a recurring series in one conditional `PUT`; refuses when the event has attendees, because the resulting mail cannot be suppressed. |
+| `delete_occurrence` | Removes one occurrence of a recurring series in one conditional `PUT`. Refuses by default when the event has attendees, because the resulting mail cannot be suppressed; `send_scheduling_messages: true` proceeds and mails them. |
 | `delete_event` | Deletes an event by href, optionally guarded by its ETag. |
 | `free_busy` | Busy intervals across calendars, excluding cancelled and transparent events. |
 
@@ -158,7 +158,7 @@ cargo fmt --all --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-features --locked
 cargo audit
-cargo deny check bans licenses sources
+cargo deny check advisories bans licenses sources
 ```
 
 ## Release and deployment

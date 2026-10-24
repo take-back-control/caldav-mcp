@@ -78,6 +78,12 @@ pub enum CaldavError {
         .0.join(", ")
     )]
     SchedulingRefused(Vec<String>),
+    /// The result exceeded [`MAX_RESULT_EVENTS`]. Its own variant rather than
+    /// `InvalidInput`, so the audit line records `result_cap` and an operator
+    /// can tell a user repeatedly hitting the cap from a malformed date. The
+    /// payload is the remedy for the calling tool.
+    #[error("the result exceeded {MAX_RESULT_EVENTS} event instances; {0}")]
+    ResultCapExceeded(&'static str),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -404,7 +410,7 @@ impl CaldavClient {
         end: &str,
     ) -> Result<Vec<Event>, CaldavError> {
         let events = self.query_events(token, calendar_href, start, end).await?;
-        ensure_within_result_cap(events.len())?;
+        ensure_within_result_cap(events.len(), "narrow the time window")?;
         Ok(events)
     }
 
@@ -488,7 +494,7 @@ impl CaldavClient {
                 .any(|value| value.to_lowercase().contains(&query))
             })
             .collect();
-        ensure_within_result_cap(matches.len())?;
+        ensure_within_result_cap(matches.len(), "narrow the time window or the query")?;
         Ok(matches)
     }
 
@@ -769,7 +775,7 @@ impl CaldavClient {
                 });
             }
             // Checked per calendar so a refusal stops reading the rest.
-            ensure_within_result_cap(busy.len())?;
+            ensure_within_result_cap(busy.len(), "narrow the time window or the calendars")?;
         }
         busy.sort_by(|left, right| {
             left.start
@@ -1034,12 +1040,9 @@ fn parse_calendars_xml(xml: &str) -> Result<Vec<Calendar>, CaldavError> {
     Ok(calendars)
 }
 
-fn ensure_within_result_cap(count: usize) -> Result<(), CaldavError> {
+const fn ensure_within_result_cap(count: usize, remedy: &'static str) -> Result<(), CaldavError> {
     if count > MAX_RESULT_EVENTS {
-        return Err(CaldavError::InvalidInput(format!(
-            "the window matched more than {MAX_RESULT_EVENTS} event instances; \
-             narrow the time window or the calendars"
-        )));
+        return Err(CaldavError::ResultCapExceeded(remedy));
     }
     Ok(())
 }
@@ -2436,7 +2439,10 @@ mod tests {
             .await;
 
         assert!(
-            matches!(&result, Err(CaldavError::InvalidInput(message)) if message.contains("narrow")),
+            matches!(
+                &result,
+                Err(CaldavError::ResultCapExceeded("narrow the time window"))
+            ),
             "{result:?}"
         );
     }
@@ -2490,7 +2496,12 @@ mod tests {
             .await;
 
         assert!(
-            matches!(result, Err(CaldavError::InvalidInput(_))),
+            matches!(
+                result,
+                Err(CaldavError::ResultCapExceeded(
+                    "narrow the time window or the query"
+                ))
+            ),
             "{result:?}"
         );
     }
@@ -2521,7 +2532,12 @@ mod tests {
             .await;
 
         assert!(
-            matches!(&result, Err(CaldavError::InvalidInput(message)) if message.contains("narrow")),
+            matches!(
+                &result,
+                Err(CaldavError::ResultCapExceeded(
+                    "narrow the time window or the calendars"
+                ))
+            ),
             "{result:?}"
         );
     }

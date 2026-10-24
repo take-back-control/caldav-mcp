@@ -138,6 +138,11 @@ fn map_caldav_err(error: CaldavError) -> ErrorData {
         | CaldavError::NotFound
         | CaldavError::Conflict
         | CaldavError::SchedulingRefused(_) => ErrorData::invalid_params(error.to_string(), None),
+        CaldavError::ResultCapExceeded(_) => ErrorData::new(
+            rmcp::model::ErrorCode(audit::RESULT_CAP_CODE),
+            error.to_string(),
+            None,
+        ),
         other => ErrorData::internal_error(other.to_string(), None),
     }
 }
@@ -747,7 +752,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Remove one occurrence from a recurring series: adds its EXDATE to the master component and deletes any override for it, in a single conditional PUT. The EXDATE's value type and TZID are taken from the series' DTSTART, so the exclusion matches what the RRULE generates. recurrence_id is trusted as given: this does not expand the RRULE to confirm the occurrence exists, so an unmatched value writes an EXDATE that excludes nothing. Refuses when the event has attendees, because the resulting calendar mail cannot be recalled and CalDAV offers no way to suppress it for this kind of write.",
+        description = "Remove one occurrence from a recurring series: adds its EXDATE to the master component and deletes any override for it, in a single conditional PUT. The EXDATE's value type and TZID are taken from the series' DTSTART, so the exclusion matches what the RRULE generates. recurrence_id is trusted as given: this does not expand the RRULE to confirm the occurrence exists, so an unmatched value writes an EXDATE that excludes nothing. Refuses by default when the event has attendees, because the resulting calendar mail cannot be recalled and CalDAV offers no way to suppress it for this kind of write; send_scheduling_messages=true proceeds and mails them.",
         annotations(
             title = "Delete occurrence",
             read_only_hint = false,
@@ -975,12 +980,30 @@ mod tests {
                 Some(Some(read_only)),
                 "{name} read_only"
             );
+            // Exact, not `unwrap_or(false)`: under the MCP spec an absent
+            // destructive hint on a non-read-only tool means destructive, so
+            // dropping `destructive_hint = false` changes what clients show.
+            // Read-only tools declare none, and that absence is pinned too.
+            let expected_destructive = if read_only { None } else { Some(destructive) };
             assert_eq!(
-                hints.map(|hints| hints.destructive_hint.unwrap_or(false)),
-                Some(destructive),
+                hints.map(|hints| hints.destructive_hint),
+                Some(expected_destructive),
                 "{name} destructive"
             );
         }
+    }
+
+    /// The cap refusal must reach the audit log as its own class; folded into
+    /// `invalid_params` it is indistinguishable from a malformed date.
+    #[test]
+    fn result_cap_refusal_has_its_own_error_class() {
+        let error = map_caldav_err(CaldavError::ResultCapExceeded("narrow the time window"));
+        assert_eq!(error.code.0, audit::RESULT_CAP_CODE);
+        assert_eq!(audit::error_class(&error), "result_cap");
+        assert!(
+            error.message.contains("narrow the time window"),
+            "{error:?}"
+        );
     }
 
     /// The README listed eight of ten tools for two releases. Each tool must
