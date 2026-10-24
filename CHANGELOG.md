@@ -9,6 +9,44 @@ Tags from `v0.3.0` are signed. `v0.2.0`, `v0.2.1` and `v0.2.2` are annotated and
 until now. They are not re-cut, because forcing a ref an image already points at
 makes it briefly ambiguous which image it names.
 
+## 0.3.2 - 2026-10-24
+
+### Security
+
+- Patch dependency advisories published after 0.3.1 shipped: `rustls`
+  0.23.46 (RUSTSEC-2026-0346, -0347, -0348, -0349), `rustls-webpki` 0.103.16
+  (RUSTSEC-2026-0382) and `webpki-roots` 1.0.11 (RUSTSEC-2026-0381), all in
+  the TLS stack every request to Stalwart and the identity provider uses;
+  `tokio` 1.54.1 (RUSTSEC-2026-0386, unsound); `quinn-proto` 0.11.19
+  (RUSTSEC-2026-0338 to -0342, lockfile only, not compiled in); and the yanked
+  `chacha20` 0.10.1 to 0.10.2. Re-resolution also moved the dev-only
+  `tempfile`'s `getrandom` from 0.4.3 to 0.3.4.
+
+### Changed
+
+- `list_events`, `search_events` and `free_busy` refuse a result of more than
+  5000 event instances and ask the caller to narrow the window. They refuse
+  rather than truncate, because a truncated `free_busy` reads as free time.
+  `search_events` counts matches, not the instances it scans. The refusal
+  carries JSON-RPC code -32027 and is audited as `result_cap`, so a user
+  repeatedly hitting the cap is distinguishable from a malformed request.
+
+### Added
+
+- A daily `Advisories` workflow running `cargo audit` and `cargo deny check
+  advisories`, so an advisory published between pushes is reported rather
+  than hidden behind the last green run. Push CI's `cargo deny` now checks
+  `advisories` as well, which it previously skipped, so a yanked crate fails
+  both.
+
+### Documentation
+
+- The README documents all ten tools; `get_event_raw` and `delete_occurrence`
+  were missing, and `delete_occurrence` now says that
+  `send_scheduling_messages: true` proceeds past its attendee refusal. A test
+  now fails if a tool has no README row or if a tool's read-only or
+  destructive hint changes, including a hint being dropped.
+
 ## 0.3.1 - 2026-10-07
 
 ### Fixed

@@ -138,6 +138,11 @@ fn map_caldav_err(error: CaldavError) -> ErrorData {
         | CaldavError::NotFound
         | CaldavError::Conflict
         | CaldavError::SchedulingRefused(_) => ErrorData::invalid_params(error.to_string(), None),
+        CaldavError::ResultCapExceeded(_) => ErrorData::new(
+            rmcp::model::ErrorCode(audit::RESULT_CAP_CODE),
+            error.to_string(),
+            None,
+        ),
         other => ErrorData::internal_error(other.to_string(), None),
     }
 }
@@ -479,7 +484,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "List events in one calendar whose instances overlap a time window. Recurrences are expanded by the CalDAV server.",
+        description = "List events in one calendar whose instances overlap a time window. Recurrences are expanded by the CalDAV server. Refuses a window holding more than 5000 instances; narrow it and call again.",
         annotations(title = "List events", read_only_hint = true, idempotent_hint = true)
     )]
     async fn list_events(
@@ -520,7 +525,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Search event text within one calendar and a required time window.",
+        description = "Search event text within one calendar and a required time window. Refuses more than 5000 matches; narrow the window or the query.",
         annotations(title = "Search events", read_only_hint = true, idempotent_hint = true)
     )]
     async fn search_events(
@@ -747,7 +752,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Remove one occurrence from a recurring series: adds its EXDATE to the master component and deletes any override for it, in a single conditional PUT. The EXDATE's value type and TZID are taken from the series' DTSTART, so the exclusion matches what the RRULE generates. recurrence_id is trusted as given: this does not expand the RRULE to confirm the occurrence exists, so an unmatched value writes an EXDATE that excludes nothing. Refuses when the event has attendees, because the resulting calendar mail cannot be recalled and CalDAV offers no way to suppress it for this kind of write.",
+        description = "Remove one occurrence from a recurring series: adds its EXDATE to the master component and deletes any override for it, in a single conditional PUT. The EXDATE's value type and TZID are taken from the series' DTSTART, so the exclusion matches what the RRULE generates. recurrence_id is trusted as given: this does not expand the RRULE to confirm the occurrence exists, so an unmatched value writes an EXDATE that excludes nothing. Refuses by default when the event has attendees, because the resulting calendar mail cannot be recalled and CalDAV offers no way to suppress it for this kind of write; send_scheduling_messages=true proceeds and mails them.",
         annotations(
             title = "Delete occurrence",
             read_only_hint = false,
@@ -848,7 +853,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Return busy event intervals across selected calendars for a time window. Cancelled and transparent events are excluded.",
+        description = "Return busy event intervals across selected calendars for a time window. Cancelled and transparent events are excluded. Refuses more than 5000 intervals in total, rather than returning a partial list that would read as free time.",
         annotations(title = "Free busy", read_only_hint = true, idempotent_hint = true)
     )]
     async fn free_busy(
@@ -934,5 +939,83 @@ mod tests {
     #[test]
     fn default_timezone_is_singapore() {
         assert_eq!(default_timezone(), "Asia/Singapore");
+    }
+
+    /// (name, read-only, destructive). Clients decide whether to ask before a
+    /// call from these hints, so a write that loses `read_only_hint = false`
+    /// or a delete that loses `destructive_hint` runs unconfirmed.
+    const CATALOGUE: [(&str, bool, bool); 10] = [
+        ("whoami", true, false),
+        ("list_calendars", true, false),
+        ("list_events", true, false),
+        ("search_events", true, false),
+        ("get_event_raw", true, false),
+        ("free_busy", true, false),
+        ("create_event", false, false),
+        ("update_event", false, false),
+        ("delete_occurrence", false, true),
+        ("delete_event", false, true),
+    ];
+
+    #[test]
+    fn tool_catalogue_and_hints_are_exact() {
+        let mut tools = CaldavMcpService::caldav_router().list_all();
+        tools.sort_by(|left, right| left.name.cmp(&right.name));
+        let mut expected = CATALOGUE.to_vec();
+        expected.sort_by_key(|(name, _, _)| *name);
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_ref())
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|(name, _, _)| *name)
+                .collect::<Vec<_>>(),
+        );
+        for (tool, (name, read_only, destructive)) in tools.iter().zip(expected) {
+            let hints = tool.annotations.as_ref();
+            assert_eq!(
+                hints.map(|hints| hints.read_only_hint),
+                Some(Some(read_only)),
+                "{name} read_only"
+            );
+            // Exact, not `unwrap_or(false)`: under the MCP spec an absent
+            // destructive hint on a non-read-only tool means destructive, so
+            // dropping `destructive_hint = false` changes what clients show.
+            // Read-only tools declare none, and that absence is pinned too.
+            let expected_destructive = if read_only { None } else { Some(destructive) };
+            assert_eq!(
+                hints.map(|hints| hints.destructive_hint),
+                Some(expected_destructive),
+                "{name} destructive"
+            );
+        }
+    }
+
+    /// The cap refusal must reach the audit log as its own class; folded into
+    /// `invalid_params` it is indistinguishable from a malformed date.
+    #[test]
+    fn result_cap_refusal_has_its_own_error_class() {
+        let error = map_caldav_err(CaldavError::ResultCapExceeded("narrow the time window"));
+        assert_eq!(error.code.0, audit::RESULT_CAP_CODE);
+        assert_eq!(audit::error_class(&error), "result_cap");
+        assert!(
+            error.message.contains("narrow the time window"),
+            "{error:?}"
+        );
+    }
+
+    /// The README listed eight of ten tools for two releases. Each tool must
+    /// appear there as a table row, not merely somewhere in the prose.
+    #[test]
+    fn readme_documents_every_tool() {
+        let readme = include_str!("../README.md");
+        for (name, _, _) in CATALOGUE {
+            assert!(
+                readme.contains(&format!("| `{name}` |")),
+                "README.md has no row for `{name}`"
+            );
+        }
     }
 }

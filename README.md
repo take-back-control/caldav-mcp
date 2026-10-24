@@ -12,14 +12,22 @@ that deployment's identity provider; it is not a public calendar service.
 
 ## Capabilities
 
-- `whoami`
-- `list_calendars`
-- `list_events`
-- `search_events`
-- `create_event`
-- `update_event`
-- `delete_event`
-- `free_busy`
+| Tool | What it does |
+| --- | --- |
+| `whoami` | Verifies the Logto identity against Stalwart and returns the principal and calendar-home hrefs. |
+| `list_calendars` | Lists the user's VEVENT-capable calendars. |
+| `list_events` | Lists event instances in one calendar overlapping a window; the server expands recurrences. |
+| `search_events` | Case-insensitive text search over one calendar within a required window. |
+| `get_event_raw` | Returns a calendar object exactly as stored, with its ETag; the only read that shows a series' `RRULE`, `EXDATE` and `RDATE`. |
+| `create_event` | Creates an event; writes `ORGANIZER` when there are attendees, so they are actually invited. |
+| `update_event` | Patches an event under ETag concurrency, preserving untouched properties and alarms. |
+| `delete_occurrence` | Removes one occurrence of a recurring series in one conditional `PUT`. Refuses by default when the event has attendees, because the resulting mail cannot be suppressed; `send_scheduling_messages: true` proceeds and mails them. |
+| `delete_event` | Deletes an event by href, optionally guarded by its ETag. |
+| `free_busy` | Busy intervals across calendars, excluding cancelled and transparent events. |
+
+`list_events`, `search_events` and `free_busy` refuse a result of more than
+5000 event instances instead of truncating it; narrow the window and call
+again. Windows are limited to 366 days.
 
 Offset-free date-times default to `Asia/Singapore`. RFC 3339 offsets are
 preserved as instants and rendered as UTC. All-day end dates are exclusive.
@@ -150,7 +158,7 @@ cargo fmt --all --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-features --locked
 cargo audit
-cargo deny check bans licenses sources
+cargo deny check advisories bans licenses sources
 ```
 
 ## Release and deployment
@@ -162,7 +170,9 @@ and GHCR image are mirrors.
 
 The maintained `kampong.social` beta and production deployments are defined in
 the separate Forge `oddie-apps/platform` GitOps repository. They pin immutable
-image digests, and ArgoCD reconciles those manifests to the cluster. A release
+image digests, and ArgoCD reconciles those manifests to the cluster. Beta
+images are built only from pushes to the `beta` branch, so beta does not move
+until that branch is fast-forwarded to the commit being released. A release
 is exercised on beta with the authenticated verification sequence in
 [the deployment guide](docs/deployment.md) before a separately reviewed
 production promotion. This service is stateless and has no database migration

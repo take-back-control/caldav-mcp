@@ -1,0 +1,55 @@
+name: Advisories
+
+# RustSec publishes on its own schedule, not on ours. CI ran `cargo audit`
+# green on v0.3.1 on 2026-10-07; by 2026-10-23 twelve advisories had been added
+# against that lockfile, six of them in the rustls stack production uses for
+# every request to Stalwart and Logto, and nothing ran to notice because nothing
+# was pushed. A green status that predates the advisory database is not a clean
+# audit.
+#
+# Daily, and `workflow_dispatch` so it can be run on demand after a disclosure.
+# No docker job: this reports, it does not build or publish.
+on:
+  schedule:
+    - cron: "23 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  advisories:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with: { persist-credentials: false }
+      # Same pin and explicit toolchain as ci.yml; see the comments there.
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772  # v1
+        with:
+          toolchain: stable
+      # Restore only: ci.yml is the sole writer of this key, and a save from
+      # here would publish an entry holding no `target` under its name.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      # The same advisory checks ci.yml runs on push (`cargo audit` and the
+      # `advisories` section of cargo-deny), deliberately duplicated rather than
+      # shared: a scheduled run that silently stopped covering one would look
+      # identical to one that passed. `--force` because the cached binary is
+      # otherwise reused until the lockfile changes, and a binary older than
+      # the advisory-db format fails every run until someone pushes.
+      - name: audit
+        run: |
+          cargo install --locked --force cargo-audit
+          cargo audit
+      - uses: EmbarkStudios/cargo-deny-action@6c8f9facfa5047ec02d8485b6bf52b587b7777d1  # v2
+        with: { command: check advisories }

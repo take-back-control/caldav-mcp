@@ -18,7 +18,7 @@ cargo fmt --all --check
 cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-features --locked
 cargo audit
-cargo deny check bans licenses sources
+cargo deny check advisories bans licenses sources
 ```
 
 Add regression tests for bug fixes. Keep environment-specific values in

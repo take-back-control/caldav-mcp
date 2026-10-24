@@ -49,7 +49,7 @@ jobs:
           [ -x ~/.cargo/bin/cargo-audit ] || cargo install --locked cargo-audit
           cargo audit
       - uses: EmbarkStudios/cargo-deny-action@6c8f9facfa5047ec02d8485b6bf52b587b7777d1  # v2
-        with: { command: check bans licenses sources }
+        with: { command: check advisories bans licenses sources }
 
   # buildctl talks to Pada's buildkitd over TCP. Registry-backed layer cache.
   docker:

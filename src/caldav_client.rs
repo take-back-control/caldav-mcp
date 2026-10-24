@@ -33,6 +33,12 @@ const MAX_LOCATION_BYTES: usize = 8 * 1024;
 const MAX_ATTENDEES: usize = 200;
 const MAX_RECURRENCE_RULE_BYTES: usize = 2048;
 const MAX_FREE_BUSY_CALENDARS: usize = 256;
+/// Most event instances one tool call returns. The 16 MiB response limit
+/// bounds what is read from one calendar, not what is handed back: `free_busy`
+/// reads up to 256 calendars, and a year of a dense calendar is thousands of
+/// instances that a client pays for in context. Exceeding it refuses rather
+/// than truncates, because a truncated `free_busy` reads as free time.
+const MAX_RESULT_EVENTS: usize = 5000;
 const DEFAULT_TIMEZONE: &str = "Asia/Singapore";
 
 #[derive(Debug, Error)]
@@ -72,6 +78,12 @@ pub enum CaldavError {
         .0.join(", ")
     )]
     SchedulingRefused(Vec<String>),
+    /// The result exceeded [`MAX_RESULT_EVENTS`]. Its own variant rather than
+    /// `InvalidInput`, so the audit line records `result_cap` and an operator
+    /// can tell a user repeatedly hitting the cap from a malformed date. The
+    /// payload is the remedy for the calling tool.
+    #[error("the result exceeded {MAX_RESULT_EVENTS} event instances; {0}")]
+    ResultCapExceeded(&'static str),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -397,6 +409,20 @@ impl CaldavClient {
         start: &str,
         end: &str,
     ) -> Result<Vec<Event>, CaldavError> {
+        let events = self.query_events(token, calendar_href, start, end).await?;
+        ensure_within_result_cap(events.len(), "narrow the time window")?;
+        Ok(events)
+    }
+
+    /// Every instance overlapping the window, uncapped. Callers apply
+    /// [`MAX_RESULT_EVENTS`] to what they return, not to what they scan.
+    async fn query_events(
+        &self,
+        token: &str,
+        calendar_href: &str,
+        start: &str,
+        end: &str,
+    ) -> Result<Vec<Event>, CaldavError> {
         let start = parse_input_temporal(start, DEFAULT_TIMEZONE)?;
         let end = parse_input_temporal(end, DEFAULT_TIMEZONE)?;
         let (start_utc, end_utc) = temporal_range(&start, &end, DEFAULT_TIMEZONE)?;
@@ -452,8 +478,8 @@ impl CaldavClient {
         query: &str,
     ) -> Result<Vec<Event>, CaldavError> {
         let query = query.to_lowercase();
-        let events = self.list_events(token, calendar_href, start, end).await?;
-        Ok(events
+        let events = self.query_events(token, calendar_href, start, end).await?;
+        let matches: Vec<Event> = events
             .into_iter()
             .filter(|event| {
                 [
@@ -467,7 +493,9 @@ impl CaldavClient {
                 .chain(event.attendees.iter().map(String::as_str))
                 .any(|value| value.to_lowercase().contains(&query))
             })
-            .collect())
+            .collect();
+        ensure_within_result_cap(matches.len(), "narrow the time window or the query")?;
+        Ok(matches)
     }
 
     pub async fn create_event(
@@ -728,7 +756,7 @@ impl CaldavClient {
 
         let mut busy = Vec::new();
         for calendar_href in unique_hrefs {
-            let events = self.list_events(token, calendar_href, start, end).await?;
+            let events = self.query_events(token, calendar_href, start, end).await?;
             for event in events {
                 if event.status.as_deref() == Some("CANCELLED")
                     || event.transparency.as_deref() == Some("TRANSPARENT")
@@ -746,6 +774,8 @@ impl CaldavClient {
                     summary: event.summary,
                 });
             }
+            // Checked per calendar so a refusal stops reading the rest.
+            ensure_within_result_cap(busy.len(), "narrow the time window or the calendars")?;
         }
         busy.sort_by(|left, right| {
             left.start
@@ -1008,6 +1038,13 @@ fn parse_calendars_xml(xml: &str) -> Result<Vec<Calendar>, CaldavError> {
     }
     calendars.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(calendars)
+}
+
+const fn ensure_within_result_cap(count: usize, remedy: &'static str) -> Result<(), CaldavError> {
+    if count > MAX_RESULT_EVENTS {
+        return Err(CaldavError::ResultCapExceeded(remedy));
+    }
+    Ok(())
 }
 
 fn parse_events_xml(xml: &str) -> Result<Vec<Event>, CaldavError> {
@@ -2037,6 +2074,7 @@ fn generate_uid() -> String {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
     use wiremock::matchers::{body_string_contains, header, method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -2338,6 +2376,197 @@ mod tests {
             .await;
 
         assert!(matches!(result, Err(CaldavError::InvalidInput(_))));
+    }
+
+    /// A multistatus holding `count` one-hour events starting 2026-08-01, each
+    /// its own object so the count is exactly the number of instances.
+    fn multistatus_with_events(count: usize, summary: impl Fn(usize) -> String) -> String {
+        let mut xml = String::from(
+            r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">"#,
+        );
+        for i in 0..count {
+            let minute = i % 60;
+            let hour = (i / 60) % 24;
+            let day = i / 1440 + 1;
+            write!(
+                xml,
+                "<d:response><d:href>/dav/cal/u/default/{i}.ics</d:href><d:propstat><d:prop>\
+                 <c:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:e{i}\r\nSUMMARY:{}\r\n\
+                 DTSTART:202608{day:02}T{hour:02}{minute:02}00Z\r\n\
+                 DTEND:202608{day:02}T{hour:02}{minute:02}30Z\r\n\
+                 END:VEVENT\r\nEND:VCALENDAR\r\n</c:calendar-data>\
+                 </d:prop></d:propstat></d:response>",
+                summary(i)
+            )
+            .unwrap();
+        }
+        xml.push_str("</d:multistatus>");
+        xml
+    }
+
+    async fn mount_events(server: &MockServer, calendar: &str, body: String) {
+        Mock::given(method("REPORT"))
+            .and(path(calendar))
+            .respond_with(ResponseTemplate::new(207).set_body_string(body))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn list_events_returns_exactly_the_result_cap() {
+        let server = MockServer::start().await;
+        let body = multistatus_with_events(MAX_RESULT_EVENTS, |_| "busy".to_owned());
+        mount_events(&server, "/dav/cal/u/default/", body).await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+
+        let events = client
+            .list_events("token", "/dav/cal/u/default/", "2026-08-01", "2026-08-31")
+            .await
+            .unwrap();
+
+        assert_eq!(events.len(), MAX_RESULT_EVENTS);
+    }
+
+    #[tokio::test]
+    async fn list_events_refuses_one_instance_over_the_result_cap() {
+        let server = MockServer::start().await;
+        let body = multistatus_with_events(MAX_RESULT_EVENTS + 1, |_| "busy".to_owned());
+        mount_events(&server, "/dav/cal/u/default/", body).await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+
+        let result = client
+            .list_events("token", "/dav/cal/u/default/", "2026-08-01", "2026-08-31")
+            .await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(CaldavError::ResultCapExceeded("narrow the time window"))
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// The cap is on what the tool returns, not on what it reads: a search
+    /// whose window holds more instances than the cap but whose matches fit
+    /// must succeed, or a dense calendar could never be searched by year.
+    #[tokio::test]
+    async fn search_events_caps_matches_not_scanned_instances() {
+        let server = MockServer::start().await;
+        let body = multistatus_with_events(MAX_RESULT_EVENTS + 1, |i| {
+            if i == 7 {
+                "dentist".to_owned()
+            } else {
+                "busy".to_owned()
+            }
+        });
+        mount_events(&server, "/dav/cal/u/default/", body).await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+
+        let events = client
+            .search_events(
+                "token",
+                "/dav/cal/u/default/",
+                "2026-08-01",
+                "2026-08-31",
+                "Dentist",
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].uid.as_deref(), Some("e7"));
+    }
+
+    #[tokio::test]
+    async fn search_events_refuses_matches_over_the_result_cap() {
+        let server = MockServer::start().await;
+        let body = multistatus_with_events(MAX_RESULT_EVENTS + 1, |_| "busy".to_owned());
+        mount_events(&server, "/dav/cal/u/default/", body).await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+
+        let result = client
+            .search_events(
+                "token",
+                "/dav/cal/u/default/",
+                "2026-08-01",
+                "2026-08-31",
+                "busy",
+            )
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(CaldavError::ResultCapExceeded(
+                    "narrow the time window or the query"
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// Each calendar fits under the cap on its own; together they do not. A
+    /// per-calendar check would pass this and return twice the bound.
+    #[tokio::test]
+    async fn free_busy_refuses_when_calendars_together_exceed_the_result_cap() {
+        let server = MockServer::start().await;
+        let half = MAX_RESULT_EVENTS / 2 + 1;
+        mount_events(
+            &server,
+            "/dav/cal/u/a/",
+            multistatus_with_events(half, |_| "busy".to_owned()),
+        )
+        .await;
+        mount_events(
+            &server,
+            "/dav/cal/u/b/",
+            multistatus_with_events(half, |_| "busy".to_owned()),
+        )
+        .await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let hrefs = vec!["/dav/cal/u/a/".to_owned(), "/dav/cal/u/b/".to_owned()];
+
+        let result = client
+            .free_busy("token", &hrefs, "2026-08-01", "2026-08-31")
+            .await;
+
+        assert!(
+            matches!(
+                &result,
+                Err(CaldavError::ResultCapExceeded(
+                    "narrow the time window or the calendars"
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn free_busy_returns_exactly_the_result_cap_across_calendars() {
+        let server = MockServer::start().await;
+        let half = MAX_RESULT_EVENTS / 2;
+        mount_events(
+            &server,
+            "/dav/cal/u/a/",
+            multistatus_with_events(half, |_| "busy".to_owned()),
+        )
+        .await;
+        mount_events(
+            &server,
+            "/dav/cal/u/b/",
+            multistatus_with_events(MAX_RESULT_EVENTS - half, |_| "busy".to_owned()),
+        )
+        .await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let hrefs = vec!["/dav/cal/u/a/".to_owned(), "/dav/cal/u/b/".to_owned()];
+
+        let intervals = client
+            .free_busy("token", &hrefs, "2026-08-01", "2026-08-31")
+            .await
+            .unwrap();
+
+        assert_eq!(intervals.len(), MAX_RESULT_EVENTS);
     }
 
     #[tokio::test]
