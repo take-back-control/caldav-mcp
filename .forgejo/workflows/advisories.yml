@@ -1,0 +1,52 @@
+name: Advisories
+
+# RustSec publishes on its own schedule, not on ours. CI ran `cargo audit`
+# green on v0.3.1 on 2026-10-07; between 2026-10-13 and 2026-10-20 seven
+# advisories landed against crates in that lockfile, four of them in the rustls
+# production uses for every request to Stalwart and Logto, and nothing ran to
+# notice because nothing was pushed. A green status that predates the advisory
+# database is not a clean audit.
+#
+# Daily, and `workflow_dispatch` so it can be run on demand after a disclosure.
+# No docker job: this reports, it does not build or publish.
+on:
+  schedule:
+    - cron: "23 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  advisories:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5  # v4
+        with: { persist-credentials: false }
+      # Same pin and explicit toolchain as ci.yml; see the comments there.
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772  # v1
+        with:
+          toolchain: stable
+      # Restore only: ci.yml is the sole writer of this key, and a save from
+      # here would publish an entry holding no `target` under its name.
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+      # Same advisory checks the push pipeline runs, deliberately duplicated
+      # rather than shared: a scheduled run that silently stopped covering one
+      # would look identical to one that passed.
+      - name: audit
+        run: |
+          [ -x ~/.cargo/bin/cargo-audit ] || cargo install --locked cargo-audit
+          cargo audit
+      - uses: EmbarkStudios/cargo-deny-action@6c8f9facfa5047ec02d8485b6bf52b587b7777d1  # v2
+        with: { command: check advisories }
