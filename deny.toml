@@ -7,7 +7,19 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # rmcp < 3.9: its Streamable HTTP *clients* buffer response bodies without
+    # a limit. caldav-mcp compiles only the server transport
+    # (`transport-streamable-http-server`; no `transport-streamable-http-client-*`
+    # feature, checked with `cargo tree -e features -i rmcp`), so the affected
+    # code is not built. Remove when rmcp moves to >= 3.9.
+    { id = "RUSTSEC-2026-0462", reason = "rmcp client transports are not compiled" },
+    # chrono and chrono-tz are marked unmaintained with no patched version; the
+    # suggested replacements (jiff, time) are a rewrite of every date path.
+    # Informational, not a vulnerability. Remove when they are replaced.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no patched version" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, no patched version" },
+]
 
 [bans]
 multiple-versions = "warn"

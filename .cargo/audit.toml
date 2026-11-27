@@ -1,0 +1,4 @@
+# cargo audit ignores, kept in step with [advisories].ignore in deny.toml
+# (reasons there). RUSTSEC-2026-0462: rmcp client transports are not compiled.
+[advisories]
+ignore = ["RUSTSEC-2026-0462"]

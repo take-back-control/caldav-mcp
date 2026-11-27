@@ -9,6 +9,21 @@ Tags from `v0.3.0` are signed. `v0.2.0`, `v0.2.1` and `v0.2.2` are annotated and
 until now. They are not re-cut, because forcing a ref an image already points at
 makes it briefly ambiguous which image it names.
 
+## 0.3.3 - 2026-11-27
+
+### Security
+
+- Patch dependency advisories published after 0.3.2 was merged, which kept the
+  `v0.3.2` tag build from passing CI, so no 0.3.2 release image exists: `url`
+  2.5.9 (RUSTSEC-2026-0592, stack overflow in `Url::origin()` on nested
+  `blob:` URLs), `quinn-udp` 0.5.16 (RUSTSEC-2026-0538, lockfile only, not
+  compiled in) and the dev-only `rustix` 1.1.6 (RUSTSEC-2026-0486, unsound).
+- Ignore, with the reason recorded in `deny.toml` and `.cargo/audit.toml`,
+  RUSTSEC-2026-0462 (rmcp's Streamable HTTP *clients* buffer unbounded bodies;
+  only the server transport is compiled here) and the unmaintained notices for
+  `chrono` and `chrono-tz` (RUSTSEC-2026-0543, -0555), which have no patched
+  version.
+
 ## 0.3.2 - 2026-10-24
 
 ### Security
