@@ -14,7 +14,7 @@
 //!   everything else (PKCE `code_challenge`, `nonce`, `scope`, `resource`).
 //! - `GET /oauth/callback` — Logto returns here; map the opaque state back and
 //!   redirect to the client's original `redirect_uri` with the code + their
-//!   state. `iss` is intentionally not forwarded (it would be Logto's, not
+//!   state, plus `iss` = **our** issuer (RFC 9207; never Logto's, which is not
 //!   ours).
 //! - `POST /token` — relay the form to Logto's `/token`, rewriting
 //!   allowlisted `redirect_uri` to our callback (Logto bound the code to it). PKCE verifier
@@ -51,6 +51,9 @@ struct Inner {
     logto_base: String,
     /// Our own callback, `{resource_url}/oauth/callback`.
     callback_url: String,
+    /// The RFC 8414 issuer we advertise (the bare origin). Echoed as `iss` in
+    /// every authorization response we send back to a client (RFC 9207).
+    issuer: String,
     http: reqwest::Client,
     allowed_redirect_uris: Vec<String>,
     /// Forced RFC 8707 `resource` sent to Logto. Must be an absolute URI
@@ -81,6 +84,7 @@ impl OAuthProxyState {
             inner: Arc::new(Inner {
                 logto_base: logto_base.trim_end_matches('/').to_owned(),
                 callback_url: format!("{}/oauth/callback", resource_url.trim_end_matches('/')),
+                issuer: resource_url.trim_end_matches('/').to_owned(),
                 http,
                 allowed_redirect_uris,
                 stalwart_audience: stalwart_audience.into(),
@@ -239,6 +243,11 @@ pub async fn callback(State(st): State<OAuthProxyState>, RawQuery(q): RawQuery) 
         if let Some(cs) = &pending.client_state {
             qp.append_pair("state", cs);
         }
+        // RFC 9207: name the issuer on success *and* on error. The metadata
+        // advertises `authorization_response_iss_parameter_supported`, and
+        // ChatGPT rejects a response that omits it or names another issuer.
+        // Logto's own `iss` is never forwarded.
+        qp.append_pair("iss", &st.inner.issuer);
     }
     Redirect::to(url.as_str()).into_response()
 }
@@ -532,5 +541,95 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(a.len(), 48);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    fn iss_test_state() -> OAuthProxyState {
+        OAuthProxyState::new(
+            "https://login.example.test/oidc",
+            "https://caldav-mcp.example.test/",
+            vec![
+                "https://claude.ai/api/mcp/auth_callback".to_owned(),
+                "https://chatgpt.com/connector_platform_oauth_redirect".to_owned(),
+            ],
+            "https://caldav-mcp.example.test",
+        )
+    }
+
+    async fn callback_params(
+        st: &OAuthProxyState,
+        redirect: &str,
+        state: Option<&str>,
+        upstream: &str,
+    ) -> Vec<(String, String)> {
+        let proxy_state = random_state();
+        assert!(st.insert(
+            proxy_state.clone(),
+            Pending {
+                client_redirect_uri: redirect.to_owned(),
+                client_state: state.map(str::to_owned),
+                created: Instant::now(),
+            },
+        ));
+        let response = callback(
+            State(st.clone()),
+            RawQuery(Some(format!("{upstream}&state={proxy_state}"))),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .expect("redirect location")
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let url = Url::parse(&location).unwrap();
+        assert!(location.starts_with(redirect));
+        url.query_pairs().into_owned().collect()
+    }
+
+    /// RFC 9207 / `OpenAI` Apps SDK: every authorization response, success or
+    /// error, carries exactly one `iss`, equal to the advertised issuer.
+    #[tokio::test]
+    async fn callback_names_our_issuer_on_success() {
+        let st = iss_test_state();
+        let params = callback_params(
+            &st,
+            "https://chatgpt.com/connector_platform_oauth_redirect",
+            Some("client-state"),
+            "code=upstream-code&iss=https%3A%2F%2Flogin.example.test%2Foidc",
+        )
+        .await;
+        let iss: Vec<&str> = params
+            .iter()
+            .filter(|(k, _)| k == "iss")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(iss, vec!["https://caldav-mcp.example.test"]);
+        assert!(params.contains(&("code".to_owned(), "upstream-code".to_owned())));
+        assert!(params.contains(&("state".to_owned(), "client-state".to_owned())));
+    }
+
+    #[tokio::test]
+    async fn callback_names_our_issuer_on_error() {
+        let st = iss_test_state();
+        let params: HashMap<String, String> = callback_params(
+            &st,
+            "https://claude.ai/api/mcp/auth_callback",
+            None,
+            "error=access_denied",
+        )
+        .await
+        .into_iter()
+        .collect();
+        assert_eq!(
+            params.get("error").map(String::as_str),
+            Some("access_denied")
+        );
+        assert_eq!(
+            params.get("iss").map(String::as_str),
+            Some("https://caldav-mcp.example.test")
+        );
+        assert!(!params.contains_key("code"));
     }
 }

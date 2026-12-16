@@ -9,6 +9,17 @@ Tags from `v0.3.0` are signed. `v0.2.0`, `v0.2.1` and `v0.2.2` are annotated and
 until now. They are not re-cut, because forcing a ref an image already points at
 makes it briefly ambiguous which image it names.
 
+## 0.3.4 - 2026-12-16
+
+### Security
+
+- Lockfile updates for advisories published after the previous release: `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), `url` 2.5.9 (RUSTSEC-2026-0592) where present, `quinn-udp` 0.5.16 (RUSTSEC-2026-0538) where present.
+
+### Fixed
+
+- Advertise RFC 9207 issuer identification and return `iss` (our issuer, never the upstream IdP's) on every `/oauth/callback` redirect, success and error. ChatGPT uses its stable callback `https://chatgpt.com/connector_platform_oauth_redirect` only for servers that do this.
+- `/register` rejects an unlisted redirect URI with an RFC 7591 JSON `invalid_redirect_uri` error (was plain text, shown by ChatGPT only as "settings rejected") and logs the rejected URI. The allowlist itself stays deployment configuration.
+
 ## 0.3.3 - 2026-11-27
 
 ### Security
