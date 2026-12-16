@@ -11,6 +11,10 @@ makes it briefly ambiguous which image it names.
 
 ## 0.3.4 - 2026-12-16
 
+### Security
+
+- Lockfile updates for advisories published after the previous release: `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), `url` 2.5.9 (RUSTSEC-2026-0592) where present, `quinn-udp` 0.5.16 (RUSTSEC-2026-0538) where present.
+
 ### Fixed
 
 - Advertise RFC 9207 issuer identification and return `iss` (our issuer, never the upstream IdP's) on every `/oauth/callback` redirect, success and error. ChatGPT uses its stable callback `https://chatgpt.com/connector_platform_oauth_redirect` only for servers that do this.
