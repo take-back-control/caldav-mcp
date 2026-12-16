@@ -100,6 +100,13 @@ pub struct AuthorizationServerMetadata {
     pub code_challenge_methods_supported: Vec<&'static str>,
     pub token_endpoint_auth_methods_supported: Vec<&'static str>,
     pub scopes_supported: Vec<String>,
+    /// RFC 9207. `/oauth/callback` always echoes our `iss`, including on
+    /// error. `ChatGPT` only uses its stable redirect URI
+    /// (`https://chatgpt.com/connector_platform_oauth_redirect`) for servers
+    /// that advertise this; otherwise it picks a per-connection
+    /// `https://chatgpt.com/connector/oauth/{callback_id}` that no fixed
+    /// allowlist can hold.
+    pub authorization_response_iss_parameter_supported: bool,
 }
 
 impl AuthorizationServerMetadata {
@@ -130,6 +137,7 @@ impl AuthorizationServerMetadata {
             // Our DCR client is a public PKCE SPA — no client secret.
             token_endpoint_auth_methods_supported: vec!["none"],
             scopes_supported: scopes_supported(),
+            authorization_response_iss_parameter_supported: true,
         }
     }
 }
@@ -168,11 +176,23 @@ pub async fn register(State(cfg): State<Config>, body: Option<Json<Value>>) -> i
         })
         .unwrap_or_default();
 
-    if redirect_uris
+    let rejected: Vec<&String> = redirect_uris
         .iter()
-        .any(|uri| !is_allowed_redirect_uri(&cfg.oauth_redirect_uris, uri))
-    {
-        return (StatusCode::BAD_REQUEST, "unregistered redirect_uri\n").into_response();
+        .filter(|uri| !is_allowed_redirect_uri(&cfg.oauth_redirect_uris, uri))
+        .collect();
+    if !rejected.is_empty() {
+        // RFC 7591 §3.2.2: a JSON error object, not plain text. ChatGPT and
+        // Langdock show only a generic "settings rejected" for a body they
+        // cannot parse; the log line names the URI an operator must allowlist.
+        tracing::warn!(endpoint = "register", ?rejected, "rejected redirect_uri");
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_redirect_uri",
+                "error_description": "redirect_uri is not on this server's allowlist",
+            })),
+        )
+            .into_response();
     }
 
     let resp = json!({
@@ -313,5 +333,68 @@ mod tests {
         assert!(h.contains(
             r#"resource_metadata="https://caldav-mcp.example.test/.well-known/oauth-protected-resource/mcp""#
         ));
+    }
+
+    #[tokio::test]
+    async fn register_rejection_is_an_rfc7591_json_error() {
+        let mut cfg = test_config();
+        cfg.dcr_client_id = Some("abc123".to_owned());
+        cfg.oauth_redirect_uris = vec!["https://claude.ai/api/mcp/auth_callback".to_owned()];
+        let body = json!({ "redirect_uris": ["https://attacker.example/cb"] });
+
+        let response = register(State(cfg), Some(Json(body))).await.into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
+            "application/json"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["error"], "invalid_redirect_uri");
+    }
+
+    /// `ChatGPT` registers its stable callback once the server advertises RFC
+    /// 9207 issuer identification; with it allowlisted, DCR succeeds and
+    /// hands back the public PKCE client (`none`, no secret).
+    #[tokio::test]
+    async fn register_accepts_allowlisted_chatgpt_redirect_uri() {
+        let mut cfg = test_config();
+        cfg.dcr_client_id = Some("abc123".to_owned());
+        cfg.oauth_redirect_uris = vec![
+            "https://claude.ai/api/mcp/auth_callback".to_owned(),
+            "https://chatgpt.com/connector_platform_oauth_redirect".to_owned(),
+        ];
+        let body = json!({
+            "client_name": "ChatGPT",
+            "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_method": "client_secret_post",
+        });
+
+        let response = register(State(cfg), Some(Json(body))).await.into_response();
+
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["client_id"], "abc123");
+        assert_eq!(v["token_endpoint_auth_method"], "none");
+        assert!(v.get("client_secret").is_none());
+    }
+
+    #[test]
+    fn as_metadata_advertises_rfc9207_issuer_identification() {
+        let m = AuthorizationServerMetadata::from_config(&test_config());
+        assert!(m.code_challenge_methods_supported.contains(&"S256"));
+        let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(v["authorization_response_iss_parameter_supported"], true);
+        assert_eq!(v["issuer"], "https://caldav-mcp.example.test");
     }
 }

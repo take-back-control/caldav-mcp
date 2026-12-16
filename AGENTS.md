@@ -48,6 +48,16 @@ cargo test --all-features --locked
 
 ## Known pitfalls
 
+- **ChatGPT needs RFC 9207 `iss` and an allowlisted stable callback (2026-12-16).**
+  ChatGPT registers through `/register` with one redirect URI. It uses the
+  stable `https://chatgpt.com/connector_platform_oauth_redirect` only when the
+  AS metadata advertises `authorization_response_iss_parameter_supported: true`
+  and `/oauth/callback` returns our `iss` on success and error; otherwise it
+  picks a per-connection `https://chatgpt.com/connector/oauth/{callback_id}`.
+  A plain-text 400 from `/register` surfaces in ChatGPT only as a generic
+  "settings rejected": keep the RFC 7591 JSON `invalid_redirect_uri` body and the
+  `rejected redirect_uri` log line. Never forward the upstream IdP's `iss`.
+
 - Forgejo Actions can fail during `Set up job` when an immutable action commit
   is no longer advertised by the action mirror. Verify every pinned revision
   with `git ls-remote` and update the pin rather than retrying unchanged.
