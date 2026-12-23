@@ -1,0 +1,62 @@
+# Changelog
+
+Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
+semantic versioning. Versions before 0.4.0 were not published here.
+
+## [0.4.0] - 2026-12-23
+
+### Before you upgrade
+
+- `CALDAV_MCP_DEFAULT_TZ`: set it to your IANA time zone, such as `Europe/Berlin`. Times without an offset are now read as `UTC` when it is unset.
+- `CALDAV_MCP_TRUSTED_PROXY_HOPS`: the default is now 1 instead of 2. Behind two proxies set it to 2, or the last-used IP will be that of a proxy.
+- `CALDAV_MCP_ALLOWED_ORIGINS`: if a browser client calls `/mcp` from another origin than the public URL or loopback, list its origin with the scheme. The list replaces the default, so also list the public URL and the loopback origins you use. Other origins now get 403; requests without `Origin` still pass.
+- `RUST_LOG`: if you set it, add `rmcp::service=error`. Otherwise the log can contain tool errors, which can include attendee addresses.
+- `CALDAV_MCP_LOGTO_CLIENT_ID` and `CALDAV_MCP_LOGTO_CLIENT_SECRET`: remove them. They never had an effect; opaque tokens are still refused.
+- Recurring events that an earlier version created stay in UTC and can shift by an hour at daylight saving changes. To fix one, set its start and end again with `update_event` and `timezone`; this is refused if it has removed, added or edited occurrences.
+
+### Security
+
+- Updated the MCP, token and tracing libraries to versions without known vulnerabilities, and the runtime image to Debian 13.
+- `/mcp` checks the browser `Origin` header.
+- Anonymous requests to `/authorize` can no longer block new logins: the login state is signed and travels in the URL instead of filling a table on the server. The client `state` is limited to 4096 bytes.
+- A non-ASCII `Mcp-Session-Id` header no longer skips the limit on new sessions.
+- `delete_occurrence` refuses a `recurrence_id` with line breaks or punctuation, which could add properties such as attendees to the event.
+- `get_event_raw` refuses files that are not calendar events, such as contacts on the same server.
+- Logs no longer contain the OAuth code, redirect URIs sent to `/register`, the key id of a token or, by default, tool errors.
+- `/token` responses carry `Cache-Control: no-store` and `Pragma: no-cache`.
+
+### Changed
+
+- Events in tool results leave out fields that are not set, instead of returning `null` or an empty list.
+- Every tool declares all four MCP annotation hints. `update_event` is marked destructive, and event writes that can mail attendees are marked `openWorld`.
+- The descriptions of `update_event` and `delete_event` say that they act on the whole series of a recurring event and that attendees may be mailed.
+- `/authorize`, `/oauth/callback` and `/token` errors are RFC 6749 JSON (`error`, `error_description`), and a refused bearer gets `error="invalid_token"` in `WWW-Authenticate`.
+- `/register` without a usable `redirect_uris` answers `400 invalid_redirect_uri` instead of `201`.
+- A `/mcp` POST without a session and without the `_meta` keys of protocol 2026-07-28 gets 400 instead of 422, unless it is `initialize`. With those keys, `server/discover` gets 404, so that clients fall back to `initialize`.
+- `initialize` with protocol version 2026-07-28 is answered with 2025-11-25.
+- Each 401 and 429 logs one WARN line. The `forwarded-for chain` line moved from info to debug level and lost the `xff_scopes` field.
+- `resource_hash` in the logs is always the hash of the href as given. Hrefs with unusual characters used to share one hash.
+
+### Removed
+
+- The `timezone` parameter and result field of `free_busy`. It was only a label, but looked as if it set the zone of `start` and `end`.
+
+### Fixed
+
+- New recurring events are stored in their time zone, not in UTC, so they keep their local time and weekday across daylight saving changes.
+- `update_event` reads times without an offset in the IANA time zone stored with the event, and in the server default if there is none.
+- `update_event` refuses to change the start of a series with removed, added or edited occurrences. Before, removed occurrences came back and edited ones appeared twice.
+- `update_event` with an empty `recurrence_rule` also removes added and edited occurrences, which used to stay.
+- `update_event` with `attendees` keeps the reply status, name and role of attendees who stay on the list, and refuses to add attendees to an event without an organizer, where nobody would be notified.
+- `delete_occurrence` removes a moved occurrence when it gets the UTC `recurrence_id_value` from `list_events`. Before, it reported success and the moved occurrence stayed.
+- When the server does not answer a `create_event`, the error says that the event may exist and where to check, so a retry does not invite everyone twice.
+- `free_busy` counts events that have a duration instead of an end time, and `update_event` can change them.
+- `list_events`, `search_events` and `free_busy` refuse a result that the server cut short, instead of returning it as complete.
+- Events whose time zone is not an IANA name, such as Exchange invitations, can be read, updated and deleted. Their local times are returned as stored.
+- An event with a control character in its text no longer makes the whole calendar unreadable.
+- A missing permission, such as writing to a calendar shared read-only, is reported as such and no longer as an expired session.
+- Valid tokens no longer get 401 while the provider's signing keys are being fetched, or during an outage of up to one hour. A token whose key cannot be checked gets 500 instead of 401.
+- Clients that send `server/discover` before `initialize` use one slot of the new-session limit per connect instead of two.
+- `/token` answers 502 when the provider's response breaks off, instead of 200 with an empty body.
+- The 2 MiB request limit applies to every route.
+- On SIGTERM, running requests get up to 8 seconds to finish instead of being cut off.

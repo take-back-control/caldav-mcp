@@ -1,0 +1,181 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/take-back-control/caldav-mcp
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    # Job-scoped, not workflow-wide: packages to push, id-token to sign,
+    # contents to create the release.
+    permissions:
+      contents: write
+      id-token: write
+      packages: write
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify tag matches Cargo package version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag_version="${GITHUB_REF_NAME#v}"
+          cargo_version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)"
+          test "$tag_version" = "$cargo_version"
+          # Checked here so a missing section fails before the image is public.
+          # Keep a Changelog headings: `## [X.Y.Z] - date` (or `## X.Y.Z ...`).
+          awk -v v="$tag_version" '
+            index($0, "## [" v "]") == 1 || index($0, "## " v " ") == 1 { in_release=1; next }
+            in_release && /^## / { exit }
+            in_release { print }
+          ' CHANGELOG.md > release-notes.md
+          test -s release-notes.md
+
+      - name: Refuse a tag that is not an ancestor of main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --quiet origin +refs/heads/main:refs/remotes/origin/main
+          # `git rev-parse <annotated-tag>` returns the tag object, not the
+          # commit, so peel before reporting the sha.
+          sha="$(git rev-parse "${GITHUB_REF}^{commit}")"
+          if git merge-base --is-ancestor "$sha" origin/main; then
+            echo "ok: ${GITHUB_REF_NAME} -> ${sha} is an ancestor of main"
+          else
+            echo "::error::${GITHUB_REF_NAME} points at ${sha}, which is not an ancestor of main. Merge it first, then re-cut the tag."
+            exit 1
+          fi
+
+      - name: OSV dependency audit
+        uses: google/osv-scanner-action/osv-scanner-action@6e4298ebc4db23e847df9b2e2de2939d6f066c67
+        with:
+          scan-args: |-
+            --lockfile=./Cargo.lock
+
+      - name: Resolve commit time
+        id: created
+        shell: bash
+        run: echo "created=$(git show -s --format=%cI HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: metadata
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+      # Build once into a local OCI archive (no push), scan those exact
+      # bytes, and publish them only after the scan passed. Pushing first and
+      # scanning afterwards publishes `latest` before the gate can refuse it.
+      - id: build
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a
+        with:
+          context: .
+          push: false
+          platforms: linux/amd64
+          tags: caldav-mcp:scan
+          labels: ${{ steps.metadata.outputs.labels }}
+          build-args: |
+            BUILD_VERSION=${{ steps.metadata.outputs.version }}
+            BUILD_REVISION=${{ github.sha }}
+            BUILD_CREATED=${{ steps.created.outputs.created }}
+          provenance: mode=max
+          sbom: true
+          outputs: type=oci,dest=/tmp/caldav-mcp.oci.tar
+
+      - name: Unpack OCI archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/caldav-mcp.oci
+          tar -xf /tmp/caldav-mcp.oci.tar -C /tmp/caldav-mcp.oci
+
+      - name: Scan built image before publishing
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          input: /tmp/caldav-mcp.oci
+          format: table
+          vuln-type: os,library
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Install digest-preserving OCI copier
+        env:
+          REGCTL_VERSION: v0.11.7
+          REGCTL_SHA256: 3737fbbdd791e04e7a831640b681f3397a376498e80e2ad9b1b2d27296f239bc
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="$(mktemp)"
+          trap 'rm "$binary"' EXIT
+          curl --fail --location --silent --show-error -o "$binary" \
+            "https://github.com/regclient/regclient/releases/download/${REGCTL_VERSION}/regctl-linux-amd64"
+          echo "${REGCTL_SHA256}  ${binary}" | sha256sum -c -
+          sudo install -m 0755 "$binary" /usr/local/bin/regctl
+          regctl version
+
+      - name: Publish the scanned image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.metadata.outputs.tags }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          source="ocidir:///tmp/caldav-mcp.oci@${DIGEST}"
+          test "$(regctl image digest "$source")" = "$DIGEST"
+          # Address by digest first, verify, then expose the tags.
+          regctl image copy --force-recursive "$source" "${IMAGE}@${DIGEST}"
+          test "$(regctl image digest "${IMAGE}@${DIGEST}")" = "$DIGEST"
+          while IFS= read -r ref; do
+            [[ -n "$ref" ]] || continue
+            regctl image copy --force-recursive "${IMAGE}@${DIGEST}" "$ref"
+            test "$(regctl image digest "$ref")" = "$DIGEST"
+          done <<< "$TAGS"
+
+      - name: Generate SPDX SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610
+        with:
+          image: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          artifact-name: caldav-mcp-${{ github.ref_name }}.spdx.json
+          output-file: caldav-mcp-${{ github.ref_name }}.spdx.json
+          format: spdx-json
+          upload-release-assets: false
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6
+        with:
+          cosign-release: v3.1.3
+      - name: Sign image by immutable digest
+        shell: bash
+        run: cosign sign --yes "${IMAGE}@${{ steps.build.outputs.digest }}"
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" \
+            "caldav-mcp-${GITHUB_REF_NAME}.spdx.json" \
+            --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file release-notes.md

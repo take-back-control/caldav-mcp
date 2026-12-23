@@ -1,0 +1,6 @@
+.git
+.github
+.session
+target
+*.md
+!LICENSE

@@ -1,0 +1,1127 @@
+//! MCP tool catalogue for Stalwart `CalDAV`.
+//!
+//! Axum validates the Logto access token before rmcp sees a request. Each tool
+//! retrieves the raw validated bearer from request extensions and forwards it
+//! verbatim to Stalwart.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::{
+    DiscoverRequestMethod, DiscoverResult, ProtocolVersion, ServerCapabilities, ServerConfig,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::{ErrorData, ServerHandler, schemars, tool, tool_handler, tool_router};
+use serde::{Deserialize, Serialize};
+use tracing::{Instrument as _, Span};
+
+use crate::audit::{self, outcome};
+use crate::auth::AccessToken;
+use crate::caldav_client::{
+    BusyInterval, CaldavClient, CaldavError, Calendar, Event, EventPatch, NewEvent, RecurrenceDate,
+};
+use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
+use crate::rate_limit::{Category, Limiter};
+
+#[derive(Clone)]
+pub struct CaldavMcpService {
+    caldav: CaldavClient,
+    logto: LogtoValidationClient,
+    rate_limiter: Arc<Limiter>,
+    tool_router: ToolRouter<Self>,
+}
+
+impl std::fmt::Debug for CaldavMcpService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CaldavMcpService").finish()
+    }
+}
+
+impl CaldavMcpService {
+    pub fn new(
+        caldav: CaldavClient,
+        logto: LogtoValidationClient,
+        rate_limiter: Arc<Limiter>,
+    ) -> Self {
+        Self {
+            caldav,
+            logto,
+            rate_limiter,
+            tool_router: Self::caldav_router(),
+        }
+    }
+
+    fn rate_limit_check(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        category: Category,
+    ) -> Result<(), ErrorData> {
+        let token = token_from_ctx(ctx).ok_or_else(missing_token_err)?;
+        let identity = identity_from_ctx(ctx).ok_or_else(missing_identity_err)?;
+        let bearer_hash = audit::token_hash(&token.0);
+        self.rate_limiter
+            .check(&bearer_hash, Some(identity.user_id.as_str()), category)
+            .map_err(|_| {
+                ErrorData::new(
+                    rmcp::model::ErrorCode(audit::RATE_LIMITED_CODE),
+                    "rate limit exceeded; try again in a minute".to_owned(),
+                    None,
+                )
+            })
+    }
+
+    #[allow(clippy::unused_async)]
+    async fn react_to_auth_expiry(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        result: &mut Result<rmcp::model::CallToolResult, ErrorData>,
+    ) {
+        let Err(error) = result else { return };
+        if error.code.0 != audit::AUTH_EXPIRED_CODE {
+            return;
+        }
+        if let Some(AccessToken(token)) = token_from_ctx(ctx) {
+            self.caldav.evict(&token);
+            self.logto.drop_token(&token);
+        }
+        *error = ErrorData::new(
+            rmcp::model::ErrorCode(audit::AUTH_EXPIRED_CODE),
+            "Your caldav-mcp session has expired or Stalwart rejected the Logto bearer. \
+             Disconnect and reconnect caldav-mcp to obtain a fresh session."
+                .to_owned(),
+            None,
+        );
+    }
+}
+
+pub fn identity_from_ctx(ctx: &RequestContext<RoleServer>) -> Option<AuthenticatedIdentity> {
+    let parts = ctx.extensions.get::<axum::http::request::Parts>()?;
+    parts.extensions.get::<AuthenticatedIdentity>().cloned()
+}
+
+pub fn token_from_ctx(ctx: &RequestContext<RoleServer>) -> Option<AccessToken> {
+    let parts = ctx.extensions.get::<axum::http::request::Parts>()?;
+    parts.extensions.get::<AccessToken>().cloned()
+}
+
+fn structured_result<T: Serialize>(value: &T) -> Result<rmcp::model::CallToolResult, ErrorData> {
+    let value = serde_json::to_value(value).map_err(|error| {
+        ErrorData::internal_error(format!("serialize tool result: {error}"), None)
+    })?;
+    Ok(rmcp::model::CallToolResult::structured(value))
+}
+
+fn missing_identity_err() -> ErrorData {
+    ErrorData::internal_error("no authenticated identity in request context", None)
+}
+
+fn missing_token_err() -> ErrorData {
+    ErrorData::internal_error("no access token in request context", None)
+}
+
+fn map_caldav_err(error: CaldavError) -> ErrorData {
+    match error {
+        CaldavError::Unauthorized => ErrorData::new(
+            rmcp::model::ErrorCode(audit::AUTH_EXPIRED_CODE),
+            "Stalwart rejected the Logto bearer".to_owned(),
+            None,
+        ),
+        // `SchedulingRefused` names attendee addresses. That is safe to return
+        // to the caller — it is their own calendar — and it stays out of
+        // telemetry because `audit::error_class` records a static class rather
+        // than the message.
+        CaldavError::InvalidHref
+        | CaldavError::InvalidInput(_)
+        | CaldavError::NotFound
+        | CaldavError::Forbidden
+        | CaldavError::Conflict
+        | CaldavError::SchedulingRefused(_) => ErrorData::invalid_params(error.to_string(), None),
+        CaldavError::ResultCapExceeded(_) => ErrorData::new(
+            rmcp::model::ErrorCode(audit::RESULT_CAP_CODE),
+            error.to_string(),
+            None,
+        ),
+        other => ErrorData::internal_error(other.to_string(), None),
+    }
+}
+
+fn make_tool_span(tool: &'static str, user: &str, resource: Option<&str>) -> Span {
+    let user_hash = (!user.is_empty()).then(|| audit::identity_hash(user));
+    let resource_hash = resource.map(audit::resource_hash);
+    tracing::info_span!(
+        "mcp.tool",
+        tool,
+        user_hash,
+        resource_hash,
+        outcome = tracing::field::Empty,
+        latency_ms = tracing::field::Empty,
+    )
+}
+
+fn emit_tool_audit(
+    tool: &'static str,
+    user: &str,
+    resource: Option<&str>,
+    started: Instant,
+    result_count: Option<usize>,
+    span: &Span,
+    result: &Result<rmcp::model::CallToolResult, ErrorData>,
+) {
+    let (outcome_value, error_class) = match result {
+        Ok(_) => (outcome::OK, None),
+        Err(error) => {
+            let outcome_value = if error.code.0 == audit::RATE_LIMITED_CODE {
+                outcome::RATE_LIMITED
+            } else {
+                outcome::ERROR
+            };
+            (outcome_value, Some(audit::error_class(error)))
+        }
+    };
+    span.record("outcome", outcome_value);
+    span.record(
+        "latency_ms",
+        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    );
+    audit::tool_call(
+        tool,
+        user,
+        resource,
+        outcome_value,
+        started,
+        result_count,
+        error_class,
+    );
+}
+
+fn user_label(identity: Option<&AuthenticatedIdentity>) -> String {
+    identity
+        .and_then(|value| value.email.clone())
+        .or_else(|| identity.map(|value| value.user_id.clone()))
+        .unwrap_or_default()
+}
+
+fn default_timezone() -> String {
+    crate::timezone::default_timezone().to_owned()
+}
+
+#[derive(Debug, Serialize)]
+struct WhoamiResult {
+    user_id: String,
+    email: Option<String>,
+    name: Option<String>,
+    principal_href: String,
+    calendar_home_href: String,
+    default_timezone: &'static str,
+}
+
+#[derive(Debug, Serialize)]
+struct CalendarsResult {
+    calendars: Vec<Calendar>,
+}
+
+#[derive(Debug, Serialize)]
+struct EventsResult {
+    events: Vec<Event>,
+}
+
+#[derive(Debug, Serialize)]
+struct EventResult {
+    event: Event,
+}
+
+#[derive(Debug, Serialize)]
+struct DeleteResult {
+    deleted: bool,
+    event_href: String,
+}
+
+#[derive(Debug, Serialize)]
+struct FreeBusyResult {
+    intervals: Vec<BusyInterval>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ListEventsParams {
+    /// Calendar href returned by `list_calendars`.
+    calendar_href: String,
+    /// Inclusive window start: RFC 3339, local YYYY-MM-DDTHH:MM:SS, or YYYY-MM-DD.
+    start: String,
+    /// Exclusive window end: RFC 3339, local YYYY-MM-DDTHH:MM:SS, or YYYY-MM-DD.
+    end: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SearchEventsParams {
+    /// Calendar href returned by `list_calendars`.
+    calendar_href: String,
+    /// Inclusive window start.
+    start: String,
+    /// Exclusive window end.
+    end: String,
+    /// Case-insensitive text matched against summary, description, location, organizer, and attendees.
+    query: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CreateEventParams {
+    /// Calendar href returned by `list_calendars`.
+    calendar_href: String,
+    summary: String,
+    /// RFC 3339, local YYYY-MM-DDTHH:MM:SS, or YYYY-MM-DD for an all-day event.
+    start: String,
+    /// Exclusive end. Use the following date for a one-day all-day event.
+    end: String,
+    /// IANA timezone for offset-free local timestamps. Defaults to the server
+    /// default time zone (`CALDAV_MCP_DEFAULT_TZ`, UTC unless set). A
+    /// recurring event repeats at the local time of this zone.
+    #[serde(default = "default_timezone")]
+    timezone: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    location: Option<String>,
+    /// Email addresses. They are invited by mail.
+    #[serde(default)]
+    attendees: Vec<String>,
+    /// Optional RFC 5545 RRULE beginning with FREQ=.
+    #[serde(default)]
+    recurrence_rule: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct UpdateEventParams {
+    /// Event href returned by `list_events` or `search_events`.
+    event_href: String,
+    /// `ETag` returned by `list_events`. If omitted, caldav-mcp fetches the current `ETag` first.
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    start: Option<String>,
+    #[serde(default)]
+    end: Option<String>,
+    /// IANA timezone for offset-free `start` and `end`. Defaults to the zone
+    /// stored with the event. Events stored in UTC, such as one-off events
+    /// created here, or with a zone name that is not IANA use the server
+    /// default. A recurring event repeats at the local time of this zone; to
+    /// move an existing series to another zone, send `start` and `end` too.
+    /// `timezone` alone changes nothing.
+    #[serde(default)]
+    timezone: Option<String>,
+    /// Empty string clears the field; omission preserves it.
+    #[serde(default)]
+    description: Option<String>,
+    /// Empty string clears the field; omission preserves it.
+    #[serde(default)]
+    location: Option<String>,
+    /// The complete new list. Empty array clears attendees; omission preserves them.
+    #[serde(default)]
+    attendees: Option<Vec<String>>,
+    /// TENTATIVE, CONFIRMED, or CANCELLED.
+    #[serde(default)]
+    status: Option<String>,
+    /// Empty string removes recurrence and every occurrence but the first,
+    /// edited ones too; omission preserves it.
+    #[serde(default)]
+    recurrence_rule: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct GetEventRawParams {
+    /// Href of the calendar object, as returned in `href` by `list_events`.
+    /// Every component of a recurring series lives in this one resource.
+    event_href: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RawEventResult {
+    /// The calendar object exactly as stored.
+    ics: String,
+    etag: Option<String>,
+    /// Every `VEVENT` in the object: the master, then any overrides. Unlike
+    /// `list_events`, this is unexpanded, so the master carries its
+    /// `recurrence_rule`, `exdates` and `rdates`.
+    components: Vec<Event>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DeleteOccurrenceParams {
+    /// Href of the calendar object holding the whole series, as returned in
+    /// `href` by `list_events` or `get_event_raw`.
+    event_href: String,
+    /// The occurrence's **original** start: `recurrence_id_value` from
+    /// `list_events`, or the value the `RRULE` generates, such as
+    /// `20260901T090000`. Never a moved start.
+    recurrence_id: String,
+    /// `ETag` to guard the write with. Defaults to the one read immediately
+    /// before writing.
+    #[serde(default)]
+    etag: Option<String>,
+    /// Proceed even though the event has attendees, accepting that the server
+    /// will send them calendar mail that cannot be recalled. Defaults to
+    /// false, which refuses and names them.
+    #[serde(default)]
+    send_scheduling_messages: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct DeleteOccurrenceResult {
+    event_href: String,
+    /// The `EXDATE` as written.
+    exdate: RecurrenceDate,
+    /// True when the occurrence was already excluded, in which case nothing
+    /// was written.
+    already_excluded: bool,
+    /// True when an override for this occurrence was removed in the same
+    /// write.
+    removed_override: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DeleteEventParams {
+    /// Event href returned by `list_events` or `search_events`.
+    event_href: String,
+    /// Optional `ETag` for optimistic concurrency.
+    #[serde(default)]
+    etag: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct FreeBusyParams {
+    /// Calendar hrefs to include. Empty means every calendar returned by `list_calendars`.
+    #[serde(default)]
+    calendar_hrefs: Vec<String>,
+    /// Inclusive window start: RFC 3339, or local time in the server default zone (see `whoami`).
+    start: String,
+    /// Exclusive window end, in the same form.
+    end: String,
+}
+
+#[tool_router(router = caldav_router)]
+impl CaldavMcpService {
+    #[tool(
+        description = "Verify the authenticated Logto identity against Stalwart CalDAV and return the principal and calendar-home hrefs.",
+        annotations(
+            title = "Who am I",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn whoami(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let identity = identity_from_ctx(&ctx);
+        let user = user_label(identity.as_ref());
+        let span = make_tool_span("whoami", &user, None);
+        let mut result = async {
+            self.rate_limit_check(&ctx, Category::Read)?;
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let discovery = self
+                .caldav
+                .discover(&token.0)
+                .await
+                .map_err(map_caldav_err)?;
+            let identity = identity.ok_or_else(missing_identity_err)?;
+            structured_result(&WhoamiResult {
+                user_id: identity.user_id,
+                email: identity.email,
+                name: identity.name.or(discovery.display_name),
+                principal_href: discovery.principal_href,
+                calendar_home_href: discovery.calendar_home_href,
+                default_timezone: crate::timezone::default_timezone(),
+            })
+        }
+        .instrument(span.clone())
+        .await;
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit("whoami", &user, None, started, None, &span, &result);
+        result
+    }
+
+    #[tool(
+        description = "List every VEVENT-capable calendar belonging to the authenticated user.",
+        annotations(
+            title = "List calendars",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_calendars(
+        &self,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let identity = identity_from_ctx(&ctx);
+        let user = user_label(identity.as_ref());
+        let span = make_tool_span("list_calendars", &user, None);
+        let (mut result, count) = async {
+            self.rate_limit_check(&ctx, Category::Read)?;
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let calendars = self
+                .caldav
+                .list_calendars(&token.0)
+                .await
+                .map_err(map_caldav_err)?;
+            let count = calendars.len();
+            Ok::<_, ErrorData>((structured_result(&CalendarsResult { calendars }), count))
+        }
+        .instrument(span.clone())
+        .await
+        .unwrap_or_else(|error| (Err(error), 0));
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "list_calendars",
+            &user,
+            None,
+            started,
+            Some(count),
+            &span,
+            &result,
+        );
+        result
+    }
+
+    #[tool(
+        description = "List events in one calendar whose instances overlap a time window. Recurrences are expanded by the CalDAV server. Refuses a window holding more than 5000 instances; narrow it and call again.",
+        annotations(
+            title = "List events",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn list_events(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<ListEventsParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let identity = identity_from_ctx(&ctx);
+        let user = user_label(identity.as_ref());
+        let resource = params.calendar_href.clone();
+        let span = make_tool_span("list_events", &user, Some(&resource));
+        let (mut result, count) = async {
+            self.rate_limit_check(&ctx, Category::Read)?;
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let events = self
+                .caldav
+                .list_events(&token.0, &params.calendar_href, &params.start, &params.end)
+                .await
+                .map_err(map_caldav_err)?;
+            let count = events.len();
+            Ok::<_, ErrorData>((structured_result(&EventsResult { events }), count))
+        }
+        .instrument(span.clone())
+        .await
+        .unwrap_or_else(|error| (Err(error), 0));
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "list_events",
+            &user,
+            Some(&resource),
+            started,
+            Some(count),
+            &span,
+            &result,
+        );
+        result
+    }
+
+    #[tool(
+        description = "Search event text within one calendar and a required time window. Refuses more than 5000 matches; narrow the window or the query.",
+        annotations(
+            title = "Search events",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn search_events(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<SearchEventsParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let identity = identity_from_ctx(&ctx);
+        let user = user_label(identity.as_ref());
+        let resource = params.calendar_href.clone();
+        let span = make_tool_span("search_events", &user, Some(&resource));
+        let (mut result, count) = async {
+            self.rate_limit_check(&ctx, Category::Read)?;
+            if params.query.trim().is_empty() {
+                return Err(ErrorData::invalid_params("query must not be empty", None));
+            }
+            if params.query.len() > 1024 {
+                return Err(ErrorData::invalid_params(
+                    "query must not exceed 1024 bytes",
+                    None,
+                ));
+            }
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let events = self
+                .caldav
+                .search_events(
+                    &token.0,
+                    &params.calendar_href,
+                    &params.start,
+                    &params.end,
+                    &params.query,
+                )
+                .await
+                .map_err(map_caldav_err)?;
+            let count = events.len();
+            Ok::<_, ErrorData>((structured_result(&EventsResult { events }), count))
+        }
+        .instrument(span.clone())
+        .await
+        .unwrap_or_else(|error| (Err(error), 0));
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "search_events",
+            &user,
+            Some(&resource),
+            started,
+            Some(count),
+            &span,
+            &result,
+        );
+        result
+    }
+
+    #[tool(
+        description = "Create an event in a calendar. Offset-free date-times without `timezone` use the server default time zone (see whoami); all-day event ends are exclusive.",
+        annotations(
+            title = "Create event",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn create_event(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<CreateEventParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let identity = identity_from_ctx(&ctx);
+        let user = user_label(identity.as_ref());
+        let resource = params.calendar_href.clone();
+        let span = make_tool_span("create_event", &user, Some(&resource));
+        let mut result = async {
+            self.rate_limit_check(&ctx, Category::Write)?;
+            if params.summary.trim().is_empty() {
+                return Err(ErrorData::invalid_params("summary must not be empty", None));
+            }
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let event = self
+                .caldav
+                .create_event(
+                    &token.0,
+                    &params.calendar_href,
+                    &NewEvent {
+                        // The authenticated principal. Without it an event
+                        // carrying ATTENDEE is not a scheduling object and
+                        // invites nobody, while every signal says it worked.
+                        organizer: identity.as_ref().and_then(|value| value.email.clone()),
+                        summary: params.summary,
+                        start: params.start,
+                        end: params.end,
+                        timezone: params.timezone,
+                        description: params.description,
+                        location: params.location,
+                        attendees: params.attendees,
+                        recurrence_rule: params.recurrence_rule,
+                    },
+                )
+                .await
+                .map_err(map_caldav_err)?;
+            structured_result(&EventResult { event })
+        }
+        .instrument(span.clone())
+        .await;
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "create_event",
+            &user,
+            Some(&resource),
+            started,
+            result.is_ok().then_some(1),
+            &span,
+            &result,
+        );
+        result
+    }
+
+    #[tool(
+        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and a single occurrence cannot be edited. The start of a series with removed, added or edited occurrences cannot be changed. Attendees may be mailed. Uses ETag concurrency control.",
+        annotations(
+            title = "Update event",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn update_event(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<UpdateEventParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let identity = identity_from_ctx(&ctx);
+        let user = user_label(identity.as_ref());
+        let resource = params.event_href.clone();
+        let span = make_tool_span("update_event", &user, Some(&resource));
+        let mut result = async {
+            self.rate_limit_check(&ctx, Category::Write)?;
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let event = self
+                .caldav
+                .update_event(
+                    &token.0,
+                    &params.event_href,
+                    params.etag.as_deref(),
+                    &EventPatch {
+                        summary: params.summary,
+                        start: params.start,
+                        end: params.end,
+                        timezone: params.timezone,
+                        description: params.description,
+                        location: params.location,
+                        attendees: params.attendees,
+                        status: params.status,
+                        recurrence_rule: params.recurrence_rule,
+                    },
+                )
+                .await
+                .map_err(map_caldav_err)?;
+            structured_result(&EventResult { event })
+        }
+        .instrument(span.clone())
+        .await;
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "update_event",
+            &user,
+            Some(&resource),
+            started,
+            result.is_ok().then_some(1),
+            &span,
+            &result,
+        );
+        result
+    }
+
+    #[tool(
+        description = "Fetch a calendar object exactly as stored, with its ETag and every VEVENT it contains. Use this to read a recurring series: list_events returns server-expanded instances, which RFC 4791 requires to have RRULE, EXDATE and RDATE stripped, so the master's recurrence properties are only visible here.",
+        annotations(
+            title = "Get event raw",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_event_raw(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<GetEventRawParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let identity = identity_from_ctx(&ctx);
+        let user = user_label(identity.as_ref());
+        let resource = params.event_href.clone();
+        let span = make_tool_span("get_event_raw", &user, Some(&resource));
+        let (mut result, count) = async {
+            self.rate_limit_check(&ctx, Category::Read)?;
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let (ics, etag, components) = self
+                .caldav
+                .get_event_raw(&token.0, &params.event_href)
+                .await
+                .map_err(map_caldav_err)?;
+            let count = components.len();
+            Ok::<_, ErrorData>((
+                structured_result(&RawEventResult {
+                    ics,
+                    etag,
+                    components,
+                }),
+                count,
+            ))
+        }
+        .instrument(span.clone())
+        .await
+        .unwrap_or_else(|error| (Err(error), 0));
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "get_event_raw",
+            &user,
+            Some(&resource),
+            started,
+            result.is_ok().then_some(count),
+            &span,
+            &result,
+        );
+        result
+    }
+
+    #[tool(
+        description = "Remove one occurrence from a recurring series: adds its EXDATE to the master component and deletes any override for it, in a single conditional PUT. recurrence_id is trusted as given: this does not expand the RRULE to confirm the occurrence exists, so an unmatched value writes an EXDATE that excludes nothing. Refuses by default when the event has attendees, because the resulting calendar mail cannot be recalled and CalDAV offers no way to suppress it for this kind of write; send_scheduling_messages=true proceeds and mails them.",
+        annotations(
+            title = "Delete occurrence",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn delete_occurrence(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<DeleteOccurrenceParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let identity = identity_from_ctx(&ctx);
+        let user = user_label(identity.as_ref());
+        let resource = params.event_href.clone();
+        let span = make_tool_span("delete_occurrence", &user, Some(&resource));
+        let mut result = async {
+            self.rate_limit_check(&ctx, Category::Write)?;
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let exclusion = self
+                .caldav
+                .delete_occurrence(
+                    &token.0,
+                    &params.event_href,
+                    &params.recurrence_id,
+                    params.etag.as_deref(),
+                    params.send_scheduling_messages,
+                )
+                .await
+                .map_err(map_caldav_err)?;
+            structured_result(&DeleteOccurrenceResult {
+                event_href: params.event_href,
+                exdate: exclusion.exdate,
+                already_excluded: exclusion.already_excluded,
+                removed_override: exclusion.removed_override,
+            })
+        }
+        .instrument(span.clone())
+        .await;
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "delete_occurrence",
+            &user,
+            Some(&resource),
+            started,
+            result.is_ok().then_some(1),
+            &span,
+            &result,
+        );
+        result
+    }
+
+    #[tool(
+        description = "Delete an event by href, optionally guarded by its ETag. For a recurring event this deletes the entire series; use delete_occurrence to remove one occurrence. Attendees may be mailed.",
+        annotations(
+            title = "Delete event",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn delete_event(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<DeleteEventParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let identity = identity_from_ctx(&ctx);
+        let user = user_label(identity.as_ref());
+        let resource = params.event_href.clone();
+        let span = make_tool_span("delete_event", &user, Some(&resource));
+        let mut result = async {
+            self.rate_limit_check(&ctx, Category::Write)?;
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            self.caldav
+                .delete_event(&token.0, &params.event_href, params.etag.as_deref())
+                .await
+                .map_err(map_caldav_err)?;
+            structured_result(&DeleteResult {
+                deleted: true,
+                event_href: params.event_href,
+            })
+        }
+        .instrument(span.clone())
+        .await;
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "delete_event",
+            &user,
+            Some(&resource),
+            started,
+            result.is_ok().then_some(1),
+            &span,
+            &result,
+        );
+        result
+    }
+
+    #[tool(
+        description = "Return busy event intervals across selected calendars for a time window. Cancelled and transparent events are excluded. Refuses more than 5000 intervals in total, rather than returning a partial list that would read as free time.",
+        annotations(
+            title = "Free busy",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn free_busy(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<FreeBusyParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let identity = identity_from_ctx(&ctx);
+        let user = user_label(identity.as_ref());
+        let span = make_tool_span("free_busy", &user, None);
+        let (mut result, count) = async {
+            self.rate_limit_check(&ctx, Category::Read)?;
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let calendar_hrefs = if params.calendar_hrefs.is_empty() {
+                self.caldav
+                    .list_calendars(&token.0)
+                    .await
+                    .map_err(map_caldav_err)?
+                    .into_iter()
+                    .map(|calendar| calendar.href)
+                    .collect()
+            } else {
+                params.calendar_hrefs
+            };
+            let intervals = self
+                .caldav
+                .free_busy(&token.0, &calendar_hrefs, &params.start, &params.end)
+                .await
+                .map_err(map_caldav_err)?;
+            let count = intervals.len();
+            Ok::<_, ErrorData>((structured_result(&FreeBusyResult { intervals }), count))
+        }
+        .instrument(span.clone())
+        .await
+        .unwrap_or_else(|error| (Err(error), 0));
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "free_busy",
+            &user,
+            None,
+            started,
+            Some(count),
+            &span,
+            &result,
+        );
+        result
+    }
+}
+
+/// rmcp runs a request with these `_meta` keys without a session, whatever
+/// protocol version it names. The session cap and session ownership in
+/// `session` would not apply to it.
+fn refuse_session_less(context: &RequestContext<RoleServer>) -> Result<(), ErrorData> {
+    if context
+        .meta
+        .missing_required_keys(&ProtocolVersion::V_2026_07_28)
+        .is_empty()
+    {
+        return Err(ErrorData::unsupported_protocol_version(
+            ProtocolVersion::V_2026_07_28,
+            ProtocolVersion::known_up_to(&ProtocolVersion::LATEST_WITH_INITIALIZE),
+        ));
+    }
+    Ok(())
+}
+
+// rmcp's macro emits an async trait method even though `get_info` itself has
+// no asynchronous work. Rust 1.98's `unused_async_trait_impl` lint sees the
+// generated method. Older supported compilers do not know that lint, so allow
+// an unknown lint only at this macro boundary before naming the narrow Clippy
+// allowance.
+#[allow(unknown_lints)]
+#[allow(clippy::unused_async_trait_impl)]
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for CaldavMcpService {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+            "caldav-mcp manages the authenticated user's Stalwart calendars through CalDAV. \
+             Call list_calendars before event tools and use the returned same-origin hrefs. \
+             Times without an explicit offset use the server default time zone, which \
+             whoami reports. The Logto bearer is \
+             forwarded to Stalwart; no Basic or shared credential path exists.",
+        )
+    }
+
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
+        refuse_session_less(&context)?;
+        self.tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await
+    }
+
+    async fn list_tools(
+        &self,
+        _: Option<rmcp::model::PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, ErrorData> {
+        refuse_session_less(&context)?;
+        Ok(rmcp::model::ListToolsResult::with_all_items(
+            self.tool_router.list_all(),
+        ))
+    }
+
+    /// Clients that probe with `server/discover` fall back to `initialize` only
+    /// when the method is unknown. Do not narrow `supported_protocol_versions`:
+    /// rmcp would then answer the probe with a version error before this runs.
+    async fn discover(&self, _: RequestContext<RoleServer>) -> Result<DiscoverResult, ErrorData> {
+        Err(ErrorData::method_not_found::<DiscoverRequestMethod>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_timezone_falls_back_to_utc() {
+        assert_eq!(default_timezone(), "UTC");
+    }
+
+    /// `(name, readOnly, destructive, idempotent, openWorld)` for every tool.
+    /// Clients decide whether to ask before a call from these hints, so a
+    /// write that loses `read_only_hint = false` or a delete that loses
+    /// `destructive_hint` runs unconfirmed. Convention: `destructive` when
+    /// existing data may be deleted, overwritten or cleared (an update with
+    /// an empty attendee list clears them); `openWorld` when the call can
+    /// reach people outside the caller's own calendars (attendee scheduling
+    /// mail on create, update and delete).
+    const CATALOGUE: [(&str, bool, bool, bool, bool); 10] = [
+        ("whoami", true, false, true, false),
+        ("list_calendars", true, false, true, false),
+        ("list_events", true, false, true, false),
+        ("search_events", true, false, true, false),
+        ("get_event_raw", true, false, true, false),
+        ("free_busy", true, false, true, false),
+        ("create_event", false, false, false, true),
+        ("update_event", false, true, false, true),
+        ("delete_occurrence", false, true, true, true),
+        ("delete_event", false, true, true, true),
+    ];
+
+    /// The README tool table lists exactly the tools in `CATALOGUE` (which the
+    /// test below ties to the router), each with the Access column derived
+    /// from its hints. Descriptions are free text.
+    #[test]
+    fn readme_tool_table_matches_the_annotations() {
+        let readme = include_str!("../README.md");
+        let section = readme
+            .split("## What it can do")
+            .nth(1)
+            .and_then(|s| s.split("\n## ").next())
+            .unwrap_or_default();
+        let rows: Vec<(&str, &str)> = section
+            .lines()
+            .filter_map(|l| l.strip_prefix("| `"))
+            .filter_map(|l| {
+                let (name, rest) = l.split_once("` | ")?;
+                let (access, _) = rest.split_once(" | ")?;
+                Some((name, access))
+            })
+            .collect();
+        for (name, read_only, destructive, _idempotent, open_world) in CATALOGUE {
+            let mut access = if read_only {
+                "read".to_owned()
+            } else if destructive {
+                "write · destructive".to_owned()
+            } else {
+                "write · additive".to_owned()
+            };
+            if open_world {
+                access.push_str(" · reaches others");
+            }
+            assert!(
+                rows.contains(&(name, access.as_str())),
+                "README row for `{name}` missing or not `{access}`"
+            );
+        }
+        assert_eq!(
+            rows.len(),
+            CATALOGUE.len(),
+            "README lists tools that do not exist"
+        );
+    }
+
+    /// Every tool must be listed here with all four hints set explicitly; a
+    /// tool added without an entry fails the name comparison.
+    #[test]
+    fn tool_catalogue_and_hints_are_exact() {
+        let mut tools = CaldavMcpService::caldav_router().list_all();
+        tools.sort_by(|left, right| left.name.cmp(&right.name));
+        let mut expected = CATALOGUE.to_vec();
+        expected.sort_by_key(|(name, ..)| *name);
+        assert_eq!(
+            tools
+                .iter()
+                .map(|tool| tool.name.as_ref())
+                .collect::<Vec<_>>(),
+            expected.iter().map(|(name, ..)| *name).collect::<Vec<_>>(),
+        );
+        for (tool, (name, read_only, destructive, idempotent, open_world)) in
+            tools.iter().zip(expected)
+        {
+            let Some(hints) = tool.annotations.as_ref() else {
+                unreachable!("{name} declares no annotations");
+            };
+            assert_eq!(hints.read_only_hint, Some(read_only), "{name} readOnly");
+            assert_eq!(
+                hints.destructive_hint,
+                Some(destructive),
+                "{name} destructive"
+            );
+            assert_eq!(hints.idempotent_hint, Some(idempotent), "{name} idempotent");
+            assert_eq!(hints.open_world_hint, Some(open_world), "{name} openWorld");
+        }
+    }
+
+    /// The cap refusal must reach the audit log as its own class; folded into
+    /// `invalid_params` it is indistinguishable from a malformed date.
+    #[test]
+    fn result_cap_refusal_has_its_own_error_class() {
+        let error = map_caldav_err(CaldavError::ResultCapExceeded("narrow the time window"));
+        assert_eq!(error.code.0, audit::RESULT_CAP_CODE);
+        assert_eq!(audit::error_class(&error), "result_cap");
+        assert!(
+            error.message.contains("narrow the time window"),
+            "{error:?}"
+        );
+    }
+}
