@@ -397,7 +397,7 @@ mod tests {
             TEST_BEARER,
             &crate::logto_oidc::AuthenticatedIdentity {
                 user_id: "test-subject".to_owned(),
-                email: None,
+                email: Some("user@example.test".to_owned()),
                 name: None,
                 exp: None,
             },
@@ -920,7 +920,6 @@ mod log_hygiene_tests {
         assert!(
             text.contains("\"reason\":\"missing_credential\"")
                 && text.contains("\"reason\":\"token_rejected\"")
-                    | text.contains("\"reason\":\"app_password_refused\"")
                 && text.contains("\"reason\":\"initialize_quota_exhausted\""),
             "each rejection logs one fixed-field WARN line:\n{text}"
         );
@@ -980,6 +979,9 @@ mod log_hygiene_tests {
         assert!(answer.contains(SENTINEL), "the tool must fail: {answer}");
         let text = String::from_utf8(cap.0.lock().unwrap().clone()).unwrap();
         assert!(text.contains("list_events"), "no audit line:\n{text}");
+        // One hash per user on the introspect, initialize and tool_call lines.
+        assert!(text.contains(&audit::identity_hash("test-subject")));
+        assert!(!text.contains(&audit::identity_hash("user@example.test")));
         assert!(!text.contains(SENTINEL), "sentinel in the log:\n{text}");
     }
 }

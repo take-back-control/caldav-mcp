@@ -3,6 +3,30 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 semantic versioning. Versions before 0.4.0 were not published here.
 
+## [Unreleased]
+
+### Security
+
+- One user can no longer use up the memory of the server with many large reads at once. At most two calendar responses over 1 MiB are processed at a time; others wait.
+
+### Changed
+
+- `list_events`, `search_events`, `free_busy` and `get_event_raw` refuse a result over 2 MiB and say how to narrow it.
+- `update_event` on a recurring event also changes occurrences that were edited earlier, unless they have a title, description, location or status of their own. Cancelling the series cancels every occurrence, and attendees are added to and removed from each one.
+- `free_busy` reads up to four calendars at the same time.
+- `user_hash` in the logs is always the hash of the token's `sub`. Tool calls and token checks used to hash the email address, so older lines have another hash.
+- `whoami` and `/token/introspect` no longer return a user name that is not an address as `email`.
+
+### Fixed
+
+- All-day events and day windows work on days that start at 01:00 because of daylight saving time, for example in Chile and Egypt.
+- An event with an unreadable date no longer makes the whole calendar window fail, and it can be deleted. Its dates are returned as stored, and `free_busy` lists it.
+- `delete_occurrence` refuses a malformed `recurrence_id` instead of writing it to the event.
+- Attendee addresses are stored without surrounding spaces or line breaks.
+- `list_calendars` leaves out calendars that hold only tasks.
+- When the token has no usable email address, the error of `create_event` says so instead of naming an invalid attendee.
+- The deployment guide covers the `email` claim that invitations need, metrics with Docker, and the CORS headers that browser clients need from the reverse proxy.
+
 ## [0.4.0] - 2026-12-23
 
 ### Before you upgrade

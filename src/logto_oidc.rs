@@ -104,8 +104,8 @@ impl AudField {
 pub struct AuthenticatedIdentity {
     /// Stable Logto user id (`sub`). Ownership/cache key.
     pub user_id: String,
-    /// User's email, when the token carries it. Enriched from the `CalDAV`
-    /// session's `username` for display when absent.
+    /// The `email` claim, or the `username` claim when that is an address. The
+    /// organizer of events with attendees.
     pub email: Option<String>,
     /// Display name, when present.
     pub name: Option<String>,
@@ -268,7 +268,13 @@ impl LogtoValidationClient {
 
         let identity = AuthenticatedIdentity {
             user_id: claims.sub.clone(),
-            email: claims.email.clone().or_else(|| claims.username.clone()),
+            // Stalwart login names are often addresses; any other name is not one.
+            email: claims.email.clone().or_else(|| {
+                claims
+                    .username
+                    .clone()
+                    .filter(|username| username.contains('@'))
+            }),
             name: claims.name.clone(),
             exp: Some(claims.exp),
         };
@@ -523,6 +529,13 @@ mod tests {
             let token = encode(&header, &claims, &key).unwrap();
             let identity = client.validate_token(&token).await.unwrap();
             assert_eq!(identity.is_some(), accepted, "{claim}: {value}");
+        }
+        for (username, email) in [("alice", None), ("a@example.org", Some("a@example.org"))] {
+            let mut claims = good.clone();
+            claims["username"] = username.into();
+            let token = encode(&header, &claims, &key).unwrap();
+            let identity = client.validate_token(&token).await.unwrap().unwrap();
+            assert_eq!(identity.email.as_deref(), email);
         }
         let token = encode(&header, &good, &key).unwrap();
         let (payload, _) = token.rsplit_once('.').unwrap();

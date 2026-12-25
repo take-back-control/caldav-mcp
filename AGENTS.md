@@ -43,6 +43,9 @@ cargo deny check
 - Every in-memory map needs a hard cap. Removing expired entries is not a bound.
   Fail closed for security state; evict only what is a cache.
 - `rmcp` buffers whole request bodies, so the body limit sits outside it.
+- Parsing a DAV response needs several times its size. A response over 1 MiB
+  holds one of two slots until it is dropped, so never keep one while waiting
+  for the next.
 - A session id works only for the token subject that opened it.
 - A refusal by a limiter logs which bucket refused, is counted, and returns the
   wait taken from that bucket. Slots refill one at a time.
@@ -58,6 +61,10 @@ cargo deny check
   refuse collection paths and check that the target holds a `VEVENT`.
 - A series holds its master and its overrides in any order. The master is the
   `VEVENT` without `RECURRENCE-ID`; `master_event_start` decides.
+- An override holds its own copy of every property. A change of the series must
+  also reach the overrides, or a cancelled series stays busy.
+- One unreadable event must not fail the whole window. Return its stored text.
+- Midnight does not exist on every day in every zone.
 - Return `RECURRENCE-ID`, its `TZID` and its `RANGE` as stored:
   `delete_occurrence` needs the exact value, and `THISANDFUTURE` changes its
   meaning.

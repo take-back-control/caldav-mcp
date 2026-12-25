@@ -4,13 +4,14 @@
 //! No Basic credentials, app passwords, refresh tokens, or calendar data are
 //! stored by this service.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeDelta, TimeZone as _, Utc};
-use chrono_tz::Tz;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone as _, Utc};
+use chrono_tz::{GapInfo, Tz};
 use futures::StreamExt as _;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, ETAG, HeaderMap, HeaderName, HeaderValue, LOCATION};
 use reqwest::{Method, StatusCode};
@@ -18,6 +19,7 @@ use roxmltree::{Document, Node};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use url::Url;
 
 #[allow(unknown_lints)]
@@ -26,6 +28,11 @@ const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
 const DISCOVERY_CAP: usize = 256;
 const MAX_REDIRECTS: usize = 4;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// A response that outgrows this waits for one of [`LARGE_RESPONSES`] slots,
+/// which it keeps until it is parsed. Parsing needs several times the size of
+/// the response, so without this one user could use up the memory of all.
+const LARGE_RESPONSE_BYTES: usize = 1024 * 1024;
+const LARGE_RESPONSES: usize = 2;
 const MAX_WINDOW_DAYS: i64 = 366;
 const MAX_SUMMARY_BYTES: usize = 1024;
 const MAX_DESCRIPTION_BYTES: usize = 256 * 1024;
@@ -33,6 +40,7 @@ const MAX_LOCATION_BYTES: usize = 8 * 1024;
 const MAX_ATTENDEES: usize = 200;
 const MAX_RECURRENCE_RULE_BYTES: usize = 2048;
 const MAX_FREE_BUSY_CALENDARS: usize = 256;
+const FREE_BUSY_CONCURRENCY: usize = 4;
 /// Most event instances one tool call returns. The 16 MiB response limit
 /// bounds what is read from one calendar, not what is handed back: `free_busy`
 /// reads up to 256 calendars, and a year of a dense calendar is thousands of
@@ -86,11 +94,12 @@ pub enum CaldavError {
         .0.join(", ")
     )]
     SchedulingRefused(Vec<String>),
-    /// The result exceeded [`MAX_RESULT_EVENTS`] or the server's own limit. Its own variant rather than
+    /// The result exceeded [`MAX_RESULT_EVENTS`], the size limit of a tool
+    /// result or the server's own limit. Its own variant rather than
     /// `InvalidInput`, so the audit line records `result_cap` and an operator
     /// can tell a user repeatedly hitting the cap from a malformed date. The
     /// payload is the remedy for the calling tool.
-    #[error("the result has too many event instances; {0}")]
+    #[error("the result is too large; {0}")]
     ResultCapExceeded(&'static str),
 }
 
@@ -118,7 +127,8 @@ pub struct Event {
     pub uid: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
-    /// UTC instant or date; the stored local value when its `TZID` is unknown.
+    /// UTC instant or date; the stored value when it cannot be read or its
+    /// `TZID` is unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -235,6 +245,7 @@ pub struct CaldavClient {
     http: reqwest::Client,
     base_url: Url,
     discoveries: Arc<RwLock<HashMap<[u8; 32], CachedDiscovery>>>,
+    large_responses: Arc<Semaphore>,
 }
 
 #[derive(Clone)]
@@ -255,6 +266,8 @@ struct DavResponse {
     status: StatusCode,
     headers: HeaderMap,
     body: String,
+    /// Held by a large response until it is parsed and dropped.
+    _slot: Option<OwnedSemaphorePermit>,
 }
 
 #[derive(Clone, Debug)]
@@ -299,6 +312,7 @@ impl CaldavClient {
             http: builder.build().context("build CalDAV HTTP client")?,
             base_url,
             discoveries: Arc::new(RwLock::new(HashMap::new())),
+            large_responses: Arc::new(Semaphore::new(LARGE_RESPONSES)),
         })
     }
 
@@ -359,6 +373,8 @@ impl CaldavClient {
             let principal_href =
                 principal_href.ok_or(CaldavError::MissingProperty("current-user-principal"))?;
             let principal_url = self.resolve_href(&principal_href)?;
+            // It may hold the slot that the next response waits for.
+            drop(response);
             let principal_body = r#"<?xml version="1.0" encoding="UTF-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
   <d:prop><c:calendar-home-set/><d:displayname/></d:prop>
@@ -386,6 +402,7 @@ impl CaldavClient {
                     .ok_or(CaldavError::MissingProperty("calendar-home-set"))?,
                 display_name: first_text(&document, "displayname"),
             };
+            drop(principal);
             self.discovery_insert(key, &value);
             return Ok(value);
         }
@@ -446,8 +463,8 @@ impl CaldavClient {
     ) -> Result<Vec<Event>, CaldavError> {
         let start = parse_input_temporal(start, crate::timezone::default_timezone())?;
         let end = parse_input_temporal(end, crate::timezone::default_timezone())?;
-        let (start_utc, end_utc) =
-            temporal_range(&start, &end, crate::timezone::default_timezone())?;
+        let start_utc = temporal_to_utc(&start, crate::timezone::default_timezone())?;
+        let end_utc = temporal_to_utc(&end, crate::timezone::default_timezone())?;
         if end_utc <= start_utc {
             return Err(CaldavError::InvalidInput(
                 "end must be later than start".to_owned(),
@@ -570,6 +587,7 @@ impl CaldavClient {
             .get(ETAG)
             .and_then(|value| value.to_str().ok())
             .map(ToOwned::to_owned);
+        drop(response);
         Ok(parsed)
     }
 
@@ -596,7 +614,7 @@ impl CaldavClient {
             .get(ETAG)
             .and_then(|value| value.to_str().ok())
             .map(ToOwned::to_owned);
-        let components = parse_ical_events(&response.body, event_href)?;
+        let components = parse_ical_events(&response.body, event_href);
         if components.is_empty() {
             return Err(CaldavError::InvalidInput(
                 "calendar object has no VEVENT".to_owned(),
@@ -694,6 +712,7 @@ impl CaldavClient {
             .get(ETAG)
             .and_then(|value| value.to_str().ok())
             .map(ToOwned::to_owned);
+        drop(response);
         Ok(event)
     }
 
@@ -739,15 +758,25 @@ impl CaldavClient {
         }
 
         let mut busy = Vec::new();
-        for calendar_href in unique_hrefs {
-            let events = self.query_events(token, calendar_href, start, end).await?;
-            for event in events {
+        let mut queries = futures::stream::iter(unique_hrefs.into_iter().cloned())
+            // Owned: with a borrowed href the tool future is not provably `Send`.
+            .map(|href: String| async move {
+                let events = self.query_events(token, &href, start, end).await;
+                (href, events)
+            })
+            .buffered(FREE_BUSY_CONCURRENCY);
+        while let Some((calendar_href, events)) = queries.next().await {
+            for event in events? {
                 if event.status.as_deref() == Some("CANCELLED")
                     || event.transparency.as_deref() == Some("TRANSPARENT")
                 {
                     continue;
                 }
-                let (Some(start), Some(end)) = (event.start.clone(), event.end.clone()) else {
+                let Some(start) = event.start else { continue };
+                // Without a readable start the end is unknown, but the event
+                // must not look like free time.
+                let unreadable = || parse_input_temporal(&start, "UTC").is_err();
+                let Some(end) = event.end.or_else(|| unreadable().then(|| start.clone())) else {
                     continue;
                 };
                 busy.push(BusyInterval {
@@ -835,11 +864,16 @@ impl CaldavClient {
                 return Err(CaldavError::ResponseTooLarge);
             }
             let mut bytes = Vec::new();
+            let mut slot = None;
             let mut stream = response.bytes_stream();
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk?;
                 if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
                     return Err(CaldavError::ResponseTooLarge);
+                }
+                if slot.is_none() && bytes.len() + chunk.len() > LARGE_RESPONSE_BYTES {
+                    // Never closed, so this cannot fail.
+                    slot = Arc::clone(&self.large_responses).acquire_owned().await.ok();
                 }
                 bytes.extend_from_slice(&chunk);
             }
@@ -848,6 +882,7 @@ impl CaldavClient {
                 status,
                 headers,
                 body,
+                _slot: slot,
             });
         }
         Err(CaldavError::InvalidHref)
@@ -993,11 +1028,13 @@ fn response_property_text(response: Node<'_, '_>, local_name: &str) -> Option<St
 
 /// Stalwart passes stored text through with characters XML does not allow. One
 /// of them would make the whole response unreadable.
-fn strip_illegal_xml_chars(xml: &str) -> String {
-    xml.replace(
-        |c| matches!(c, '\0'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1f' | '\u{fffe}' | '\u{ffff}'),
-        "",
-    )
+fn strip_illegal_xml_chars(xml: &str) -> Cow<'_, str> {
+    let illegal = |c| matches!(c, '\0'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1f' | '\u{fffe}' | '\u{ffff}');
+    if xml.contains(illegal) {
+        Cow::Owned(xml.replace(illegal, ""))
+    } else {
+        Cow::Borrowed(xml)
+    }
 }
 
 fn parse_calendars_xml(xml: &str) -> Result<Vec<Calendar>, CaldavError> {
@@ -1011,14 +1048,16 @@ fn parse_calendars_xml(xml: &str) -> Result<Vec<Calendar>, CaldavError> {
         let is_calendar = response
             .descendants()
             .any(|node| node.is_element() && node.tag_name().name() == "calendar");
-        let supports_events = response.descendants().any(|node| {
-            node.is_element()
-                && node.tag_name().name() == "comp"
-                && node
-                    .attribute("name")
-                    .is_some_and(|value| value.eq_ignore_ascii_case("VEVENT"))
-        });
-        if !is_calendar && !supports_events {
+        let components: Vec<&str> = response
+            .descendants()
+            .filter(|node| node.is_element() && node.tag_name().name() == "comp")
+            .filter_map(|node| node.attribute("name"))
+            .collect();
+        let supports_events = components
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("VEVENT"));
+        // A calendar that names no component accepts all of them.
+        if !(supports_events || is_calendar && components.is_empty()) {
             continue;
         }
         let Some(href) = response_property_text(response, "href") else {
@@ -1063,7 +1102,7 @@ fn parse_events_xml(xml: &str) -> Result<Vec<Event>, CaldavError> {
         };
         let href = response_property_text(response, "href").unwrap_or_default();
         let etag = response_property_text(response, "getetag");
-        for mut event in parse_ical_events(&calendar_data, &href)? {
+        for mut event in parse_ical_events(&calendar_data, &href) {
             event.etag.clone_from(&etag);
             events.push(event);
         }
@@ -1072,7 +1111,7 @@ fn parse_events_xml(xml: &str) -> Result<Vec<Event>, CaldavError> {
     Ok(events)
 }
 
-fn parse_ical_events(ics: &str, href: &str) -> Result<Vec<Event>, CaldavError> {
+fn parse_ical_events(ics: &str, href: &str) -> Vec<Event> {
     let lines = unfold_ical_lines(ics);
     let mut events = Vec::new();
     let mut current = Vec::new();
@@ -1085,7 +1124,7 @@ fn parse_ical_events(ics: &str, href: &str) -> Result<Vec<Event>, CaldavError> {
         }
         if line.eq_ignore_ascii_case("END:VEVENT") {
             if inside {
-                events.push(event_from_lines(&current, href.to_owned())?);
+                events.push(event_from_lines(&current, href.to_owned()));
             }
             inside = false;
             current.clear();
@@ -1095,13 +1134,13 @@ fn parse_ical_events(ics: &str, href: &str) -> Result<Vec<Event>, CaldavError> {
             current.push(line);
         }
     }
-    Ok(events)
+    events
 }
 
 /// The master component of a calendar object, or the first one if every
 /// component is an override.
 fn parse_ical_event(ics: &str, href: &str) -> Result<Event, CaldavError> {
-    let events = parse_ical_events(ics, href)?;
+    let events = parse_ical_events(ics, href);
     events
         .iter()
         .find(|event| event.recurrence_id.is_none())
@@ -1139,8 +1178,8 @@ fn exclude_occurrence(
     allow_scheduling: bool,
 ) -> Result<Exclusion, CaldavError> {
     let recurrence_id = recurrence_id.trim();
-    // Goes into the object unescaped, so nothing that could end the line.
-    if recurrence_id.is_empty() || !recurrence_id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    // Goes into the object unescaped, so nothing but a well-formed value.
+    if !is_ical_start(recurrence_id) {
         return Err(CaldavError::InvalidInput(
             "recurrence_id must be the occurrence's original start, e.g. 20260901T090000"
                 .to_owned(),
@@ -1236,18 +1275,28 @@ fn exclude_occurrence(
         let insertion = master_event_start(&lines).unwrap_or(master_start) + 1;
         lines.insert(insertion, format!("{head}:{value}"));
     }
-    replace_event_property(
-        &mut lines,
-        "DTSTAMP",
-        vec![format!("DTSTAMP:{}", format_dav_utc(Utc::now()))],
-    );
-    increment_sequence(&mut lines);
+    if let Some(start) = master_event_start(&lines) {
+        touch_component(&mut lines, start);
+    }
     Ok(Exclusion {
         ics: Some(format!("{}\r\n", lines.join("\r\n"))),
         already_excluded,
         removed_override,
         exdate,
     })
+}
+
+/// `YYYYMMDD`, `YYYYMMDDTHHMMSS` or `YYYYMMDDTHHMMSSZ`.
+fn is_ical_start(value: &str) -> bool {
+    let local = value.strip_suffix('Z').unwrap_or(value);
+    value.bytes().all(|b| b.is_ascii_alphanumeric())
+        && match value.len() {
+            8 => NaiveDate::parse_from_str(value, "%Y%m%d").is_ok(),
+            15 | 16 => {
+                local.len() == 15 && NaiveDateTime::parse_from_str(local, "%Y%m%dT%H%M%S").is_ok()
+            }
+            _ => false,
+        }
 }
 
 /// Refuse a target whose override carries `RANGE=THISANDFUTURE`: excluding one
@@ -1366,7 +1415,7 @@ fn recurrence_dates(lines: &[String], name: &str) -> Vec<RecurrenceDate> {
     dates
 }
 
-fn event_from_lines(lines: &[String], href: String) -> Result<Event, CaldavError> {
+fn event_from_lines(lines: &[String], href: String) -> Event {
     let direct_lines = direct_event_properties(lines);
     let lines = direct_lines.as_slice();
     let property = |name: &str| -> Option<(&str, &str)> {
@@ -1389,17 +1438,16 @@ fn event_from_lines(lines: &[String], href: String) -> Result<Event, CaldavError
             .collect()
     };
 
-    let parsed = |name: &str| -> Result<Option<Temporal>, CaldavError> {
-        property(name).map_or(Ok(None), |(head, value)| parse_ical_temporal(head, value))
-    };
+    let parsed =
+        |name: &str| property(name).and_then(|(head, value)| parse_ical_temporal(head, value));
     let rendered = |name: &str, parsed: Option<&Temporal>| {
         parsed
             .map(render_temporal)
             .or_else(|| property(name).map(|(_, value)| value.to_owned()))
     };
-    let start_parsed = parsed("DTSTART")?;
+    let start_parsed = parsed("DTSTART");
     let end_parsed = if property("DTEND").is_some() {
-        parsed("DTEND")?
+        parsed("DTEND")
     } else {
         start_parsed
             .as_ref()
@@ -1411,7 +1459,7 @@ fn event_from_lines(lines: &[String], href: String) -> Result<Event, CaldavError
         .or_else(|| start_parsed.as_ref().and_then(temporal_timezone));
     let all_day = matches!(start_parsed, Some(Temporal::Date(_)));
 
-    Ok(Event {
+    Event {
         href,
         etag: None,
         uid: property("UID").map(|(_, value)| unescape_ical(value)),
@@ -1430,7 +1478,7 @@ fn event_from_lines(lines: &[String], href: String) -> Result<Event, CaldavError
             .map(|value| strip_mailto(&value))
             .collect(),
         recurrence_rule: property("RRULE").map(|(_, value)| value.to_owned()),
-        recurrence_id: rendered("RECURRENCE-ID", parsed("RECURRENCE-ID")?.as_ref()),
+        recurrence_id: rendered("RECURRENCE-ID", parsed("RECURRENCE-ID").as_ref()),
         recurrence_id_value: property("RECURRENCE-ID").map(|(_, value)| value.to_owned()),
         recurrence_id_tzid: property("RECURRENCE-ID")
             .and_then(|(head, _)| parameter_value(head, "TZID"))
@@ -1441,7 +1489,7 @@ fn event_from_lines(lines: &[String], href: String) -> Result<Event, CaldavError
         is_override: property("RECURRENCE-ID").is_some(),
         exdates: recurrence_dates(lines, "EXDATE"),
         rdates: recurrence_dates(lines, "RDATE"),
-    })
+    }
 }
 
 fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
@@ -1454,7 +1502,7 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
     )?;
     let start = parse_input_temporal(&event.start, &event.timezone)?;
     let end = parse_input_temporal(&event.end, &event.timezone)?;
-    validate_temporal_pair(&start, &end, &event.timezone)?;
+    validate_temporal_pair(&start, &end)?;
     let written_zone = if event.recurrence_rule.is_some() {
         event.timezone.as_str()
     } else {
@@ -1496,11 +1544,17 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
                         .to_owned(),
                 )
             })?;
-        validate_attendee(organizer)?;
+        let organizer = validate_attendee(organizer).map_err(|_| {
+            CaldavError::InvalidInput(
+                "cannot invite attendees: the email claim of the authenticated token is not a \
+                 valid address, so it cannot be the organizer"
+                    .to_owned(),
+            )
+        })?;
         lines.push(format!("ORGANIZER:mailto:{}", escape_ical(organizer)));
     }
     for attendee in &event.attendees {
-        validate_attendee(attendee)?;
+        let attendee = validate_attendee(attendee)?;
         lines.push(format!("ATTENDEE:mailto:{}", escape_ical(attendee)));
     }
     if let Some(rule) = &event.recurrence_rule {
@@ -1585,7 +1639,7 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
             // A one-off event stored in UTC becomes a series.
             None if recurs && !was_series => stored(name)
                 .filter(|(_, value)| value.ends_with('Z'))
-                .map_or(Ok(None), |(head, value)| parse_ical_temporal(head, value))?,
+                .and_then(|(head, value)| parse_ical_temporal(head, value)),
             None => None,
         };
         let Some(temporal) = temporal else {
@@ -1602,7 +1656,7 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         }
     }
     if patch.start.is_some() || patch.end.is_some() {
-        let event = event_from_lines(&event_lines(&lines), String::new())?;
+        let event = event_from_lines(&event_lines(&lines), String::new());
         let start = event
             .start
             .ok_or_else(|| CaldavError::InvalidInput("event has no DTSTART".to_owned()))?;
@@ -1611,16 +1665,16 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
             .ok_or_else(|| CaldavError::InvalidInput("event has no DTEND".to_owned()))?;
         let start = parse_input_temporal(&start, "UTC")?;
         let end = parse_input_temporal(&end, "UTC")?;
-        validate_temporal_pair(&start, &end, "UTC")?;
+        validate_temporal_pair(&start, &end)?;
     }
     if patch.recurrence_rule.as_deref() != Some("") {
-        let before = event_from_lines(&master, String::new())?;
-        let after = event_from_lines(&event_lines(&lines), String::new())?;
+        let before = event_from_lines(&master, String::new());
+        let after = event_from_lines(&event_lines(&lines), String::new());
         // These name occurrences by their old start and would match none.
         let tied = !before.exdates.is_empty()
             || !before.rdates.is_empty()
             || (!before.is_override
-                && parse_ical_events(ics, "")?
+                && parse_ical_events(ics, "")
                     .iter()
                     .any(|event| event.is_override));
         if tied && (&before.start, &before.timezone) != (&after.start, &after.timezone) {
@@ -1649,12 +1703,12 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
     if let Some(attendees) = &patch.attendees {
         let mut values = Vec::with_capacity(attendees.len());
         for attendee in attendees {
-            validate_attendee(attendee)?;
+            let attendee = validate_attendee(attendee)?;
             // The stored line holds the reply status, name and role.
             let known = master.iter().find(|line| {
                 split_property(line).is_some_and(|(head, value)| {
                     property_name(head).eq_ignore_ascii_case("ATTENDEE")
-                        && strip_mailto(&unescape_ical(value)).eq_ignore_ascii_case(attendee.trim())
+                        && strip_mailto(&unescape_ical(value)).eq_ignore_ascii_case(attendee)
                 })
             });
             if known.is_none() && stored("ORGANIZER").is_none() {
@@ -1694,12 +1748,13 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
             replace_event_property(&mut lines, "RRULE", vec![format!("RRULE:{}", rule.trim())]);
         }
     }
-    replace_event_property(
-        &mut lines,
-        "DTSTAMP",
-        vec![format!("DTSTAMP:{}", format_dav_utc(Utc::now()))],
-    );
-    increment_sequence(&mut lines);
+    // An object without a master holds unrelated single occurrences.
+    if stored("RECURRENCE-ID").is_none() {
+        patch_overrides(&mut lines, &master, patch);
+    }
+    if let Some(start) = master_event_start(&lines) {
+        touch_component(&mut lines, start);
+    }
     Ok(format!("{}\r\n", lines.join("\r\n")))
 }
 
@@ -1754,9 +1809,11 @@ fn master_event_start(lines: &[String]) -> Option<usize> {
 }
 
 fn event_lines(lines: &[String]) -> Vec<String> {
-    let Some(start) = master_event_start(lines) else {
-        return Vec::new();
-    };
+    master_event_start(lines).map_or_else(Vec::new, |start| component_lines(lines, start))
+}
+
+/// The lines of the `VEVENT` that begins at `start`.
+fn component_lines(lines: &[String], start: usize) -> Vec<String> {
     let mut event = Vec::new();
     for line in lines.iter().skip(start + 1) {
         if line.eq_ignore_ascii_case("END:VEVENT") {
@@ -1787,9 +1844,18 @@ fn direct_event_properties(lines: &[String]) -> Vec<String> {
 }
 
 fn replace_event_property(lines: &mut Vec<String>, name: &str, replacement: Vec<String>) {
-    let Some(start) = master_event_start(lines) else {
-        return;
-    };
+    if let Some(start) = master_event_start(lines) {
+        replace_property_at(lines, start, name, replacement);
+    }
+}
+
+/// Replaces every `name` property of the `VEVENT` that begins at `start`.
+fn replace_property_at(
+    lines: &mut Vec<String>,
+    start: usize,
+    name: &str,
+    replacement: Vec<String>,
+) {
     let mut inside = false;
     let mut nested_depth = 0_u32;
     let mut insertion = None;
@@ -1830,19 +1896,93 @@ fn replace_event_property(lines: &mut Vec<String>, name: &str, replacement: Vec<
     }
 }
 
-fn increment_sequence(lines: &mut Vec<String>) {
-    let current = event_lines(lines)
+/// Marks the `VEVENT` that begins at `start` as changed.
+fn touch_component(lines: &mut Vec<String>, start: usize) {
+    let dtstamp = format!("DTSTAMP:{}", format_dav_utc(Utc::now()));
+    replace_property_at(lines, start, "DTSTAMP", vec![dtstamp]);
+    let sequence = properties(&component_lines(lines, start), "SEQUENCE")
         .iter()
-        .find_map(|line| {
-            let (head, value) = split_property(line)?;
-            property_name(head)
-                .eq_ignore_ascii_case("SEQUENCE")
-                .then(|| value.parse::<u64>().ok())
-                .flatten()
-        })
+        .find_map(|line| split_property(line)?.1.parse::<u64>().ok())
         .unwrap_or(0)
         .saturating_add(1);
-    replace_event_property(lines, "SEQUENCE", vec![format!("SEQUENCE:{current}")]);
+    let sequence = format!("SEQUENCE:{sequence}");
+    replace_property_at(lines, start, "SEQUENCE", vec![sequence]);
+}
+
+/// The lines of every property called `name`.
+fn properties(lines: &[String], name: &str) -> Vec<String> {
+    lines
+        .iter()
+        .filter(|line| {
+            split_property(line)
+                .is_some_and(|(head, _)| property_name(head).eq_ignore_ascii_case(name))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Carries a change of the series over to its edited occurrences, which hold
+/// their own copy of every property. A value that an occurrence changed for
+/// itself stays, but cancelling the series cancels every occurrence.
+fn patch_overrides(lines: &mut Vec<String>, before: &[String], patch: &EventPatch) {
+    let Some(master_start) = master_event_start(lines) else {
+        return;
+    };
+    let after = direct_event_properties(&event_lines(lines));
+    let value = |lines: &[String], name: &str| {
+        let line = properties(lines, name).into_iter().next()?;
+        Some(unescape_ical(split_property(&line)?.1))
+    };
+    let address = |line: &String| {
+        split_property(line).map(|(_, value)| strip_mailto(&unescape_ical(value)).to_lowercase())
+    };
+    let old_attendees = properties(before, "ATTENDEE");
+    let new_attendees = properties(&after, "ATTENDEE");
+    // Backwards, so that an edit does not move the components still to come.
+    for start in (0..lines.len()).rev() {
+        if start == master_start || !lines[start].eq_ignore_ascii_case("BEGIN:VEVENT") {
+            continue;
+        }
+        let own = direct_event_properties(&component_lines(lines, start));
+        let mut changed = false;
+        for (name, patched) in [
+            ("SUMMARY", patch.summary.is_some()),
+            ("DESCRIPTION", patch.description.is_some()),
+            ("LOCATION", patch.location.is_some()),
+            ("STATUS", patch.status.is_some()),
+        ] {
+            let (own, new) = (value(&own, name), value(&after, name));
+            let inherited = own == value(before, name)
+                || (name == "STATUS" && new.as_deref() == Some("CANCELLED"));
+            if patched && inherited && own != new {
+                replace_property_at(lines, start, name, properties(&after, name));
+                changed = true;
+            }
+        }
+        if patch.attendees.is_some() {
+            let listed = |list: &[String], line: &String| {
+                list.iter().any(|other| address(other) == address(line))
+            };
+            let own_attendees = properties(&own, "ATTENDEE");
+            let mut attendees = own_attendees.clone();
+            attendees.retain(|line| !listed(&old_attendees, line) || listed(&new_attendees, line));
+            // Without an organizer they would not be notified.
+            if !properties(&own, "ORGANIZER").is_empty() {
+                for line in &new_attendees {
+                    if !listed(&old_attendees, line) && !listed(&attendees, line) {
+                        attendees.push(line.clone());
+                    }
+                }
+            }
+            if attendees != own_attendees {
+                replace_property_at(lines, start, "ATTENDEE", attendees);
+                changed = true;
+            }
+        }
+        if changed {
+            touch_component(lines, start);
+        }
+    }
 }
 
 fn unfold_ical_lines(ics: &str) -> Vec<String> {
@@ -1889,29 +2029,25 @@ fn parameter_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-/// `None` when the local time cannot be converted, for example because the
-/// `TZID` is a Windows zone name as written by Exchange.
-fn parse_ical_temporal(head: &str, value: &str) -> Result<Option<Temporal>, CaldavError> {
-    let default_tz: &str = crate::timezone::default_timezone();
-    let timezone = parameter_value(head, "TZID").unwrap_or(default_tz);
+/// `None` when the value is malformed or the local time cannot be converted, for
+/// example because the `TZID` is a Windows zone name as written by Exchange. One
+/// such event must not hide the others.
+fn parse_ical_temporal(head: &str, value: &str) -> Option<Temporal> {
     if parameter_value(head, "VALUE").is_some_and(|value| value.eq_ignore_ascii_case("DATE"))
         || (value.len() == 8 && !value.contains('T'))
     {
         return NaiveDate::parse_from_str(value, "%Y%m%d")
-            .map(|date| Some(Temporal::Date(date)))
-            .map_err(|_| CaldavError::InvalidInput(format!("invalid iCalendar date {value:?}")));
+            .ok()
+            .map(Temporal::Date);
     }
-    if let Some(value) = value.strip_suffix('Z') {
-        return NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S")
-            .map(|value| Some(Temporal::Instant(value.and_utc())))
-            .map_err(|_| {
-                CaldavError::InvalidInput(format!("invalid UTC iCalendar timestamp {value:?}"))
-            });
+    let local = value.strip_suffix('Z').unwrap_or(value);
+    let naive = NaiveDateTime::parse_from_str(local, "%Y%m%dT%H%M%S").ok()?;
+    if local.len() < value.len() {
+        return Some(Temporal::Instant(naive.and_utc()));
     }
-    let naive = NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").map_err(|_| {
-        CaldavError::InvalidInput(format!("invalid local iCalendar timestamp {value:?}"))
-    })?;
-    Ok(local_to_utc(naive, timezone).ok().map(Temporal::Instant))
+    let default_tz: &str = crate::timezone::default_timezone();
+    let timezone = parameter_value(head, "TZID").unwrap_or(default_tz);
+    local_to_utc(naive, timezone).ok().map(Temporal::Instant)
 }
 
 /// The end of an event without `DTEND`: `DTSTART` plus `DURATION`, or one day
@@ -1968,48 +2104,39 @@ fn parse_input_temporal(value: &str, timezone: &str) -> Result<Temporal, CaldavE
     )))
 }
 
-fn validate_temporal_pair(
-    start: &Temporal,
-    end: &Temporal,
-    timezone: &str,
-) -> Result<(), CaldavError> {
-    if matches!(
-        (start, end),
-        (Temporal::Date(_), Temporal::Instant(_)) | (Temporal::Instant(_), Temporal::Date(_))
-    ) {
-        return Err(CaldavError::InvalidInput(
-            "start and end must both be dates or both be date-times".to_owned(),
-        ));
-    }
-    let (start, end) = temporal_range(start, end, timezone)?;
-    if end <= start {
-        return Err(CaldavError::InvalidInput(
+fn validate_temporal_pair(start: &Temporal, end: &Temporal) -> Result<(), CaldavError> {
+    let in_order = match (start, end) {
+        (Temporal::Date(start), Temporal::Date(end)) => start < end,
+        (Temporal::Instant(start), Temporal::Instant(end)) => start < end,
+        _ => {
+            return Err(CaldavError::InvalidInput(
+                "start and end must both be dates or both be date-times".to_owned(),
+            ));
+        }
+    };
+    if in_order {
+        Ok(())
+    } else {
+        Err(CaldavError::InvalidInput(
             "end must be later than start".to_owned(),
-        ));
+        ))
     }
-    Ok(())
 }
 
-fn temporal_range(
-    start: &Temporal,
-    end: &Temporal,
-    timezone: &str,
-) -> Result<(DateTime<Utc>, DateTime<Utc>), CaldavError> {
-    Ok((
-        temporal_to_utc(start, timezone)?,
-        temporal_to_utc(end, timezone)?,
-    ))
-}
-
+/// A date is its first instant. Some zones skip midnight when daylight saving
+/// time starts.
 fn temporal_to_utc(value: &Temporal, timezone: &str) -> Result<DateTime<Utc>, CaldavError> {
     match value {
         Temporal::Instant(value) => Ok(*value),
-        Temporal::Date(value) => local_to_utc(
-            value
-                .and_hms_opt(0, 0, 0)
-                .ok_or_else(|| CaldavError::InvalidInput("invalid date".to_owned()))?,
-            timezone,
-        ),
+        Temporal::Date(value) => {
+            let midnight = value.and_time(NaiveTime::MIN);
+            GapInfo::new(&midnight, &parse_timezone(timezone)?)
+                .and_then(|gap| gap.end)
+                .map_or_else(
+                    || local_to_utc(midnight, timezone),
+                    |first| Ok(first.with_timezone(&Utc)),
+                )
+        }
     }
 }
 
@@ -2104,7 +2231,8 @@ fn strip_mailto(value: &str) -> String {
         .to_owned()
 }
 
-fn validate_attendee(value: &str) -> Result<(), CaldavError> {
+/// The address without surrounding white space.
+fn validate_attendee(value: &str) -> Result<&str, CaldavError> {
     let value = value.trim();
     let mut parts = value.split('@');
     let local = parts.next().unwrap_or_default();
@@ -2121,7 +2249,7 @@ fn validate_attendee(value: &str) -> Result<(), CaldavError> {
             "invalid attendee email {value:?}"
         )));
     }
-    Ok(())
+    Ok(value)
 }
 
 fn validate_event_content(
@@ -3028,7 +3156,7 @@ mod tests {
     /// An override with `RANGE` applies to every later occurrence too.
     #[test]
     fn recurrence_id_is_surfaced_verbatim_with_its_parameters() {
-        let events = parse_ical_events(OVERRIDE_FIRST_SERIES, "/c/series.ics").unwrap();
+        let events = parse_ical_events(OVERRIDE_FIRST_SERIES, "/c/series.ics");
         let override_instance = events
             .iter()
             .find(|event| event.recurrence_id.is_some())
@@ -3067,7 +3195,7 @@ mod tests {
             "DTSTART;VALUE=DATE:20260901\r\nDTEND;VALUE=DATE:20260902\r\n",
             "END:VEVENT\r\nEND:VCALENDAR\r\n"
         );
-        let events = parse_ical_events(ics, "/c/series.ics").unwrap();
+        let events = parse_ical_events(ics, "/c/series.ics");
         let instance = events
             .iter()
             .find(|event| event.recurrence_id.is_some())
@@ -3666,5 +3794,289 @@ mod tests {
             "no override for the excluded occurrence may survive:\n{written}"
         );
         assert!(!written.contains("Moved again"));
+    }
+
+    /// One user's large responses must not fill the memory of the process.
+    #[tokio::test]
+    async fn only_a_few_large_responses_are_held_at_once() {
+        let server = MockServer::start().await;
+        let large = "x".repeat(LARGE_RESPONSE_BYTES + 1);
+        Mock::given(path("/large"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(large))
+            .mount(&server)
+            .await;
+        Mock::given(path("/small"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("x"))
+            .mount(&server)
+            .await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let get = |path: &str| {
+            let url = client.resolve_href(path).unwrap();
+            client.dav_request("token", Method::GET, url, None, "text/calendar", &[])
+        };
+
+        let held = futures::future::join_all((0..LARGE_RESPONSES).map(|_| get("/large"))).await;
+        assert!(held.iter().all(Result::is_ok));
+        get("/small").await.unwrap();
+        let wait = Duration::from_millis(500);
+        assert!(tokio::time::timeout(wait, get("/large")).await.is_err());
+        drop(held);
+        get("/large").await.unwrap();
+    }
+
+    #[test]
+    fn a_day_without_midnight_starts_at_its_first_instant() {
+        for (zone, year, month, day, first) in [
+            ("America/Santiago", 2026, 9, 6, "2026-09-06T04:00:00Z"),
+            ("Africa/Cairo", 2026, 4, 24, "2026-04-23T22:00:00Z"),
+            ("Europe/Berlin", 2026, 3, 29, "2026-03-28T23:00:00Z"),
+        ] {
+            let date = Temporal::Date(NaiveDate::from_ymd_opt(year, month, day).unwrap());
+            let instant = temporal_to_utc(&date, zone).unwrap();
+            assert_eq!(
+                render_temporal(&Temporal::Instant(instant)),
+                first,
+                "{zone}"
+            );
+        }
+
+        let mut event = invited_event(None);
+        event.attendees.clear();
+        event.timezone = "America/Santiago".to_owned();
+        for (start, end) in [("2026-09-05", "2026-09-06"), ("2026-09-06", "2026-09-07")] {
+            event.start = start.to_owned();
+            event.end = end.to_owned();
+            build_new_ics("uid-6", &event).unwrap();
+        }
+    }
+
+    /// Two overrides: one with values of its own, one with those of the series.
+    fn series_with_two_overrides() -> String {
+        let people = "STATUS:CONFIRMED\r\nORGANIZER:mailto:alice@example.org\r\n\
+                      ATTENDEE:mailto:bob@example.org\r\nATTENDEE:mailto:carol@example.org\r\n";
+        WEEKLY_SERIES
+            .replace(
+                "SUMMARY:Standup\r\n",
+                &format!("SUMMARY:Standup\r\n{people}"),
+            )
+            .replace(
+                "SUMMARY:Moved\r\n",
+                &format!("SUMMARY:Moved\r\n{people}ATTENDEE:mailto:guest@example.org\r\n"),
+            )
+            .replace(
+                "END:VCALENDAR\r\n",
+                &format!(
+                    "BEGIN:VEVENT\r\nUID:series\r\nSUMMARY:Standup\r\n{people}\
+                     RECURRENCE-ID;TZID=Asia/Shanghai:20260815T090000\r\n\
+                     DTSTART;TZID=Asia/Shanghai:20260815T100000\r\n\
+                     DTEND;TZID=Asia/Shanghai:20260815T103000\r\n\
+                     END:VEVENT\r\nEND:VCALENDAR\r\n"
+                ),
+            )
+    }
+
+    #[test]
+    fn updating_a_series_reaches_its_edited_occurrences() {
+        let patch = EventPatch {
+            summary: Some("Daily, new".to_owned()),
+            location: Some("Room 2".to_owned()),
+            attendees: Some(vec![
+                "bob@example.org".to_owned(),
+                "dave@example.org".to_owned(),
+            ]),
+            ..EventPatch::default()
+        };
+        let events = parse_ical_events(
+            &patch_ics(&series_with_two_overrides(), &patch).unwrap(),
+            "",
+        );
+        let summaries: Vec<_> = events.iter().map(|e| e.summary.as_deref()).collect();
+        assert_eq!(
+            summaries,
+            [Some("Daily, new"), Some("Moved"), Some("Daily, new")],
+            "an occurrence keeps the title it was given"
+        );
+        for event in &events {
+            assert_eq!(event.location.as_deref(), Some("Room 2"));
+        }
+        let everyone = ["bob@example.org", "dave@example.org"];
+        assert_eq!(events[0].attendees, everyone);
+        assert_eq!(
+            events[1].attendees,
+            ["bob@example.org", "guest@example.org", "dave@example.org"],
+            "someone invited to one occurrence stays on it"
+        );
+        assert_eq!(events[2].attendees, everyone);
+        assert!(events[1].is_override && events[2].is_override);
+    }
+
+    #[test]
+    fn cancelling_a_series_cancels_every_occurrence() {
+        let stored = series_with_two_overrides().replacen(
+            "SUMMARY:Moved\r\nSTATUS:CONFIRMED",
+            "SUMMARY:Moved\r\nSTATUS:TENTATIVE",
+            1,
+        );
+        let patch = EventPatch {
+            status: Some("CANCELLED".to_owned()),
+            ..EventPatch::default()
+        };
+        let ics = patch_ics(&stored, &patch).unwrap();
+        assert_eq!(ics.matches("STATUS:CANCELLED").count(), 3, "{ics}");
+        assert_eq!(ics.matches("STATUS:").count(), 3, "{ics}");
+    }
+
+    #[test]
+    fn addresses_are_stored_without_surrounding_space() {
+        let mut event = invited_event(Some(" alice@example.org "));
+        event.attendees = vec![" bob@example.org\n".to_owned()];
+        let ics = build_new_ics("uid-7", &event).unwrap();
+        assert!(
+            ics.contains("\r\nORGANIZER:mailto:alice@example.org\r\n"),
+            "{ics}"
+        );
+        assert!(
+            ics.contains("\r\nATTENDEE:mailto:bob@example.org\r\n"),
+            "{ics}"
+        );
+
+        let patch = EventPatch {
+            attendees: Some(vec!["\tcarol@example.org ".to_owned()]),
+            ..EventPatch::default()
+        };
+        let ics = patch_ics(&ics, &patch).unwrap();
+        assert!(
+            ics.contains("\r\nATTENDEE:mailto:carol@example.org\r\n"),
+            "{ics}"
+        );
+    }
+
+    #[test]
+    fn an_organizer_that_is_no_address_is_not_called_an_attendee() {
+        let error = build_new_ics("uid-8", &invited_event(Some("alice"))).unwrap_err();
+        assert!(error.to_string().contains("email claim"), "{error}");
+    }
+
+    #[test]
+    fn a_malformed_recurrence_id_is_refused() {
+        for value in [
+            "",
+            "abc",
+            "20260808T0900",
+            "20260808T090000X",
+            "20261308",
+            "20260808Z",
+            "20260808T096000",
+            "2026-08-08",
+        ] {
+            assert!(
+                matches!(
+                    exclude_occurrence(WEEKLY_SERIES, value, false),
+                    Err(CaldavError::InvalidInput(_))
+                ),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_date_hides_no_event_and_can_be_deleted() {
+        let server = MockServer::start().await;
+        let calendar = "/dav/cal/u/default/";
+        let body = multistatus_with_events(3, |i| format!("e{i}"))
+            .replace("DTEND:20260801T000030Z", "DTEND;VALUE=DATE:20260802T000000")
+            .replace(
+                "DTSTART:20260801T000100Z\r\nDTEND:20260801T000130Z",
+                "DTSTART:20260801T0001",
+            );
+        mount_events(&server, calendar, body).await;
+        let bad = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:one\r\nDTSTART:20260801T0001\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(bad))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+
+        let events = client
+            .list_events("token", calendar, "2026-08-01", "2026-08-02")
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].end.as_deref(), Some("20260802T000000"));
+
+        let busy = client
+            .free_busy("token", &[calendar.to_owned()], "2026-08-01", "2026-08-02")
+            .await
+            .unwrap();
+        assert_eq!(
+            busy.len(),
+            3,
+            "an unreadable event must not look like free time"
+        );
+        client
+            .delete_event("token", "/dav/cal/u/default/bad.ics", None)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn free_busy_queries_calendars_in_parallel() {
+        let server = MockServer::start().await;
+        let delay = Duration::from_millis(500);
+        Mock::given(method("REPORT"))
+            .respond_with(
+                ResponseTemplate::new(207)
+                    .set_body_string(multistatus_with_events(1, |_| "busy".to_owned()))
+                    .set_delay(delay),
+            )
+            .mount(&server)
+            .await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let hrefs: Vec<String> = (0..FREE_BUSY_CONCURRENCY)
+            .map(|i| format!("/dav/cal/u/{i}/"))
+            .collect();
+
+        let started = Instant::now();
+        let busy = client
+            .free_busy("token", &hrefs, "2026-08-01", "2026-08-02")
+            .await
+            .unwrap();
+
+        assert!(started.elapsed() < delay * 3, "{:?}", started.elapsed());
+        let calendars: Vec<_> = busy.into_iter().map(|busy| busy.calendar_href).collect();
+        assert_eq!(calendars, hrefs);
+    }
+
+    #[test]
+    fn a_task_list_is_not_an_event_calendar() {
+        let calendar = |href: &str, components: &str| {
+            format!(
+                "<d:response><d:href>{href}</d:href><d:propstat><d:prop>\
+                 <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>{components}\
+                 </d:prop></d:propstat></d:response>"
+            )
+        };
+        let set = |names: [&str; 2]| {
+            let names = names
+                .map(|name| format!("<c:comp name=\"{name}\"/>"))
+                .concat();
+            format!(
+                "<c:supported-calendar-component-set>{names}</c:supported-calendar-component-set>"
+            )
+        };
+        let xml = format!(
+            "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{}{}{}</d:multistatus>",
+            calendar("/tasks/", &set(["VTODO", "VJOURNAL"])),
+            calendar("/both/", &set(["VTODO", "VEVENT"])),
+            calendar("/unnamed/", ""),
+        );
+        let calendars = parse_calendars_xml(&xml).unwrap();
+        let hrefs: Vec<_> = calendars.iter().map(|c| c.href.as_str()).collect();
+        assert_eq!(hrefs, ["/both/", "/unnamed/"]);
     }
 }

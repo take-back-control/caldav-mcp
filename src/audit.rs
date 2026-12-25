@@ -22,14 +22,9 @@ use sha2::{Digest, Sha256};
 use tracing::info;
 
 /// Coarse outcome class for an audit event. Stable strings for log queries.
-#[allow(dead_code)]
 pub mod outcome {
     pub const OK: &str = "ok";
     pub const ERROR: &str = "error";
-    pub const DENIED: &str = "denied";
-    pub const NOT_FOUND: &str = "not_found";
-    pub const INVALID: &str = "invalid";
-    pub const UNAUTHORIZED: &str = "unauthorized";
     pub const ACTIVE: &str = "active";
     pub const INACTIVE: &str = "inactive";
     pub const RATE_LIMITED: &str = "rate_limited";

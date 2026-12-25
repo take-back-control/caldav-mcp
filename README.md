@@ -18,7 +18,7 @@ for services you run or own.
 | `list_calendars` | read | List every VEVENT-capable calendar belonging to the authenticated user. |
 | `list_events` | read | List events in one calendar whose instances overlap a time window. |
 | `search_events` | read | Search event text within one calendar and a required time window. |
-| `update_event` | write · destructive · reaches others | Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series. |
+| `update_event` | write · destructive · reaches others | Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series; occurrences edited earlier keep a title, text, place or status of their own, but cancelling cancels them too. |
 | `whoami` | read | Verify the authenticated Logto identity against Stalwart CalDAV and return the principal and calendar-home hrefs. |
 
 *Access* comes from each tool's MCP annotations (`readOnlyHint`, `destructiveHint`,
@@ -26,8 +26,8 @@ for services you run or own.
 Clients use them to decide what to confirm with you first.
 
 `list_events`, `search_events` and `free_busy` refuse a result of more than
-5000 event instances, or one the server cut short, and windows are limited to
-366 days. Offset-free date-times use `CALDAV_MCP_DEFAULT_TZ` (`UTC` by default);
+5000 event instances or 2 MiB, or one the server cut short, and windows are
+limited to 366 days. `get_event_raw` has the same 2 MiB limit. Offset-free date-times use `CALDAV_MCP_DEFAULT_TZ` (`UTC` by default);
 an update uses the IANA zone stored with the event, if there is one. One-off
 events created here are stored in UTC. All-day end dates are exclusive. Updates use ETags for optimistic concurrency.
 
@@ -95,7 +95,7 @@ drops them and any login in progress.
 | `CALDAV_MCP_STALWART_DAV_BASE_URL` | yes | — | Public Stalwart DAV origin |
 | `CALDAV_MCP_OAUTH_REDIRECT_URIS` | yes | — | Comma-separated client callback allowlist; missing or empty stops startup |
 | `CALDAV_MCP_DCR_CLIENT_ID` | no | unset (`/register` off) | Public PKCE client returned by `/register` |
-| `CALDAV_MCP_ALLOWED_ORIGINS` | no | public origin + `http://localhost`, `http://127.0.0.1`, `http://[::1]` | Comma-separated browser `Origin` allowlist for `/mcp` (scheme required, `null` allowed, no port = any port) |
+| `CALDAV_MCP_ALLOWED_ORIGINS` | no | public origin + `http://localhost`, `http://127.0.0.1`, `http://[::1]` | Comma-separated browser `Origin` allowlist for `/mcp` (scheme required, `null` allowed, no port = any port). It only refuses other origins; see [browser clients](docs/deployment.md#browser-clients) |
 | `CALDAV_MCP_DEFAULT_TZ` | no | `UTC` | IANA zone for offset-free times and floating iCalendar times; an unknown zone stops startup |
 | `CALDAV_MCP_STALWART_AUDIENCE` | no | the resource origin | Absolute resource indicator sent during OAuth and required by Stalwart |
 | `CALDAV_MCP_BIND_ADDR` | no | `0.0.0.0:3000` | Public HTTP listener |
@@ -133,7 +133,8 @@ development URLs.
 ## Operations
 
 Health: `GET /health` (status, version, revision). Metrics: `127.0.0.1:9090/metrics`
-(Prometheus; see `CALDAV_MCP_METRICS_BIND_ADDR`). `GET /token/introspect` is
+(Prometheus; see `CALDAV_MCP_METRICS_BIND_ADDR`, and the
+[deployment guide](docs/deployment.md#container) for Docker). `GET /token/introspect` is
 bearer-protected and returns only the caller's own identity, expiry and
 last-used time.
 

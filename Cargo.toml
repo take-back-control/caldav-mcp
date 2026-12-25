@@ -49,8 +49,8 @@ jsonwebtoken = { version = "10.3", default-features = false, features = ["aws_lc
 # rmcp re-exports `schemars` (1.x) — we use `rmcp::schemars`, never a
 # separately-versioned schemars dep.
 rmcp = { version = "3.9", features = ["transport-streamable-http-server"] }
-# `futures` is transitive via rmcp; listed so session.rs can name `Stream`.
-futures = { version = "0.3", default-features = false }
+# `futures` is transitive via rmcp; used for streams.
+futures = { version = "0.3", default-features = false, features = ["alloc"] }
 # Hex-encode token-hash cache keys + audit hashes.
 hex = "0.4"
 # URL parsing for SSRF guard + download/upload template expansion.

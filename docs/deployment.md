@@ -25,7 +25,11 @@ such as `https://caldav-mcp.your-domain.example`. Tokens must include:
   Stalwart audience;
 - `sub` and `exp`;
 - the identity claim Stalwart uses to locate the user, commonly `username` or
-  `email`.
+  `email`;
+- `email`, if users should be able to invite attendees. It becomes the organizer
+  of the event, so it must be an address of the user's Stalwart account. A
+  `username` that is an address works too. Without one, `create_event` refuses
+  attendees. In Logto, add it to the access token under custom token claims.
 
 Create a public browser/native client using authorization code plus PKCE. Do
 not configure a client secret. Add
@@ -64,6 +68,11 @@ cp .env.example .env
 docker compose -f examples/docker-compose.yml up
 ```
 
+The metrics listener is only reachable inside the container by default. To read
+it from the Docker host, set `CALDAV_MCP_METRICS_BIND_ADDR=0.0.0.0:9090` and
+publish the port on loopback with `-p 127.0.0.1:9090:9090`, or remove the
+comment sign in the compose file.
+
 For Kubernetes, copy `examples/kubernetes.yaml`, replace all placeholder
 values, add your ingress/TLS resources and pin the image digest. The example
 uses restricted security settings and keeps metrics off the public Service.
@@ -89,6 +98,15 @@ Route every path on the public origin to port 3000, including `/mcp`,
 `/health`. Do not publish the metrics listener. Set
 `CALDAV_MCP_TRUSTED_PROXY_HOPS` to the exact number of trusted proxies between
 the client and process; use `0` for direct connections.
+
+### Browser clients
+
+caldav-mcp sends no CORS headers and answers an `OPTIONS` preflight to `/mcp`
+with 401. A web page on another origin can therefore call it only if the reverse
+proxy answers the preflight itself and adds the CORS headers, on `/mcp` and on
+the OAuth and metadata paths. `CALDAV_MCP_ALLOWED_ORIGINS` must list the origin
+as well. Clients that connect from their own server, such as Claude and ChatGPT,
+need none of this.
 
 ## Verification
 

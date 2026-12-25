@@ -114,6 +114,39 @@ fn structured_result<T: Serialize>(value: &T) -> Result<rmcp::model::CallToolRes
     Ok(rmcp::model::CallToolResult::structured(value))
 }
 
+/// Largest tool result, as JSON. More than any model can take in, and rmcp keeps
+/// each result in memory for a minute in case the client resumes.
+const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Fails once more than [`MAX_RESULT_BYTES`] were written, so that an oversized
+/// result is refused without building it.
+struct ResultSize(usize);
+
+impl std::io::Write for ResultSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        if self.0 > MAX_RESULT_BYTES {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// [`structured_result`] for reads. A write must not fail once it is done.
+fn read_result<T: Serialize>(
+    value: &T,
+    remedy: &'static str,
+) -> Result<rmcp::model::CallToolResult, ErrorData> {
+    if serde_json::to_writer(ResultSize(0), value).is_err_and(|error| error.is_io()) {
+        return Err(map_caldav_err(CaldavError::ResultCapExceeded(remedy)));
+    }
+    structured_result(value)
+}
+
 fn missing_identity_err() -> ErrorData {
     ErrorData::internal_error("no authenticated identity in request context", None)
 }
@@ -197,10 +230,10 @@ fn emit_tool_audit(
     );
 }
 
+/// The subject, as in every other log line of this user.
 fn user_label(identity: Option<&AuthenticatedIdentity>) -> String {
     identity
-        .and_then(|value| value.email.clone())
-        .or_else(|| identity.map(|value| value.user_id.clone()))
+        .map(|value| value.user_id.clone())
         .unwrap_or_default()
 }
 
@@ -521,7 +554,8 @@ impl CaldavMcpService {
                 .await
                 .map_err(map_caldav_err)?;
             let count = events.len();
-            Ok::<_, ErrorData>((structured_result(&EventsResult { events }), count))
+            let result = read_result(&EventsResult { events }, "narrow the time window");
+            Ok::<_, ErrorData>((result, count))
         }
         .instrument(span.clone())
         .await
@@ -583,7 +617,11 @@ impl CaldavMcpService {
                 .await
                 .map_err(map_caldav_err)?;
             let count = events.len();
-            Ok::<_, ErrorData>((structured_result(&EventsResult { events }), count))
+            let result = read_result(
+                &EventsResult { events },
+                "narrow the time window or the query",
+            );
+            Ok::<_, ErrorData>((result, count))
         }
         .instrument(span.clone())
         .await
@@ -667,7 +705,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and a single occurrence cannot be edited. The start of a series with removed, added or edited occurrences cannot be changed. Attendees may be mailed. Uses ETag concurrency control.",
+        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and a single occurrence cannot be edited. Occurrences edited earlier keep a summary, description, location or status of their own, but cancelling the series cancels them too. The start of a series with removed, added or edited occurrences cannot be changed. Attendees may be mailed. Uses ETag concurrency control.",
         annotations(
             title = "Update event",
             read_only_hint = false,
@@ -756,11 +794,14 @@ impl CaldavMcpService {
                 .map_err(map_caldav_err)?;
             let count = components.len();
             Ok::<_, ErrorData>((
-                structured_result(&RawEventResult {
-                    ics,
-                    etag,
-                    components,
-                }),
+                read_result(
+                    &RawEventResult {
+                        ics,
+                        etag,
+                        components,
+                    },
+                    "open this event in a calendar app",
+                ),
                 count,
             ))
         }
@@ -922,7 +963,11 @@ impl CaldavMcpService {
                 .await
                 .map_err(map_caldav_err)?;
             let count = intervals.len();
-            Ok::<_, ErrorData>((structured_result(&FreeBusyResult { intervals }), count))
+            let result = read_result(
+                &FreeBusyResult { intervals },
+                "narrow the time window or the calendars",
+            );
+            Ok::<_, ErrorData>((result, count))
         }
         .instrument(span.clone())
         .await
@@ -1008,6 +1053,7 @@ impl ServerHandler for CaldavMcpService {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -1123,5 +1169,13 @@ mod tests {
             error.message.contains("narrow the time window"),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn an_oversized_result_is_refused() {
+        let fits = "x".repeat(MAX_RESULT_BYTES - 2);
+        assert!(read_result(&fits, "narrow the time window").is_ok());
+        let error = read_result(&format!("{fits}x"), "narrow the time window").unwrap_err();
+        assert_eq!(error.code.0, audit::RESULT_CAP_CODE);
     }
 }
