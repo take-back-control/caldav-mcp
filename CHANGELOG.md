@@ -11,6 +11,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Changed
 
+- The server is compiled for speed instead of size, so requests need less computing time and the program is larger.
 - `list_events`, `search_events`, `free_busy` and `get_event_raw` refuse a result over 2 MiB and say how to narrow it.
 - `update_event` on a recurring event also changes occurrences that were edited earlier, unless they have a title, description, location or status of their own. Cancelling the series cancels every occurrence, and attendees are added to and removed from each one.
 - `free_busy` reads up to four calendars at the same time.
