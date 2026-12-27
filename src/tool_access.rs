@@ -32,7 +32,11 @@ impl ToolAccess {
         )
     }
 
-    fn parse(read_only: Option<&str>, only: Option<&str>, disabled: Option<&str>) -> Result<Self> {
+    pub(crate) fn parse(
+        read_only: Option<&str>,
+        only: Option<&str>,
+        disabled: Option<&str>,
+    ) -> Result<Self> {
         let read_only = match read_only.map(str::trim) {
             None | Some("" | "false") => false,
             Some("true") => true,

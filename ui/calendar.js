@@ -1,3 +1,4 @@
+const source = (data) => data;
 const DAY = 86400000, HOUR = 44, FIRST_PAGE = 30;
 const state = { args: {}, events: null, mode: "agenda", page: 0, days: FIRST_PAGE, open: null };
 const fmt = (options) => new Intl.DateTimeFormat(host.locale, options);
@@ -36,7 +37,7 @@ function place(event, id) {
 }
 const kind = (e) => [e.status?.toLowerCase() === "cancelled" && "cancelled", e.status?.toLowerCase() === "tentative" && "tentative", e.transparency?.toUpperCase() === "TRANSPARENT" && "free"].filter(Boolean).join(" ");
 const title = (e) => e.summary || "No title";
-const person = (text) => String(text).replace(/^mailto:/i, "");
+const mailbox = (text) => String(text).replace(/^mailto:/i, "");
 function when(item) {
   if (item.day === null) {
     const raw = /^(\d{4})-?(\d\d)-?(\d\d)T(\d\d):?(\d\d)/.exec(item.event.start || "");
@@ -61,8 +62,8 @@ function details(event) {
   const notes = { cancelled: "Cancelled", tentative: "Tentative", confirmed: "Confirmed" }[event.status?.toLowerCase()];
   const urls = host.canOpenLinks ? links(event) : [];
   return h("div", { class: "more" },
-    h("dl", {}, row("Place", event.location), row("Organizer", event.organizer && person(event.organizer)),
-      row("Invited", event.attendees?.length && event.attendees.map(person).join(", ")), row("Status", notes), row("Time zone", event.timezone)),
+    h("dl", {}, row("Place", event.location), row("Organizer", event.organizer && mailbox(event.organizer)),
+      row("Invited", event.attendees?.length && event.attendees.map(mailbox).join(", ")), row("Status", notes), row("Time zone", event.timezone)),
     event.description && h("div", {}, event.description.length > 1200 ? event.description.slice(0, 1200) + "…" : event.description),
     urls.length > 0 && h("p", { class: "nav", style: { "flex-wrap": "wrap", margin: "10px 0 0" } }, urls.map((url) => h("button", { class: "btn", onclick: () => openLink(url) }, "Open " + url.hostname))));
 }
@@ -145,6 +146,6 @@ addEventListener("resize", () => { if (state.mode === "week" && span() !== width
 start({
   name: "calendar",
   input: (args) => { state.args = args; },
-  result: (data) => { state.busy = Array.isArray(data.intervals); state.events = data.events || data.intervals || (data.event ? [data.event] : []); lay(); draw(); },
+  result: (answer) => { const data = source(answer); state.busy = Array.isArray(data.intervals); state.events = data.events || data.intervals || (data.event ? [data.event] : []); lay(); draw(); },
   redraw: () => { if (state.events) { lay(); draw(); } },
 });
