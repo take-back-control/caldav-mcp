@@ -1,40 +1,63 @@
-//! Says at once which arguments a call lacks and where to get them. The
-//! library's own message names only the first. Keeps errors short.
+//! Says at once which arguments a call lacks and which ones the tool does not
+//! have. The library names only the first missing one and drops unknown ones
+//! without a word. Keeps errors short.
 
 use rmcp::ErrorData;
 use rmcp::model::{CallToolResponse, CallToolResult, ContentBlock, JsonObject, Tool};
 use serde_json::Value;
 
-/// The answer to a call that lacks arguments, or `None` when it has them all.
-pub fn missing_arguments(
+/// The answer to a call with missing or unknown arguments, or `None` when it
+/// can go on. A tool without arguments ignores what it gets: some clients send
+/// a placeholder.
+pub fn wrong_arguments(
     tool: Option<&Tool>,
     arguments: Option<&JsonObject>,
 ) -> Option<CallToolResult> {
     let tool = tool?;
-    let fields = tool.input_schema.get("properties")?;
-    let lacking: Vec<String> = tool
-        .input_schema
-        .get("required")?
-        .as_array()?
-        .iter()
+    let schema = &tool.input_schema;
+    let fields = schema.get("properties")?.as_object()?;
+    let required = schema.get("required").and_then(Value::as_array);
+    let lacking: Vec<String> = required
+        .into_iter()
+        .flatten()
         .filter_map(Value::as_str)
-        .filter(|name| {
+        .filter_map(|name| fields.get(name).map(|field| (name, field)))
+        .filter(|(name, field)| {
             // `null` is no value for a field of one plain type.
-            let plain = fields[*name]["type"].is_string();
+            let plain = field["type"].is_string();
             arguments
                 .and_then(|given| given.get(*name))
                 .is_none_or(|value| value.is_null() && plain)
         })
-        .map(|name| {
-            let about = fields[name]["description"].as_str();
+        .map(|(name, field)| {
+            let about = field["description"].as_str();
             let about = about.map(|text| format!(": {text}")).unwrap_or_default();
             format!("- `{name}`{about}")
         })
         .collect();
-    (!lacking.is_empty()).then(|| {
-        let text = format!("{} also needs:\n{}", tool.name, lacking.join("\n"));
-        CallToolResult::error(vec![ContentBlock::text(text)])
-    })
+    // With `additionalProperties` the tool itself decides about other names.
+    let closed = !fields.is_empty() && !schema.contains_key("additionalProperties");
+    let unknown: Vec<String> = arguments
+        .into_iter()
+        .flat_map(JsonObject::keys)
+        .filter(|name| closed && !fields.contains_key(*name))
+        .take(5)
+        .map(|name| format!("`{}`", name.chars().take(60).collect::<String>()))
+        .collect();
+    let mut parts = Vec::new();
+    if !lacking.is_empty() {
+        parts.push(format!("{} also needs:\n{}", tool.name, lacking.join("\n")));
+    }
+    if !unknown.is_empty() {
+        let names: Vec<_> = fields.keys().map(|name| format!("`{name}`")).collect();
+        parts.push(format!(
+            "{} did not run: it has no argument {}. Its arguments: {}.",
+            tool.name,
+            unknown.join(", "),
+            names.join(", ")
+        ));
+    }
+    (!parts.is_empty()).then(|| CallToolResult::error(vec![ContentBlock::text(parts.join("\n"))]))
 }
 
 /// More than any message needs, unless it repeats an oversized argument.
@@ -92,7 +115,7 @@ mod tests {
         });
         let schema = schema.as_object().cloned().unwrap_or_default();
         let tool = Tool::new("get_book", "", std::sync::Arc::new(schema));
-        let answer = missing_arguments(Some(&tool), arguments.as_object())?;
+        let answer = wrong_arguments(Some(&tool), arguments.as_object())?;
         assert_eq!(answer.is_error, Some(true));
         let text = answer.content.first()?.as_text()?;
         Some(text.text.clone())
@@ -114,7 +137,35 @@ mod tests {
     #[test]
     fn a_complete_call_goes_on() {
         assert_eq!(answer(&json!({"href": "a", "name": "", "any": null})), None);
-        assert!(missing_arguments(None, None).is_none());
+        assert!(wrong_arguments(None, None).is_none());
+    }
+
+    #[test]
+    fn an_unknown_argument_stops_the_call() {
+        assert_eq!(
+            answer(&json!({"href": "a", "name": "", "any": 1, "nmae": 1})).as_deref(),
+            Some(
+                "get_book did not run: it has no argument `nmae`. \
+                 Its arguments: `any`, `extra`, `href`, `name`."
+            )
+        );
+        let both = answer(&json!({"href": "a", "any": 1, "nmae": 1})).unwrap_or_default();
+        assert!(both.contains("also needs:\n- `name`") && both.contains("no argument `nmae`"));
+        let long = json!({"href": "a", "name": "", "any": 1, "x".repeat(100_000): 1});
+        assert!(answer(&long).is_some_and(|text| text.len() < 300));
+    }
+
+    #[test]
+    fn a_tool_without_arguments_or_with_open_ones_ignores_unknown_names() {
+        for schema in [
+            json!({"type": "object", "properties": {}}),
+            json!({"properties": {"a": {}}, "additionalProperties": true}),
+        ] {
+            let schema = schema.as_object().cloned().unwrap_or_default();
+            let tool = Tool::new("whoami", "", std::sync::Arc::new(schema));
+            let given = json!({"random_string": "x"});
+            assert!(wrong_arguments(Some(&tool), given.as_object()).is_none());
+        }
     }
 
     #[test]

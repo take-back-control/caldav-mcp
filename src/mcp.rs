@@ -25,7 +25,7 @@ use crate::caldav_client::{
     window,
 };
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
-use crate::missing::{missing_arguments, short_errors};
+use crate::missing::{short_errors, wrong_arguments};
 use crate::rate_limit::{Category, Limiter};
 use crate::tool_access::ToolAccess;
 use crate::views;
@@ -1217,7 +1217,7 @@ impl ServerHandler for CaldavMcpService {
         context: RequestContext<RoleServer>,
     ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
         refuse_session_less(&context)?;
-        if let Some(answer) = missing_arguments(
+        if let Some(answer) = wrong_arguments(
             self.tool_router.get(&request.name),
             request.arguments.as_ref(),
         ) {
