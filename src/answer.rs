@@ -5,6 +5,9 @@ use serde_json::Value;
 /// Fields that mean something when empty: no keywords is an unread message.
 const TELLING: &[&str] = &["value", "keywords", "body_text"];
 
+/// Somebody else's documents, handed on as they are.
+const FOREIGN: &[&str] = &["raw", "event", "content"];
+
 /// Leaves empty fields out of the entries of every list. In a list of a
 /// hundred they say nothing a hundred times. The answer's own fields stay, so
 /// "there is no next page" is still said.
@@ -17,8 +20,7 @@ fn lists_in(value: &mut Value) {
     match value {
         Value::Object(fields) => fields
             .iter_mut()
-            // `raw` is somebody else's document.
-            .filter(|(name, _)| *name != "raw")
+            .filter(|(name, _)| !FOREIGN.contains(&name.as_str()))
             .for_each(|(_, value)| lists_in(value)),
         Value::Array(entries) => entries.iter_mut().for_each(clear),
         _ => {}
@@ -28,7 +30,7 @@ fn lists_in(value: &mut Value) {
 fn clear(entry: &mut Value) {
     match entry {
         Value::Object(fields) => fields.retain(|name, value| {
-            if name == "raw" {
+            if FOREIGN.contains(&name.as_str()) {
                 return true;
             }
             clear(value);
