@@ -198,6 +198,11 @@ pub struct Event {
     /// ambiguous when a series also carries `RDATE`s, so both are surfaced.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rdates: Vec<RecurrenceDate>,
+    /// After a change of the recurrence rule: the `recurrence_id_value` of
+    /// each occurrence that was edited earlier. They stay, even on a day that
+    /// the new rule does not have; `delete_occurrence` removes one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub edited_occurrences: Vec<String>,
 }
 
 /// One `EXDATE` or `RDATE` entry, kept in the form the server wrote it.
@@ -252,6 +257,8 @@ pub struct EventPatch {
     pub attendees: Option<Vec<String>>,
     pub status: Option<String>,
     pub recurrence_rule: Option<String>,
+    /// The address of the signed-in user.
+    pub user: Option<String>,
 }
 
 #[derive(Clone)]
@@ -913,6 +920,19 @@ impl CaldavClient {
                     event.uid == occurrence.uid
                         && event.recurrence_id.as_ref().or(event.start.as_ref()) == Some(&start)
                 });
+            let removed = recurrence_dates(&event_lines(&lines), "EXDATE")
+                .iter()
+                .any(|date| {
+                    let line = occurrence_property("EXDATE", date);
+                    split_property(&line).and_then(|(head, value)| parse_ical_temporal(head, value))
+                        == Some(occurrence.start.clone())
+                });
+            if removed {
+                return Err(CaldavError::InvalidInput(format!(
+                    "the occurrence that starts at {start} was removed from the series and cannot \
+                     be brought back; create a separate event for it"
+                )));
+            }
             if !exists {
                 return Err(CaldavError::InvalidInput(format!(
                     "the series has no occurrence that starts at {start}; take \
@@ -968,6 +988,18 @@ impl CaldavClient {
             .await?;
         match response.status {
             StatusCode::NOT_FOUND => Err(CaldavError::NotFound),
+            // RFC 6638: the server lets a guest change only some properties.
+            StatusCode::PRECONDITION_FAILED
+                if response
+                    .body
+                    .contains("allowed-attendee-scheduling-object-change") =>
+            {
+                Err(CaldavError::InvalidInput(
+                    "the calendar server refused this: only the organizer of this meeting can \
+                     change it"
+                        .to_owned(),
+                ))
+            }
             StatusCode::PRECONDITION_FAILED => Err(CaldavError::Conflict),
             _ => Self::require_success(&response).map(|()| response),
         }
@@ -984,6 +1016,12 @@ impl CaldavClient {
         let updated_ics = patch_ics(&ics, patch)?;
         // Before the PUT, so that nothing can fail once the write is done.
         let mut event = parse_ical_event(&updated_ics, event_href)?;
+        if patch.recurrence_rule.is_some() {
+            event.edited_occurrences = parse_ical_events(&updated_ics, "")
+                .into_iter()
+                .filter_map(|event| event.recurrence_id_value)
+                .collect();
+        }
         let response = self
             .conditional_write(
                 token,
@@ -1950,6 +1988,73 @@ fn remove_overrides(lines: &mut Vec<String>, is_target: impl Fn(&str) -> bool) -
     removed
 }
 
+/// Removes the edited occurrences that `rule` ends before. Calendars would
+/// go on showing them.
+fn remove_overrides_after_end(lines: &mut Vec<String>, rule: &str) {
+    let Some(until) = rule
+        .trim_start_matches("RRULE:")
+        .split(';')
+        .find(|part| is_until(part))
+        .and_then(|part| parse_ical_temporal("UNTIL", &part[6..]))
+    else {
+        return;
+    };
+    let late: Vec<String> = event_components(lines)
+        .iter()
+        .flat_map(|component| properties(component, "RECURRENCE-ID"))
+        .filter_map(|line| {
+            let (head, value) = split_property(&line)?;
+            let after = match (parse_ical_temporal(head, value)?, &until) {
+                (Temporal::Date(day), Temporal::Date(until)) => day > *until,
+                (Temporal::Instant(at), Temporal::Instant(until)) => at > *until,
+                _ => false,
+            };
+            after.then(|| value.trim().to_owned())
+        })
+        .collect();
+    remove_overrides(lines, |value| late.iter().any(|late| late == value));
+}
+
+/// The direct properties of every `VEVENT`.
+fn event_components(lines: &[String]) -> Vec<Vec<String>> {
+    (0..lines.len())
+        .filter(|index| lines[*index].eq_ignore_ascii_case("BEGIN:VEVENT"))
+        .map(|index| direct_event_properties(&component_lines(lines, index)))
+        .collect()
+}
+
+/// Refuses a change that only the organizer of a meeting can make: a guest
+/// would change nothing but the own copy.
+fn refuse_change_by_guest(event: &[String], patch: &EventPatch) -> Result<(), CaldavError> {
+    let addresses = |name: &str| -> Vec<String> {
+        properties(event, name)
+            .iter()
+            .filter_map(|line| Some(strip_mailto(&unescape_ical(split_property(line)?.1))))
+            .collect()
+    };
+    let organizer = addresses("ORGANIZER").into_iter().next();
+    let (Some(organizer), Some(user)) = (organizer, patch.user.as_deref()) else {
+        return Ok(());
+    };
+    let is_user = |address: &String| address.eq_ignore_ascii_case(user.trim());
+    // Someone who is not listed may be the organizer under another address.
+    let is_guest = !is_user(&organizer) && addresses("ATTENDEE").iter().any(is_user);
+    let changes = patch.start.is_some()
+        || patch.end.is_some()
+        || patch.location.is_some()
+        || patch.attendees.is_some()
+        || patch.status.is_some()
+        || patch.recurrence_rule.is_some();
+    if is_guest && changes {
+        return Err(CaldavError::InvalidInput(format!(
+            "{organizer} organizes this meeting, and only the organizer can change its time, \
+             place, guests, status or recurrence. A change here would not reach anybody else, so \
+             nothing was changed; ask the organizer"
+        )));
+    }
+    Ok(())
+}
+
 /// `EXDATE`/`RDATE` entries, one per value: both properties may repeat and
 /// each may carry a comma-separated list, and the parameters belong to the
 /// property rather than to any one value.
@@ -2063,6 +2168,7 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
         is_override: property("RECURRENCE-ID").is_some(),
         exdates: recurrence_dates(lines, "EXDATE"),
         rdates: recurrence_dates(lines, "RDATE"),
+        edited_occurrences: Vec::new(),
     }
 }
 
@@ -2077,7 +2183,11 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
     let start = parse_input_temporal(&event.start, &event.timezone)?;
     let end = parse_input_temporal(&event.end, &event.timezone)?;
     validate_temporal_pair(&start, &end)?;
-    let written_zone = if event.recurrence_rule.is_some() {
+    // A zone other than the default is kept, so that a later change without a
+    // zone means the same one.
+    let written_zone = if event.recurrence_rule.is_some()
+        || event.timezone != crate::timezone::default_timezone()
+    {
         event.timezone.as_str()
     } else {
         "UTC"
@@ -2127,8 +2237,7 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
         })?;
         lines.push(format!("ORGANIZER:mailto:{}", escape_ical(organizer)));
     }
-    for attendee in &event.attendees {
-        let attendee = validate_attendee(attendee)?;
+    for attendee in distinct_attendees(&event.attendees)? {
         lines.push(format!("ATTENDEE:mailto:{}", escape_ical(attendee)));
     }
     if let Some(rule) = &event.recurrence_rule {
@@ -2166,11 +2275,12 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         .recurrence_rule
         .as_ref()
         .map_or(was_series, |rule| !rule.is_empty());
-    let written_zone = if recurs || stored_zone.is_some() {
+    let written_zone = if recurs || stored_zone.is_some() || timezone != default_tz {
         timezone
     } else {
         "UTC"
     };
+    refuse_change_by_guest(&master, patch)?;
     if let Some(summary) = &patch.summary
         && summary.len() > MAX_SUMMARY_BYTES
     {
@@ -2296,8 +2406,8 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
     }
     if let Some(attendees) = &patch.attendees {
         let mut values = Vec::with_capacity(attendees.len());
-        for attendee in attendees {
-            let attendee = validate_attendee(attendee)?;
+        let mut organizer = None;
+        for attendee in distinct_attendees(attendees)? {
             // The stored line holds the reply status, name and role.
             let known = master.iter().find(|line| {
                 split_property(line).is_some_and(|(head, value)| {
@@ -2306,11 +2416,24 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
                 })
             });
             if known.is_none() && stored("ORGANIZER").is_none() {
-                return Err(CaldavError::InvalidInput(
-                    "cannot invite attendees to an event without an organizer: nobody would be \
-                     notified. Create a new event with the attendees instead"
-                        .to_owned(),
-                ));
+                if stored("RECURRENCE-ID").is_some() {
+                    return Err(CaldavError::InvalidInput(
+                        "cannot invite attendees to a single occurrence of an event without an \
+                         organizer: nobody would be notified"
+                            .to_owned(),
+                    ));
+                }
+                let user = patch
+                    .user
+                    .as_deref()
+                    .and_then(|user| validate_attendee(user).ok());
+                organizer = Some(user.ok_or_else(|| {
+                    CaldavError::InvalidInput(
+                        "cannot invite attendees to this event: it has no organizer, and the \
+                         sign-in names no email address to use as one, so nobody would be notified"
+                            .to_owned(),
+                    )
+                })?);
             }
             values.push(
                 known
@@ -2319,6 +2442,10 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
             );
         }
         replace_event_property(&mut lines, "ATTENDEE", values);
+        if let Some(organizer) = organizer {
+            let line = format!("ORGANIZER:mailto:{}", escape_ical(organizer));
+            replace_event_property(&mut lines, "ORGANIZER", vec![line]);
+        }
     }
     if let Some(status) = &patch.status {
         let status = status.to_uppercase();
@@ -2346,6 +2473,9 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
             }
         } else {
             let rule = recurrence_property(rule, start.as_ref(), zone)?;
+            if stored("RECURRENCE-ID").is_none() {
+                remove_overrides_after_end(&mut lines, &rule);
+            }
             replace_event_property(&mut lines, "RRULE", vec![rule]);
         }
     } else if let Some((_, rule)) = stored("RRULE")
@@ -2572,6 +2702,11 @@ fn patch_overrides(lines: &mut Vec<String>, before: &[String], patch: &EventPatc
     let address = |line: &String| {
         split_property(line).map(|(_, value)| strip_mailto(&unescape_ical(value)).to_lowercase())
     };
+    let new_organizer = if properties(before, "ORGANIZER").is_empty() {
+        properties(&after, "ORGANIZER")
+    } else {
+        Vec::new()
+    };
     let old_attendees = properties(before, "ATTENDEE");
     let new_attendees = properties(&after, "ATTENDEE");
     // Backwards, so that an edit does not move the components still to come.
@@ -2620,7 +2755,12 @@ fn patch_overrides(lines: &mut Vec<String>, before: &[String], patch: &EventPatc
             let mut attendees = own_attendees.clone();
             attendees.retain(|line| !listed(&old_attendees, line) || listed(&new_attendees, line));
             // Without an organizer they would not be notified.
-            if !properties(&own, "ORGANIZER").is_empty() {
+            let has_organizer = !properties(&own, "ORGANIZER").is_empty();
+            if !has_organizer && !new_organizer.is_empty() {
+                replace_property_at(lines, start, "ORGANIZER", new_organizer.clone());
+                changed = true;
+            }
+            if has_organizer || !new_organizer.is_empty() {
                 for line in &new_attendees {
                     if !listed(&old_attendees, line) && !listed(&attendees, line) {
                         attendees.push(line.clone());
@@ -2891,6 +3031,21 @@ fn strip_mailto(value: &str) -> String {
         .or_else(|| value.strip_prefix("MAILTO:"))
         .unwrap_or(value)
         .to_owned()
+}
+
+/// Each address once, without surrounding white space.
+fn distinct_attendees(attendees: &[String]) -> Result<Vec<&str>, CaldavError> {
+    let mut distinct: Vec<&str> = Vec::with_capacity(attendees.len());
+    for attendee in attendees {
+        let attendee = validate_attendee(attendee)?;
+        if !distinct
+            .iter()
+            .any(|other| other.eq_ignore_ascii_case(attendee))
+        {
+            distinct.push(attendee);
+        }
+    }
+    Ok(distinct)
 }
 
 /// The address without surrounding white space.
@@ -3186,7 +3341,12 @@ mod tests {
             "{ics}"
         );
 
+        // The default zone is UTC here.
         event.recurrence_rule = None;
+        event.timezone = "UTC".to_owned();
+        let ics = build_new_ics("test@local", &event);
+        assert!(ics.is_err(), "ends before it starts in UTC");
+        event.start = "2026-10-18T23:00:00".to_owned();
         let ics = build_new_ics("test@local", &event).unwrap();
         assert!(ics.contains("DTSTART:20261018T230000Z\r\n"), "{ics}");
     }
@@ -4278,8 +4438,8 @@ mod tests {
         server.verify().await;
     }
 
-    /// An update keeps `ORGANIZER` but never adds one: that would start mail for
-    /// events that never notified anyone.
+    /// An update keeps `ORGANIZER` and adds one only with the first guest:
+    /// otherwise it would start mail for events that never notified anyone.
     #[test]
     fn an_update_carries_the_organizer_through() {
         let ics = build_new_ics("uid-4", &invited_event(Some("alice@example.org"))).unwrap();
@@ -4334,6 +4494,80 @@ mod tests {
                 Err(CaldavError::InvalidInput(_))
             ));
         }
+    }
+
+    #[test]
+    fn the_first_guest_makes_the_user_the_organizer() {
+        let mut event = invited_event(None);
+        event.attendees.clear();
+        let ics = build_new_ics("uid-6", &event).unwrap();
+        let patch = EventPatch {
+            attendees: Some(vec!["BOB@kanjo.sg".to_owned(), "bob@kanjo.sg".to_owned()]),
+            user: Some("alice@kanjo.sg".to_owned()),
+            ..Default::default()
+        };
+        let patched = patch_ics(&ics, &patch).unwrap();
+        assert!(patched.contains("ORGANIZER:mailto:alice@kanjo.sg\r\n"));
+        assert_eq!(patched.matches("ATTENDEE").count(), 1, "{patched}");
+        // Edited occurrences are part of the same meeting.
+        let patched = patch_ics(WEEKLY_SERIES, &patch).unwrap();
+        assert_eq!(patched.matches("ORGANIZER").count(), 2, "{patched}");
+        assert_eq!(patched.matches("ATTENDEE").count(), 2, "{patched}");
+    }
+
+    #[test]
+    fn a_guest_cannot_move_the_meeting_of_somebody_else() {
+        let ics = build_new_ics("uid-7", &invited_event(Some("alice@example.org"))).unwrap();
+        let moved = |user: &str| EventPatch {
+            start: Some("2026-09-02T09:00:00".to_owned()),
+            user: Some(user.to_owned()),
+            ..Default::default()
+        };
+        let error = patch_ics(&ics, &moved("Bob@example.org")).unwrap_err();
+        assert!(error.to_string().contains("alice@example.org organizes"));
+        // The organizer, also under an address that is not listed.
+        for user in ["ALICE@example.org", "alias@example.org"] {
+            patch_ics(&ics, &moved(user)).unwrap();
+        }
+        // The own copy can have its own title.
+        let title = EventPatch {
+            summary: Some("Mine".to_owned()),
+            user: Some("bob@example.org".to_owned()),
+            ..Default::default()
+        };
+        patch_ics(&ics, &title).unwrap();
+    }
+
+    #[test]
+    fn an_earlier_end_removes_the_edited_occurrences_after_it() {
+        for (rule, kept) in [
+            ("FREQ=WEEKLY;UNTIL=20260807", 0),
+            ("FREQ=WEEKLY;UNTIL=20260808", 1),
+            ("FREQ=WEEKLY;COUNT=1", 1),
+        ] {
+            let patch = EventPatch {
+                recurrence_rule: Some(rule.to_owned()),
+                ..Default::default()
+            };
+            let patched = patch_ics(WEEKLY_SERIES, &patch).unwrap();
+            assert_eq!(patched.matches("RECURRENCE-ID").count(), kept, "{rule}");
+        }
+    }
+
+    #[test]
+    fn a_one_off_event_keeps_the_zone_it_was_given() {
+        let mut event = invited_event(Some("alice@example.org"));
+        let ics = build_new_ics("uid-8", &event).unwrap();
+        assert!(ics.contains("DTSTART;TZID=Asia/Shanghai:20260901T090000\r\n"));
+        let patch = EventPatch {
+            start: Some("2026-09-02T09:00:00".to_owned()),
+            ..Default::default()
+        };
+        let moved = patch_ics(&ics, &patch).unwrap();
+        assert!(moved.contains("DTSTART;TZID=Asia/Shanghai:20260902T090000\r\n"));
+        event.timezone = "UTC".to_owned();
+        let ics = build_new_ics("uid-9", &event).unwrap();
+        assert!(ics.contains("DTSTART:20260901T090000Z\r\n"), "{ics}");
     }
 
     const WEEKLY_SERIES: &str = concat!(

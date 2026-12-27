@@ -3,6 +3,20 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 semantic versioning. Versions before 0.4.0 were not published here.
 
+## [Unreleased]
+
+### Changed
+
+- A meeting that somebody else organizes can no longer be moved, given other guests or cancelled with `update_event` and `update_occurrence`. Before, only one's own copy changed, and the call reported success.
+- An event keeps the time zone it was created with, so a later change without `timezone` means the same one.
+
+### Fixed
+
+- A series that ends earlier loses the edited occurrences after its new end. Those that stay after another change of the rule are listed in `edited_occurrences`.
+- `update_event` can invite people to an event that was created without guests.
+- When the calendar server refuses a change by a guest, the error says so instead of "the event has changed since it was read".
+- An occurrence that was removed from a series is named as removed. A guest given twice is invited once.
+
 ## [0.7.0] - 2026-12-28
 
 ### Changed
