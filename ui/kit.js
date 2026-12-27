@@ -3,11 +3,11 @@
 // inserted as text: there is no innerHTML in any view.
 const app = document.getElementById("app");
 function h(tag, props, ...children) {
-  const el = document.createElement(tag);
+  const el = tag.startsWith("svg:") ? document.createElementNS("http://www.w3.org/2000/svg", tag.slice(4)) : document.createElement(tag);
   for (const [key, value] of Object.entries(props || {})) {
     if (value === undefined || value === null || value === false) continue;
     if (key === "onclick") el.addEventListener("click", value);
-    else if (key === "class") el.className = value;
+    else if (key === "class") el.setAttribute("class", value);
     else if (key === "style") for (const [k, v] of Object.entries(value)) el.style.setProperty(k, v);
     else el.setAttribute(key, value === true ? "" : String(value));
   }
@@ -17,7 +17,7 @@ function h(tag, props, ...children) {
   return el;
 }
 const show = (...nodes) => app.replaceChildren(...nodes);
-const host = { locale: undefined, timeZone: undefined, canOpenLinks: false };
+const host = { locale: undefined, timeZone: undefined, canOpenLinks: false, canCallTools: false };
 const bridge = (() => {
   const waiting = new Map();
   let next = 1;
@@ -50,6 +50,14 @@ function webLink(text) {
     return url.protocol === "https:" && !url.username && !url.password ? url : null;
   } catch { return null; }
 }
+/** The data in a tool result, or an error with the text the server gave. */
+function resultData(answer) {
+  const text = (answer?.content || []).find((c) => c.type === "text")?.text;
+  if (answer?.isError) throw new Error(text || "The server could not answer this request.");
+  if (answer?.structuredContent) return answer.structuredContent;
+  try { return JSON.parse(text); } catch { throw new Error("There is nothing to show for this answer."); }
+}
+const callTool = (name, args) => bridge.request("tools/call", { name, arguments: args }).then(resultData);
 const openLink = (url) => bridge.request("ui/open-link", { url: url.href }).catch(() => {});
 function start({ name, input, result, redraw }) {
   document.documentElement.dataset.theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
@@ -68,11 +76,9 @@ function start({ name, input, result, redraw }) {
     const params = m.params || {};
     if (m.method === "ui/notifications/tool-input") input?.(params.arguments || {});
     else if (m.method === "ui/notifications/tool-result") {
-      const text = (params.content || []).find((c) => c.type === "text")?.text;
-      if (params.isError) return fail(text || "The server could not answer this request.");
-      let data = params.structuredContent;
-      if (!data) try { data = JSON.parse(text); } catch { /* not JSON */ }
-      data ? result(data) : fail("There is nothing to show for this answer.");
+      let data;
+      try { data = resultData(params); } catch (error) { return fail(error.message); }
+      result(data);
     } else if (m.method === "ui/notifications/tool-cancelled") fail("This request was cancelled.");
     else if (m.method === "ui/notifications/host-context-changed") { useContext(params); redraw?.(); }
     else if (m.id !== undefined) bridge.reply(m.id);
@@ -82,6 +88,7 @@ function start({ name, input, result, redraw }) {
     appInfo: { name, version: "1" },
     appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
   }).then((answer) => {
+    host.canCallTools = Boolean(answer?.hostCapabilities?.serverTools);
     host.canOpenLinks = Boolean(answer?.hostCapabilities?.openLinks);
     useContext(answer?.hostContext);
     bridge.notify("ui/notifications/initialized", {});

@@ -10,19 +10,40 @@ use serde_json::{Value, json};
 
 const EXTENSION: &str = "io.modelcontextprotocol/ui";
 const MIME_TYPE: &str = "text/html;profile=mcp-app";
-const CALENDAR_URI: &str = "ui://caldav-mcp/calendar.html";
-const CALENDAR_TOOLS: [&str; 3] = ["list_events", "search_events", "free_busy"];
 
-const CALENDAR_HTML: &str = concat!(
-    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Calendar</title>",
-    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>",
-    include_str!("../ui/kit.css"),
-    include_str!("../ui/calendar.css"),
-    "</style></head><body><main id=\"app\"></main><script>",
-    include_str!("../ui/kit.js"),
-    include_str!("../ui/calendar.js"),
-    "</script></body></html>",
-);
+struct View {
+    uri: &'static str,
+    title: &'static str,
+    description: &'static str,
+    html: &'static str,
+    /// The tools whose results it shows.
+    tools: &'static [&'static str],
+}
+
+/// Puts a view together from its files in `ui/` and the shared kit.
+macro_rules! page {
+    ($name:literal) => {
+        concat!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>",
+            $name,
+            "</title><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>",
+            include_str!("../ui/kit.css"),
+            include_str!(concat!("../ui/", $name, ".css")),
+            "</style></head><body><main id=\"app\"></main><script>",
+            include_str!("../ui/kit.js"),
+            include_str!(concat!("../ui/", $name, ".js")),
+            "</script></body></html>",
+        )
+    };
+}
+
+const VIEWS: &[View] = &[View {
+    uri: "ui://caldav-mcp/calendar",
+    title: "Calendar",
+    description: "Events as a list or a calendar",
+    html: page!("calendar"),
+    tools: &["list_events", "search_events", "free_busy"],
+}];
 
 fn meta(ui: Value) -> MetaObject {
     let mut meta = MetaObject::default();
@@ -40,27 +61,34 @@ pub fn extensions() -> ExtensionCapabilities {
 
 /// Names the view that shows the result of `tool`, if there is one.
 pub fn attach(tool: &mut Tool) {
-    if CALENDAR_TOOLS.contains(&tool.name.as_ref()) {
-        tool.meta = Some(meta(json!({ "resourceUri": CALENDAR_URI })));
+    if let Some(view) = VIEWS
+        .iter()
+        .find(|view| view.tools.contains(&tool.name.as_ref()))
+    {
+        tool.meta = Some(meta(json!({ "resourceUri": view.uri })));
     }
 }
 
 pub fn list() -> Vec<Resource> {
-    vec![
-        Resource::new(CALENDAR_URI, "Calendar")
-            .with_description("Shows events as a list or a calendar")
-            .with_mime_type(MIME_TYPE),
-    ]
+    VIEWS
+        .iter()
+        .map(|view| {
+            Resource::new(view.uri, view.title)
+                .with_description(view.description)
+                .with_mime_type(MIME_TYPE)
+        })
+        .collect()
 }
 
 pub fn read(uri: &str) -> Result<ResourceContents, ErrorData> {
-    if uri != CALENDAR_URI {
-        return Err(ErrorData::resource_not_found("no such resource", None));
-    }
+    let view = VIEWS
+        .iter()
+        .find(|view| view.uri == uri)
+        .ok_or_else(|| ErrorData::resource_not_found("no such resource", None))?;
     Ok(ResourceContents::TextResourceContents {
-        uri: CALENDAR_URI.to_owned(),
+        uri: view.uri.to_owned(),
         mime_type: Some(MIME_TYPE.to_owned()),
-        text: CALENDAR_HTML.to_owned(),
+        text: view.html.to_owned(),
         // No domains: the client blocks every request the page could make.
         meta: Some(meta(json!({ "csp": {}, "prefersBorder": true }))),
     })
@@ -71,40 +99,47 @@ pub fn read(uri: &str) -> Result<ResourceContents, ErrorData> {
 mod tests {
     use super::*;
 
-    /// Event text comes from strangers who send invitations. It may only reach
-    /// the page as text.
+    /// The content comes from strangers. It may only reach the page as text.
     #[test]
-    fn the_view_cannot_insert_markup_or_load_anything() {
-        for banned in [
-            "innerHTML =",
-            "innerHTML=",
-            "outerHTML",
-            "insertAdjacentHTML",
-            "document.write",
-            "eval(",
-            "new Function",
-            "fetch(",
-            "XMLHttpRequest",
-            "src=",
-            "@import",
-            "url(",
-        ] {
-            assert!(!CALENDAR_HTML.contains(banned), "{banned}");
+    fn no_view_can_insert_markup_or_load_anything() {
+        for View { uri, html, .. } in VIEWS {
+            for banned in [
+                "innerHTML =",
+                "innerHTML=",
+                "outerHTML",
+                "insertAdjacentHTML",
+                "document.write",
+                "eval(",
+                "new Function",
+                "fetch(",
+                "XMLHttpRequest",
+                "src=",
+                "@import",
+                "url(",
+            ] {
+                assert!(!html.contains(banned), "{uri}: {banned}");
+            }
+            assert_eq!(html.matches("<script").count(), 1, "{uri}");
+            assert_eq!(html.matches("</script").count(), 1, "{uri}");
         }
-        assert_eq!(CALENDAR_HTML.matches("<script").count(), 1);
-        assert_eq!(CALENDAR_HTML.matches("</script").count(), 1);
     }
 
     #[test]
-    fn only_the_listed_view_can_be_read() {
-        assert_eq!(list().len(), 1);
-        assert!(read(&list()[0].uri).is_ok());
-        for uri in [
-            "",
-            "ui://caldav-mcp/",
-            "ui://caldav-mcp/../x",
-            "file:///etc/passwd",
-        ] {
+    fn every_view_belongs_to_tools_that_exist_and_only_read() {
+        let tools = crate::mcp::CaldavMcpService::all_tools();
+        for view in VIEWS {
+            for name in view.tools {
+                let tool = tools.iter().find(|tool| tool.name == *name).unwrap();
+                let hints = tool.annotations.as_ref().unwrap();
+                assert_eq!(hints.read_only_hint, Some(true), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_listed_views_can_be_read() {
+        assert!(list().iter().all(|view| read(&view.uri).is_ok()));
+        for uri in ["", "ui://", "ui://x/../y", "file:///etc/passwd"] {
             assert!(read(uri).is_err(), "{uri}");
         }
     }

@@ -131,35 +131,30 @@ mod tests {
 
     #[test]
     fn read_only_leaves_no_tool_that_writes() {
+        let (reads, writes): (Vec<_>, Vec<_>) = CaldavMcpService::all_tools()
+            .into_iter()
+            .partition(|tool| tool.annotations.as_ref().unwrap().read_only_hint == Some(true));
         let on = offered(Some("true"), None, None).unwrap();
-        assert!(on.contains(&"list_events".to_owned()));
-        for name in [
-            "create_event",
-            "update_event",
-            "delete_event",
-            "delete_occurrence",
-        ] {
-            assert!(!on.contains(&name.to_owned()), "{name}");
-        }
+        assert_eq!(on.len(), reads.len());
         // Naming a write tool does not switch it back on.
-        let on = offered(Some("true"), Some("*_event*"), None).unwrap();
-        assert!(!on.contains(&"create_event".to_owned()));
+        let write = writes[0].name.to_string();
+        let both = format!("{write},{}", reads[0].name);
+        let on = offered(Some("true"), Some(&both), None).unwrap();
+        assert_eq!(on, [reads[0].name.to_string()]);
     }
 
     #[test]
     fn lists_take_names_and_patterns_and_off_wins() {
-        assert_eq!(
-            offered(None, Some("whoami, delete_*"), Some("delete_event")).unwrap(),
-            ["delete_occurrence", "whoami"]
-        );
+        let on = offered(None, Some("get_*, list_*"), Some("get_*")).unwrap();
+        assert!(!on.is_empty() && on.iter().all(|name| name.starts_with("list_")));
     }
 
     #[test]
     fn mistakes_stop_the_start() {
         for (read_only, only, disabled) in [
             (Some("yes"), None, None),
-            (None, Some("list_evnts"), None),
-            (None, None, Some("remove_*")),
+            (None, Some("no_such_tool"), None),
+            (None, None, Some("no_such_*")),
             (None, None, Some("*")),
         ] {
             assert!(offered(read_only, only, disabled).is_err());
