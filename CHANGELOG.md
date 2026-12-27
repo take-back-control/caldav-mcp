@@ -9,6 +9,10 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 - An argument the tool does not have stops the call, and the answer lists the valid names. Before, it was dropped and the call reported success.
 
+### Fixed
+
+- `list_events`, `search_events` and `free_busy` say that a calendar does not exist. Before, it looked free of events.
+
 ## [0.6.0] - 2026-12-28
 
 ### Added

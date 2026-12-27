@@ -458,10 +458,41 @@ impl CaldavClient {
         end: &str,
     ) -> Result<Vec<Event>, CaldavError> {
         let events = match calendar_href {
-            Some(href) => self.query_events(token, href, start, end).await?,
+            Some(href) => self.query_calendar(token, href, start, end).await?,
             None => self.query_all(token, start, end).await?,
         };
         ensure_within_result_cap(events.len(), "narrow the time window")?;
+        Ok(events)
+    }
+
+    /// Like [`Self::query_events`], for a calendar the caller named. Stalwart
+    /// answers a query on a calendar that does not exist with no events, which
+    /// would read as free time.
+    async fn query_calendar(
+        &self,
+        token: &str,
+        calendar_href: &str,
+        start: &str,
+        end: &str,
+    ) -> Result<Vec<Event>, CaldavError> {
+        let events = self.query_events(token, calendar_href, start, end).await?;
+        if events.is_empty() {
+            let url = self.resolve_href(calendar_href)?;
+            let headers = [("Depth", "0")];
+            let response = self
+                .dav_request(
+                    token,
+                    propfind_method(),
+                    url,
+                    None,
+                    "application/xml",
+                    &headers,
+                )
+                .await?;
+            if response.status == StatusCode::NOT_FOUND {
+                return Err(CaldavError::NotFound);
+            }
+        }
         Ok(events)
     }
 
@@ -619,7 +650,7 @@ impl CaldavClient {
         let query = fold(query);
         let words: Vec<&str> = query.split_whitespace().collect();
         let events = match calendar_href {
-            Some(href) => self.query_events(token, href, start, end).await?,
+            Some(href) => self.query_calendar(token, href, start, end).await?,
             None => self.query_all(token, start, end).await?,
         };
         let matches: Vec<Event> = events
@@ -962,7 +993,7 @@ impl CaldavClient {
         let mut queries = futures::stream::iter(unique_hrefs.into_iter().cloned())
             // Owned: with a borrowed href the tool future is not provably `Send`.
             .map(|href: String| async move {
-                let events = self.query_events(token, &href, start, end).await;
+                let events = self.query_calendar(token, &href, start, end).await;
                 (href, events)
             })
             .buffered(FREE_BUSY_CONCURRENCY);
@@ -3278,6 +3309,10 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
+        Mock::given(method("PROPFIND"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(empty_multistatus))
+            .mount(&server)
+            .await;
         let client = CaldavClient::new(&server.uri(), None).unwrap();
         let hrefs = vec![
             "/dav/cal/u/default/".to_owned(),
@@ -3291,6 +3326,36 @@ mod tests {
 
         assert_eq!(result.len(), 0);
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_calendar_that_does_not_exist_is_not_an_empty_one() {
+        let server = MockServer::start().await;
+        let empty_multistatus = r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"/>"#;
+        Mock::given(method("REPORT"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(empty_multistatus))
+            .mount(&server)
+            .await;
+        Mock::given(method("PROPFIND"))
+            .and(path("/dav/cal/u/real/"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(empty_multistatus))
+            .mount(&server)
+            .await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let (start, end) = ("2026-08-01", "2026-08-02");
+        for (name, exists) in [("real", true), ("gone", false)] {
+            let href = format!("/dav/cal/u/{name}/");
+            let hrefs = [href.clone()];
+            let listed = client.list_events("t", Some(&href), start, end).await;
+            let found = client
+                .search_events("t", Some(&href), start, end, "x")
+                .await;
+            let busy = client.free_busy("t", &hrefs, start, end).await;
+            for error in [listed.err(), found.err(), busy.err()] {
+                let not_found = matches!(error, Some(CaldavError::NotFound));
+                assert_eq!((error.is_none(), not_found), (exists, !exists), "{name}");
+            }
+        }
     }
 
     #[tokio::test]
