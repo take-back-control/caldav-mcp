@@ -2349,18 +2349,39 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
             replace_event_property(&mut lines, "RRULE", vec![rule]);
         }
     } else if let Some((_, rule)) = stored("RRULE")
-        && let Some(before) = stored("DTSTART").and_then(|(head, at)| parse_ical_temporal(head, at))
+        && let Some((head, first)) = stored("DTSTART")
         && let Some(after) = &start
-        && matches!(before, Temporal::Date(_)) != matches!(after, Temporal::Date(_))
     {
         // `UNTIL` is a day for days and a moment for times: the last day stays.
-        let zone = if matches!(after, Temporal::Date(_)) {
-            stored_zone.unwrap_or(default_tz)
-        } else {
-            zone
-        };
-        if let Ok(rule) = recurrence_property(rule, Some(after), zone) {
-            replace_event_property(&mut lines, "RRULE", vec![rule]);
+        let before = parse_ical_temporal(head, first);
+        let to_days = matches!(after, Temporal::Date(_));
+        if to_days != matches!(before, Some(Temporal::Date(_)))
+            && let Some(until) = rule.split(';').find(|part| is_until(part))
+        {
+            let mut day = before
+                .and_then(|first| last_day(&until[6..], &first, stored_zone.unwrap_or(default_tz)))
+                .ok_or_else(|| {
+                    CaldavError::InvalidInput(
+                        "cannot tell the last day of this series after the change; send \
+                         recurrence_rule as well, with UNTIL as a date"
+                            .to_owned(),
+                    )
+                })?;
+            let new_until = if to_days {
+                day.format("%Y%m%d").to_string()
+            } else {
+                // An offset in `start` can move the series to the day before or
+                // after in the zone it is written in.
+                let asked = patch.start.as_deref().and_then(|start| start.get(..10));
+                let asked = asked.and_then(|day| day.parse::<NaiveDate>().ok());
+                if let (Some(asked), Temporal::Instant(first)) = (asked, after) {
+                    let written = first.with_timezone(&parse_timezone(zone)?).date_naive();
+                    day = day.checked_add_signed(written - asked).unwrap_or(day);
+                }
+                end_of_day(day, zone)?
+            };
+            let rule = rule.replacen(until, &format!("UNTIL={new_until}"), 1);
+            replace_event_property(&mut lines, "RRULE", vec![format!("RRULE:{rule}")]);
         }
     }
     // An object without a master holds unrelated single occurrences.
@@ -2977,25 +2998,48 @@ fn recurrence_property(
     Ok(format!("RRULE:{}", parts.join(";")))
 }
 
-/// `UNTIL` in the form that fits `start`: a day for days, and for times the end
-/// of a plain day in `zone`.
+/// `UNTIL` as a caller wrote it, in the form that fits `start`: a day for days,
+/// and for times the end of a plain day in `zone`.
 fn until(value: &str, start: Option<&Temporal>, zone: &str) -> Result<String, CaldavError> {
-    let all_day = matches!(start, Some(Temporal::Date(_)));
-    Ok(match parse_ical_temporal("UNTIL", value) {
-        Some(Temporal::Date(day)) if !all_day => match day.succ_opt() {
-            Some(next) => {
-                let end = temporal_to_utc(&Temporal::Date(next), zone)? - TimeDelta::seconds(1);
-                format_dav_utc(end)
-            }
-            None => value.to_owned(),
-        },
-        Some(Temporal::Instant(end)) if all_day && value.ends_with(['Z', 'z']) => end
-            .with_timezone(&parse_timezone(zone)?)
-            .format("%Y%m%d")
-            .to_string(),
-        _ if all_day => value.get(..8).unwrap_or(value).to_owned(),
-        _ => value.to_owned(),
-    })
+    if matches!(start, Some(Temporal::Date(_))) {
+        return Ok(value.get(..8).unwrap_or(value).to_owned());
+    }
+    NaiveDate::parse_from_str(value, "%Y%m%d")
+        .map_or_else(|_| Ok(value.to_owned()), |day| end_of_day(day, zone))
+}
+
+fn is_until(part: &str) -> bool {
+    part.get(..6)
+        .is_some_and(|name| name.eq_ignore_ascii_case("UNTIL="))
+}
+
+fn end_of_day(day: NaiveDate, zone: &str) -> Result<String, CaldavError> {
+    let next = day.succ_opt().unwrap_or(day);
+    let end = temporal_to_utc(&Temporal::Date(next), zone)? - TimeDelta::seconds(1);
+    Ok(format_dav_utc(end))
+}
+
+/// The day of the last occurrence that `until` allows in a daily series which
+/// begins at `first`, a time in `zone` or a day.
+fn last_day(until: &str, first: &Temporal, zone: &str) -> Option<NaiveDate> {
+    let until = until.to_ascii_uppercase();
+    let day = NaiveDate::parse_from_str(until.get(..8)?, "%Y%m%d").ok()?;
+    let Temporal::Instant(first) = first else {
+        return Some(day);
+    };
+    if until.len() == 8 {
+        return Some(day);
+    }
+    let zone = parse_timezone(zone).ok()?;
+    let local = until.strip_suffix('Z').unwrap_or(&until);
+    let mut end = NaiveDateTime::parse_from_str(local, "%Y%m%dT%H%M%S").ok()?;
+    if local.len() < until.len() {
+        end = end.and_utc().with_timezone(&zone).naive_local();
+    }
+    if end.time() < first.with_timezone(&zone).time() {
+        return end.date().pred_opt();
+    }
+    Some(end.date())
 }
 
 fn invalid_rule(part: &str) -> CaldavError {
@@ -5732,6 +5776,72 @@ mod tests {
                 timed.contains(&format!("RRULE:FREQ=DAILY;UNTIL={until}\r\n")),
                 "{timed}"
             );
+        }
+    }
+
+    /// The start and `UNTIL` before, the new start, and `UNTIL` after.
+    #[test]
+    fn a_change_between_days_and_times_keeps_the_number_of_days() {
+        crate::timezone::TEST_TZ.set(Some("Asia/Singapore"));
+        let singapore = ";TZID=Asia/Singapore:20310605T100000";
+        let new_york = ";TZID=America/New_York:20310605T100000";
+        let day = ";VALUE=DATE:20310605";
+        for (start, until, new_start, expected) in [
+            (singapore, "20310608T235959Z", "2031-06-05", "20310608"),
+            // One second before the next meeting, as after a split.
+            (singapore, "20310608T015959Z", "2031-06-05", "20310607"),
+            (new_york, "20310608T135959Z", "2031-06-05", "20310607"),
+            (new_york, "20310608T140000Z", "2031-06-05", "20310608"),
+            (singapore, "20310608T100000", "2031-06-05", "20310608"),
+            (
+                day,
+                "20310608T000000Z",
+                "2031-06-05T10:00:00",
+                "20310608T155959Z",
+            ),
+            (day, "20310608", "2031-06-05T10:00:00", "20310608T155959Z"),
+            // 5 June, 13:00 in New York is 6 June in Singapore.
+            (
+                day,
+                "20310608",
+                "2031-06-05T13:00:00-04:00",
+                "20310609T155959Z",
+            ),
+        ] {
+            let ics = format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART{start}\r\n\
+                 RRULE:INTERVAL=1;FREQ=DAILY;UNTIL={until}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            let timed = new_start.len() > 10;
+            let patch = EventPatch {
+                start: Some(new_start.to_owned()),
+                end: Some(if timed {
+                    new_start.replace(":00:00", ":30:00")
+                } else {
+                    "2031-06-06".to_owned()
+                }),
+                ..EventPatch::default()
+            };
+            let changed = patch_ics(&ics, &patch).unwrap();
+            assert!(
+                changed.contains(&format!("RRULE:INTERVAL=1;FREQ=DAILY;UNTIL={expected}\r\n")),
+                "{start} {until}: {changed}"
+            );
+            let ics = ics.replace("TZID=", "TZID=My ");
+            if !timed {
+                let error = patch_ics(&ics, &patch).unwrap_err().to_string();
+                assert!(error.contains("recurrence_rule"), "{error}");
+            }
+        }
+        // A rule from the caller for days names a day, whatever the zone.
+        let mut event = invited_event(None);
+        event.attendees.clear();
+        event.start = "2031-06-05".to_owned();
+        event.end = "2031-06-06".to_owned();
+        for until in ["20310608T235959Z", "20310608T000000Z", "20310608"] {
+            event.recurrence_rule = Some(format!("FREQ=DAILY;UNTIL={until}"));
+            let ics = build_new_ics("uid", &event).unwrap();
+            assert!(ics.contains("UNTIL=20310608\r\n"), "{ics}");
         }
     }
 
