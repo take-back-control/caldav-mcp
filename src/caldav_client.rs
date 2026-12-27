@@ -2329,6 +2329,13 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         }
         replace_event_property(&mut lines, "STATUS", vec![format!("STATUS:{status}")]);
     }
+    let own = properties(&direct_event_properties(&event_lines(&lines)), "DTSTART");
+    let own = own.first().and_then(|line| split_property(line));
+    let start = own.and_then(|(head, value)| parse_ical_temporal(head, value));
+    let zone = own
+        .and_then(|(head, _)| parameter_value(head, "TZID"))
+        .filter(|zone| crate::timezone::named_zone(zone).is_some())
+        .unwrap_or(timezone);
     if let Some(rule) = &patch.recurrence_rule {
         if rule.is_empty() {
             for name in ["RRULE", "RDATE", "EXDATE"] {
@@ -2338,14 +2345,21 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
                 remove_overrides(&mut lines, |_| true);
             }
         } else {
-            let own = properties(&direct_event_properties(&event_lines(&lines)), "DTSTART");
-            let own = own.first().and_then(|line| split_property(line));
-            let start = own.and_then(|(head, value)| parse_ical_temporal(head, value));
-            let zone = own
-                .and_then(|(head, _)| parameter_value(head, "TZID"))
-                .filter(|zone| crate::timezone::named_zone(zone).is_some())
-                .unwrap_or(timezone);
             let rule = recurrence_property(rule, start.as_ref(), zone)?;
+            replace_event_property(&mut lines, "RRULE", vec![rule]);
+        }
+    } else if let Some((_, rule)) = stored("RRULE")
+        && let Some(before) = stored("DTSTART").and_then(|(head, at)| parse_ical_temporal(head, at))
+        && let Some(after) = &start
+        && matches!(before, Temporal::Date(_)) != matches!(after, Temporal::Date(_))
+    {
+        // `UNTIL` is a day for days and a moment for times: the last day stays.
+        let zone = if matches!(after, Temporal::Date(_)) {
+            stored_zone.unwrap_or(default_tz)
+        } else {
+            zone
+        };
+        if let Ok(rule) = recurrence_property(rule, Some(after), zone) {
             replace_event_property(&mut lines, "RRULE", vec![rule]);
         }
     }
@@ -2939,26 +2953,49 @@ fn recurrence_property(
     if rule.contains(['\r', '\n']) || !rule.starts_with("FREQ=") {
         return Err(invalid_rule(rule));
     }
+    let rule = rule.replace(' ', "");
+    let mut names = HashSet::new();
     let mut parts = Vec::new();
-    for part in rule.split(';') {
-        if !(part.trim().is_empty() || is_rule_part(part.trim())) {
+    for part in rule.split(';').filter(|part| !part.is_empty()) {
+        let (name, value) = part.split_once('=').ok_or_else(|| invalid_rule(part))?;
+        let name = name.to_ascii_uppercase();
+        if !is_rule_part(&name, &value.to_ascii_uppercase()) {
             return Err(invalid_rule(part));
         }
-        let day = part
-            .trim()
-            .split_once('=')
-            .filter(|(name, _)| name.eq_ignore_ascii_case("UNTIL"))
-            .filter(|_| !matches!(start, Some(Temporal::Date(_))))
-            .and_then(|(_, day)| NaiveDate::parse_from_str(day, "%Y%m%d").ok()?.succ_opt());
-        parts.push(match day {
-            Some(next) => {
-                let last = temporal_to_utc(&Temporal::Date(next), zone)? - TimeDelta::seconds(1);
-                format!("UNTIL={}", format_dav_utc(last))
-            }
-            None => part.to_owned(),
+        parts.push(if name == "UNTIL" {
+            format!("UNTIL={}", until(value, start, zone)?)
+        } else {
+            part.to_owned()
         });
+        if !names.insert(name) {
+            return Err(invalid_rule(&rule));
+        }
+    }
+    if names.contains("COUNT") && names.contains("UNTIL") {
+        return Err(invalid_rule(&rule));
     }
     Ok(format!("RRULE:{}", parts.join(";")))
+}
+
+/// `UNTIL` in the form that fits `start`: a day for days, and for times the end
+/// of a plain day in `zone`.
+fn until(value: &str, start: Option<&Temporal>, zone: &str) -> Result<String, CaldavError> {
+    let all_day = matches!(start, Some(Temporal::Date(_)));
+    Ok(match parse_ical_temporal("UNTIL", value) {
+        Some(Temporal::Date(day)) if !all_day => match day.succ_opt() {
+            Some(next) => {
+                let end = temporal_to_utc(&Temporal::Date(next), zone)? - TimeDelta::seconds(1);
+                format_dav_utc(end)
+            }
+            None => value.to_owned(),
+        },
+        Some(Temporal::Instant(end)) if all_day && value.ends_with(['Z', 'z']) => end
+            .with_timezone(&parse_timezone(zone)?)
+            .format("%Y%m%d")
+            .to_string(),
+        _ if all_day => value.get(..8).unwrap_or(value).to_owned(),
+        _ => value.to_owned(),
+    })
 }
 
 fn invalid_rule(part: &str) -> CaldavError {
@@ -2969,19 +3006,18 @@ fn invalid_rule(part: &str) -> CaldavError {
     ))
 }
 
-/// Whether `part` is a `NAME=value` of an RFC 5545 `RRULE`.
-fn is_rule_part(part: &str) -> bool {
-    let part = part.to_ascii_uppercase();
-    let Some((name, value)) = part.split_once('=') else {
-        return false;
-    };
+/// Whether RFC 5545 allows `value` for the part `name` of an `RRULE`, both in
+/// upper case.
+fn is_rule_part(name: &str, value: &str) -> bool {
     let weekday = |day: &str| matches!(day, "MO" | "TU" | "WE" | "TH" | "FR" | "SA" | "SU");
-    let up_to = |limit: u16| {
-        value.split(',').all(|number| {
-            let number = number.parse::<i16>();
-            number.is_ok_and(|number| number.unsigned_abs() <= limit)
-        })
+    let within = |number: &str, first: i16, last: i16| {
+        let number = number.parse::<i16>();
+        number.is_ok_and(|number| (first..=last).contains(&number))
     };
+    let all_within = |first, last| value.split(',').all(|number| within(number, first, last));
+    // Counted from the start or, below zero, from the end.
+    let counted = |number: &str, last| within(number, 1, last) || within(number, -last, -1);
+    let all_counted = |last| value.split(',').all(|number| counted(number, last));
     match name {
         "FREQ" => matches!(
             value,
@@ -2995,16 +3031,16 @@ fn is_rule_part(part: &str) -> bool {
                 .checked_sub(2)
                 .and_then(|at| day.split_at_checked(at))
                 .is_some_and(|(number, day)| {
-                    weekday(day) && (number.is_empty() || number.parse::<i8>().is_ok())
+                    weekday(day) && (number.is_empty() || counted(number, 53))
                 })
         }),
-        "BYSECOND" => up_to(60),
-        "BYMINUTE" => up_to(59),
-        "BYHOUR" => up_to(23),
-        "BYMONTHDAY" => up_to(31),
-        "BYYEARDAY" | "BYSETPOS" => up_to(366),
-        "BYWEEKNO" => up_to(53),
-        "BYMONTH" => up_to(12),
+        "BYSECOND" => all_within(0, 60),
+        "BYMINUTE" => all_within(0, 59),
+        "BYHOUR" => all_within(0, 23),
+        "BYMONTH" => all_within(1, 12),
+        "BYMONTHDAY" => all_counted(31),
+        "BYYEARDAY" | "BYSETPOS" => all_counted(366),
+        "BYWEEKNO" => all_counted(53),
         _ => false,
     }
 }
@@ -5577,6 +5613,16 @@ mod tests {
             "FREQ=MONTHLY;BYMONTHDAY=99",
             "FREQ=WEEKLY;COUNT",
             "COUNT=3",
+            "FREQ=YEARLY;BYMONTH=0",
+            "FREQ=DAILY;BYMONTH=-6",
+            "FREQ=DAILY;BYHOUR=-1",
+            "FREQ=MONTHLY;BYDAY=99MO",
+            "FREQ=MONTHLY;BYDAY=0MO",
+            "FREQ=MONTHLY;BYMONTHDAY=0",
+            "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=0",
+            "FREQ=YEARLY;BYWEEKNO=0",
+            "FREQ=WEEKLY;FREQ=DAILY",
+            "FREQ=WEEKLY;COUNT=3;UNTIL=20270608",
         ] {
             let mut event = invited_event(None);
             event.attendees.clear();
@@ -5594,8 +5640,8 @@ mod tests {
             }
         }
         for rule in [
-            "FREQ=weekly;COUNT=3;",
-            "FREQ=WEEKLY; WKST=SU;BYDAY=MO,WE",
+            "FREQ=weekly;COUNT=3",
+            "FREQ=WEEKLY; WKST=SU;BYDAY=MO, WE",
             "FREQ=MONTHLY;BYDAY=-1FR,+2TU;BYSETPOS=-1",
             "FREQ=YEARLY;BYMONTH=1,12;BYMONTHDAY=-1;UNTIL=20270608T100000",
             "FREQ=DAILY;BYHOUR=0,23;BYMINUTE=0;BYSECOND=0;UNTIL=20270608T100000Z",
@@ -5605,6 +5651,7 @@ mod tests {
                 ..EventPatch::default()
             };
             let ics = patch_ics(WEEKLY_SERIES, &patch).unwrap();
+            let rule = rule.replace(' ', "");
             assert!(ics.contains(&format!("RRULE:{rule}\r\n")), "{ics}");
         }
     }
@@ -5648,6 +5695,44 @@ mod tests {
             ics.contains("RRULE:FREQ=WEEKLY;UNTIL=20270608\r\n"),
             "{ics}"
         );
+    }
+
+    #[test]
+    fn the_last_day_stays_when_times_become_days_and_back() {
+        crate::timezone::TEST_TZ.set(Some("Asia/Singapore"));
+        let mut event = invited_event(None);
+        event.attendees.clear();
+        event.recurrence_rule = Some("FREQ=DAILY;UNTIL=20310608".to_owned());
+        for (zone, until) in [
+            ("Asia/Singapore", "20310608T155959Z"),
+            ("America/New_York", "20310609T035959Z"),
+        ] {
+            event.timezone = zone.to_owned();
+            event.start = "2031-06-05T10:00:00".to_owned();
+            event.end = "2031-06-05T11:00:00".to_owned();
+            let timed = build_new_ics("uid", &event).unwrap();
+            let to_days = EventPatch {
+                start: Some("2031-06-05".to_owned()),
+                end: Some("2031-06-06".to_owned()),
+                ..EventPatch::default()
+            };
+            let days = patch_ics(&timed, &to_days).unwrap();
+            assert!(
+                days.contains("RRULE:FREQ=DAILY;UNTIL=20310608\r\n"),
+                "{days}"
+            );
+            let to_times = EventPatch {
+                start: Some(event.start.clone()),
+                end: Some(event.end.clone()),
+                timezone: Some(zone.to_owned()),
+                ..EventPatch::default()
+            };
+            let timed = patch_ics(&days, &to_times).unwrap();
+            assert!(
+                timed.contains(&format!("RRULE:FREQ=DAILY;UNTIL={until}\r\n")),
+                "{timed}"
+            );
+        }
     }
 
     #[tokio::test]

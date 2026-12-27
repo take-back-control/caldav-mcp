@@ -17,7 +17,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 - `list_events`, `search_events` and `free_busy` find all-day events on their own date in the default time zone. Before, a day counted as a day in UTC, so in Singapore yesterday's holiday was listed today and today's was missing in the early morning.
 - Events with a Windows time zone name, as Outlook writes them, can be moved and their occurrences changed. With an unknown zone name the error says what to send.
 - A new length of a series also reaches occurrences that were edited earlier, unless they have a length of their own.
-- A series with a plain date in `UNTIL` includes the meeting on that day. Before, it ended the evening before.
+- A series with a plain date in `UNTIL` includes the meeting on that day, also after a change between all-day and timed. Before, it ended the evening before.
 - `create_event` says when the calendar does not exist, and a write with an outdated ETag says to read the event again.
 
 ## [0.6.0] - 2026-12-28
