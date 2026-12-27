@@ -11,6 +11,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 - `CALDAV_MCP_READ_ONLY`, `CALDAV_MCP_TOOLS` and `CALDAV_MCP_DISABLED_TOOLS` choose which tools the server offers.
 - `--check-config` checks the settings and prints which tools are on, without starting the server.
 - The server's address shows a page with instructions for connecting when opened in a browser.
+- A sign-in error shows a readable page in a browser. Apps get the same answer as before.
 
 ### Changed
 

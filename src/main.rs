@@ -7,6 +7,7 @@ mod audit;
 mod auth;
 mod caldav_client;
 mod config;
+mod error_page;
 mod http_log;
 mod last_used;
 mod logto_oidc;
@@ -105,6 +106,8 @@ async fn main() -> Result<()> {
 fn check_config() -> Result<()> {
     let config = Config::from_env()?;
     let tools = CaldavMcpService::router(&config.tool_access)?.list_all();
+    // Also finds mistakes that only show when the parts are put together.
+    drop(build_app(config.clone())?);
     println!("Settings are valid.");
     println!(
         "Address:    {}",
@@ -225,7 +228,9 @@ fn build_router(
     Router::new()
         .route(
             "/",
-            get(start_page::show).with_state(start_page::StartPage::new(&config.resource_url)),
+            get(start_page::show).with_state(start_page::StartPage::new(
+                &oauth_metadata::mcp_resource(&config.resource_url),
+            )),
         )
         .route("/health", get(health))
         .route(
@@ -246,6 +251,7 @@ fn build_router(
                 .route("/authorize", get(oauth_proxy::authorize))
                 .route("/oauth/callback", get(oauth_proxy::callback))
                 .route("/token", post(oauth_proxy::token))
+                .layer(middleware::from_fn(error_page::readable))
                 .with_state(oauth_proxy::OAuthProxyState::new(
                     &config.authorization_server,
                     &config.resource_url,

@@ -16,7 +16,31 @@ function h(tag, props, ...children) {
   }
   return el;
 }
-const show = (...nodes) => app.replaceChildren(...nodes);
+function focusOn(key) {
+  const el = key && app.querySelector(`[data-key="${CSS.escape(key)}"]`);
+  if (!el) return;
+  el.focus();
+  if (el.value) el.setSelectionRange?.(el.value.length, el.value.length);
+}
+/** Replaces the view. The focus stays on the control with the same `data-key`. */
+function show(...nodes) {
+  const key = document.activeElement?.dataset?.key;
+  app.replaceChildren(...nodes);
+  focusOn(key);
+}
+/** Text for screen readers where the page shows a colour or a line style. */
+const spoken = (text) => h("span", { class: "sr" }, text);
+/** A button that adds rows in its place and moves the focus to the first new one. */
+function showMore(add, text = "Show more") {
+  const line = h("p", { style: { "text-align": "center" } }, h("button", { class: "btn", onclick: () => {
+    const at = [...app.children].indexOf(line);
+    add();
+    const row = app.children[at], target = row?.matches("button") ? row : row?.querySelector("button") || row;
+    if (target && target.tagName !== "BUTTON") target.tabIndex = -1;
+    target?.focus();
+  } }, text));
+  return line;
+}
 const host = { locale: undefined, timeZone: undefined, canOpenLinks: false, canCallTools: false };
 const bridge = (() => {
   const waiting = new Map();

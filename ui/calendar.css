@@ -6,7 +6,7 @@
 .ev .t{color:var(--fg2);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .ev .n{border-left:3px solid var(--accent);padding-left:9px;overflow-wrap:anywhere;min-width:0}
 .ev strong{font-weight:550;display:block}.ev small{font-size:13px;color:var(--fg2);display:block}
-.free .n{border-left-style:dotted}.tentative .n{border-left-style:dashed}.cancelled strong{text-decoration:line-through;color:var(--fg2)}
+.free .n{border-left-style:dotted}.tentative .n{border-left-style:dashed}.unanswered .n{border-left-style:dashed}.declined strong,.cancelled strong{text-decoration:line-through;color:var(--fg2)}
 .more{margin:8px 0 8px 122px;padding-left:12px;white-space:pre-wrap;overflow-wrap:anywhere}
 .more dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin:0 0 8px}.more dt{color:var(--fg2)}.more dd{margin:0}
 .grid{display:grid;border-top:1px solid var(--line)}
@@ -16,7 +16,7 @@
 .col{position:relative;border-left:1px solid var(--line);min-width:0;background:repeating-linear-gradient(var(--line) 0 1px,transparent 1px 44px)}
 .hour{height:44px;font-size:11px;color:var(--fg2);text-align:right;padding-right:6px;font-variant-numeric:tabular-nums}.hour span{position:relative;top:-7px}.hour:first-child span{visibility:hidden}
 .block{position:absolute;display:flex;flex-direction:column;justify-content:flex-start;align-items:stretch;overflow:hidden;background:var(--tint);border-left:3px solid var(--accent);border-radius:5px;padding:2px 5px;font-size:12px;line-height:1.3;color:var(--fg)}
-.block.tentative{border-left-style:dashed}.block.free{background:var(--bg);outline:1px solid var(--line)}.block.cancelled{text-decoration:line-through;color:var(--fg2)}
+.block.unanswered,.block.tentative{border-left-style:dashed}.block.free{background:var(--bg);outline:1px solid var(--line)}.block.declined,.block.cancelled{text-decoration:line-through;color:var(--fg2)}
 .ad .block{position:static;display:block;width:100%;margin-top:2px;white-space:nowrap;text-overflow:ellipsis}
 .nowline{position:absolute;left:0;right:0;height:2px;background:var(--now);z-index:2;pointer-events:none}
 .nav{display:flex;gap:6px;align-items:center}

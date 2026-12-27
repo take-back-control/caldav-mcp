@@ -31,11 +31,14 @@ const CONNECT: &[(&str, &str)] = &[
     ),
 ];
 const SOURCE: &str = env!("CARGO_PKG_REPOSITORY");
-const STYLE: &str = concat!(
+pub const STYLE: &str = concat!(
     include_str!("../ui/kit.css"),
     include_str!("../ui/start.css")
 );
 const SCRIPT: &str = include_str!("../ui/start.js");
+
+/// The kit takes dark colours from an attribute that a view sets itself.
+pub const THEME: &str = "if(matchMedia('(prefers-color-scheme: dark)').matches)document.documentElement.dataset.theme='dark'";
 
 /// The finished page and its content policy.
 #[derive(Clone, Debug)]
@@ -53,29 +56,24 @@ impl StartPage {
             let how = how.replace("{}", &address);
             connect.extend(["<div><dt>", client, "</dt><dd>", &how, "</dd></div>"]);
         }
-        // The kit takes dark colours from an attribute that a view sets itself.
-        let dark = "<script>if(matchMedia('(prefers-color-scheme: dark)').matches)document.documentElement.dataset.theme='dark'</script>";
-        let theme_script = dark
-            .trim_start_matches("<script>")
-            .trim_end_matches("</script>");
         let html = format!(
             "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>{NAME} for AI assistants</title>\
              <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex\">\
-             <style>{STYLE}</style>{dark}</head><body><main><h1>{NAME} for AI assistants</h1><p>{PURPOSE}</p>\
+             <style>{STYLE}</style><script>{THEME}</script></head><body><main><h1>{NAME} for AI assistants</h1><p>{PURPOSE}</p>\
              <div class=\"addr\"><code>{address}</code><button type=\"button\" hidden>Copy</button></div>\
              <h2>How to connect</h2><dl>{connect}</dl><footer>Open source: <a href=\"{SOURCE}\">{SOURCE}</a></footer></main><script>{SCRIPT}</script></body></html>"
         );
         let policy = format!(
             "default-src 'none'; style-src '{}'; script-src '{}' '{}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
             hash(STYLE),
-            hash(theme_script),
+            hash(THEME),
             hash(SCRIPT)
         );
         Self { html, policy }
     }
 }
 
-fn hash(text: &str) -> String {
+pub fn hash(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     format!(
         "sha256-{}",
@@ -83,7 +81,7 @@ fn hash(text: &str) -> String {
     )
 }
 
-fn escape(text: &str) -> String {
+pub fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

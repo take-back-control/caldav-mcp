@@ -17,18 +17,21 @@ pub const ENV_DISABLED_TOOLS: &str = "CALDAV_MCP_DISABLED_TOOLS";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolAccess {
-    read_only: bool,
+    pub(crate) read_only: bool,
     only: Vec<String>,
     disabled: Vec<String>,
 }
 
 impl ToolAccess {
     pub fn from_env() -> Result<Self> {
-        let var = |key| std::env::var(key).ok();
+        let var = |key| match std::env::var(key) {
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            value => value.map(Some).with_context(|| key),
+        };
         Self::parse(
-            var(ENV_READ_ONLY).as_deref(),
-            var(ENV_TOOLS).as_deref(),
-            var(ENV_DISABLED_TOOLS).as_deref(),
+            var(ENV_READ_ONLY)?.as_deref(),
+            var(ENV_TOOLS)?.as_deref(),
+            var(ENV_DISABLED_TOOLS)?.as_deref(),
         )
     }
 
