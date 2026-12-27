@@ -3,7 +3,7 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 semantic versioning. Versions before 0.4.0 were not published here.
 
-## [0.6.0] - 2026-12-27
+## [0.6.0] - 2026-12-28
 
 ### Added
 
@@ -30,6 +30,8 @@ semantic versioning. Versions before 0.4.0 were not published here.
 ### Fixed
 
 - All-day events are listed as days. Before, `list_events`, `search_events` and `free_busy` gave them as midnight UTC, because Stalwart does, so they appeared as 02:00 to 02:00 in Berlin.
+- An error no longer repeats an oversized argument in full.
+- An answer of the mail server that is nested thousands of levels deep no longer ends the process.
 
 ## [0.5.0] - 2026-12-25
 

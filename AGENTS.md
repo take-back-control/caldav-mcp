@@ -72,6 +72,10 @@ cargo deny check
   `THISANDFUTURE` changes its meaning.
 - An override for a start the series does not have appears as an extra event.
   Ask the server's expansion before writing one.
+- Stalwart reads a time without a zone as UTC, not in the default zone. Write the
+  occurrence of a UTC series with `Z`.
+- An override can have another zone than its series. Read a new local time in the
+  zone of the series.
 - `ATTENDEE` without `ORGANIZER` notifies nobody while every response looks
   right. Create refuses it, and update refuses to add attendees to an event
   without an organizer. Test the stored object, not the response. Do not write

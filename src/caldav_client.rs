@@ -792,6 +792,14 @@ impl CaldavClient {
             refuse_scheduling(&lines)?;
         }
         if occurrence.position.is_none() {
+            // It looks like that earlier change, not like the series.
+            if changed_from_earlier_on(&ics, &occurrence.start) {
+                return Err(CaldavError::InvalidInput(
+                    "an earlier occurrence carries RANGE=THISANDFUTURE, so this one follows that \
+                     change and not the series. Changing it alone is not supported"
+                        .to_owned(),
+                ));
+            }
             let (from, to) = match occurrence.start {
                 Temporal::Date(day) => (
                     Temporal::Date(day - TimeDelta::days(1)),
@@ -1564,8 +1572,8 @@ struct Occurrence {
 }
 
 fn find_occurrence(lines: &[String], recurrence_id: &str) -> Result<Occurrence, CaldavError> {
-    let date = series_occurrence(lines, recurrence_id)?;
-    let line = occurrence_property("RECURRENCE-ID", &date);
+    let mut date = series_occurrence(lines, recurrence_id)?;
+    let mut line = occurrence_property("RECURRENCE-ID", &date);
     let instant = |line: &str| {
         let (head, value) = split_property(line)?;
         parse_ical_temporal(head, value)
@@ -1584,6 +1592,24 @@ fn find_occurrence(lines: &[String], recurrence_id: &str) -> Result<Occurrence, 
                 .to_owned(),
         ));
     }
+    // Stalwart reads a local time without a zone as UTC, not in the default zone.
+    if let Temporal::Instant(at) = start
+        && date.tzid.is_none()
+    {
+        date.value = format_dav_utc(at);
+        line = occurrence_property("RECURRENCE-ID", &date);
+    }
+    let is_target = |line: &str| {
+        // Other clients may name a day of an all-day series by its midnight.
+        if date.is_date {
+            split_property(line).is_some_and(|(head, value)| {
+                parameter_value(head, "TZID").is_none()
+                    && value.get(..8) == Some(date.value.as_str())
+            })
+        } else {
+            instant(line).is_some_and(|other| other == start)
+        }
+    };
     let position = lines.iter().enumerate().position(|(index, line)| {
         line.eq_ignore_ascii_case("BEGIN:VEVENT")
             && properties(
@@ -1591,8 +1617,7 @@ fn find_occurrence(lines: &[String], recurrence_id: &str) -> Result<Occurrence, 
                 "RECURRENCE-ID",
             )
             .first()
-            .and_then(|line| instant(line))
-            .is_some_and(|other| other == start)
+            .is_some_and(|line| is_target(line))
     });
     let component = if let Some(position) = position {
         component_lines(lines, position)
@@ -1624,6 +1649,22 @@ fn find_occurrence(lines: &[String], recurrence_id: &str) -> Result<Occurrence, 
         component,
         position,
     })
+}
+
+/// Whether an override with a `RANGE` starts at or before `start`. One whose
+/// own start cannot be read counts too.
+fn changed_from_earlier_on(ics: &str, start: &Temporal) -> bool {
+    let utc = |value: &Temporal| temporal_to_utc(value, "UTC").ok();
+    parse_ical_events(ics, "")
+        .iter()
+        .filter(|event| event.recurrence_id_range.is_some())
+        .any(|event| {
+            let from = event
+                .recurrence_id
+                .as_deref()
+                .and_then(|value| parse_input_temporal(value, "UTC").ok());
+            from.is_none_or(|from| utc(&from) <= utc(start))
+        })
 }
 
 /// `value` written the way `like` is.
@@ -1669,10 +1710,24 @@ fn patch_occurrence(
     occurrence: Occurrence,
     patch: &EventPatch,
 ) -> Result<(String, String), CaldavError> {
+    // An earlier change may have given this occurrence another zone.
+    let master = event_lines(&lines);
+    let zone = properties(&direct_event_properties(&master), "DTSTART")
+        .first()
+        .and_then(|line| parameter_value(split_property(line)?.0, "TZID"))
+        .map_or_else(
+            || Some(crate::timezone::default_timezone().to_owned()),
+            // With a name this server does not know, the occurrence's own zone counts.
+            |zone| zone.parse::<Tz>().is_ok().then(|| zone.to_owned()),
+        );
+    let patch = EventPatch {
+        timezone: patch.timezone.clone().or(zone),
+        ..patch.clone()
+    };
     let mut alone = vec!["BEGIN:VCALENDAR".to_owned(), "BEGIN:VEVENT".to_owned()];
     alone.extend(occurrence.component);
     alone.extend(["END:VEVENT".to_owned(), "END:VCALENDAR".to_owned()]);
-    let changed = patch_ics(&alone.join("\r\n"), patch)?;
+    let changed = patch_ics(&alone.join("\r\n"), &patch)?;
     let component = event_lines(&unfold_ical_lines(&changed));
     if let Some(position) = occurrence.position {
         let length = component_lines(&lines, position).len();
@@ -4176,6 +4231,91 @@ mod tests {
         assert_eq!(events[0].location, None);
     }
 
+    /// Without the `Z`, Stalwart would show an extra event.
+    #[test]
+    fn an_occurrence_of_a_utc_series_is_written_in_utc() {
+        let utc = concat!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:utc\r\n",
+            "DTSTART:20270301T080000Z\r\nDTEND:20270301T083000Z\r\nRRULE:FREQ=WEEKLY\r\n",
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        // Stalwart reads times without a zone as UTC, too.
+        let floating = utc.replace("0000Z", "0000").replace("3000Z", "3000");
+        let patch = EventPatch {
+            summary: Some("Changed".to_owned()),
+            ..EventPatch::default()
+        };
+        for ics in [utc, &floating] {
+            let changed = changed_occurrence(ics, "20270308T080000", &patch);
+            for line in [
+                "RECURRENCE-ID:20270308T080000Z\r\n",
+                "DTSTART:20270308T080000Z\r\n",
+                "DTEND:20270308T083000Z\r\n",
+            ] {
+                assert!(changed.contains(line), "{changed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_start_is_read_in_the_zone_of_the_series() {
+        let patch = EventPatch {
+            start: Some("2026-08-08T14:00:00".to_owned()),
+            end: Some("2026-08-08T15:00:00".to_owned()),
+            ..EventPatch::default()
+        };
+        let edited = "DTSTART;TZID=Asia/Shanghai:20260808T140000\r\n\
+                      DTEND;TZID=Asia/Shanghai:20260808T143000\r\n";
+        for earlier in [
+            "DTSTART;TZID=America/New_York:20260808T100000\r\n\
+             DTEND;TZID=America/New_York:20260808T103000\r\n",
+            "DTSTART;VALUE=DATE:20260808\r\nDTEND;VALUE=DATE:20260809\r\n",
+            "DTSTART:20260808T040000Z\r\nDTEND:20260808T043000Z\r\n",
+        ] {
+            let ics = WEEKLY_SERIES.replace(edited, earlier);
+            assert!(ics.contains(earlier));
+            let changed = changed_occurrence(&ics, "20260808T090000", &patch);
+            let events = parse_ical_events(&changed, "");
+            assert_eq!(events[1].start.as_deref(), Some("2026-08-08T06:00:00Z"));
+            assert_eq!(events[1].end.as_deref(), Some("2026-08-08T07:00:00Z"));
+        }
+        // An unknown zone name in the series: the occurrence's own zone counts.
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:w\r\n\
+                   DTSTART;TZID=Unknown Time:20270301T090000\r\nDTEND;TZID=Unknown Time:20270301T100000\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n\
+                   BEGIN:VEVENT\r\nUID:w\r\nRECURRENCE-ID:20270308T010000Z\r\n\
+                   DTSTART;TZID=Asia/Singapore:20270308T110000\r\nDTEND;TZID=Asia/Singapore:20270308T120000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let patch = EventPatch {
+            start: Some("2027-03-08T14:00:00".to_owned()),
+            ..EventPatch::default()
+        };
+        let changed = changed_occurrence(ics, "20270308T010000Z", &patch);
+        assert!(
+            changed.contains("DTSTART;TZID=Asia/Singapore:20270308T140000"),
+            "{changed}"
+        );
+    }
+
+    #[test]
+    fn an_edited_day_is_found_when_its_recurrence_id_has_a_time() {
+        let ics = concat!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:days\r\nSUMMARY:Day\r\n",
+            "DTSTART;VALUE=DATE:20270301\r\nDTEND;VALUE=DATE:20270302\r\n",
+            "RRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:days\r\nSUMMARY:Edited\r\nRECURRENCE-ID:20270308T000000\r\n",
+            "DTSTART;VALUE=DATE:20270309\r\nDTEND;VALUE=DATE:20270310\r\n",
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let patch = EventPatch {
+            location: Some("Room 2".to_owned()),
+            ..EventPatch::default()
+        };
+        let events = parse_ical_events(&changed_occurrence(ics, "20270308", &patch), "");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].summary.as_deref(), Some("Edited"));
+        assert_eq!(events[1].start.as_deref(), Some("2027-03-09"));
+        assert_eq!(events[1].location.as_deref(), Some("Room 2"));
+    }
+
     #[test]
     fn an_all_day_occurrence_moves_by_days_and_keeps_its_alarm() {
         let ics = concat!(
@@ -4270,6 +4410,34 @@ mod tests {
             assert_eq!(result.is_ok(), writes == 1, "{result:?}");
             server.verify().await;
         }
+    }
+
+    #[tokio::test]
+    async fn update_occurrence_refuses_one_that_follows_an_earlier_change() {
+        let server = MockServer::start().await;
+        let ics = WEEKLY_SERIES.replace("RECURRENCE-ID;", "RECURRENCE-ID;RANGE=THISANDFUTURE;");
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(&ics))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let error = client
+            .update_occurrence(
+                "token",
+                "/dav/cal/u/default/series.ics",
+                "20260815T090000",
+                None,
+                false,
+                &EventPatch::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("THISANDFUTURE"), "{error}");
+        server.verify().await;
+
+        let first = parse_ical_temporal("DTSTART;TZID=Asia/Shanghai", "20260801T090000").unwrap();
+        assert!(!changed_from_earlier_on(&ics, &first));
     }
 
     #[tokio::test]

@@ -1,5 +1,7 @@
 //! Text as a search compares it.
 
+use unicode_normalization::UnicodeNormalization as _;
+
 /// Lower case and without the accents of Latin letters, so `jurgen gross`
 /// finds Jürgen Groß.
 pub fn fold(text: &str) -> String {
@@ -7,34 +9,20 @@ pub fn fold(text: &str) -> String {
         return text.to_ascii_lowercase();
     }
     let mut folded = String::with_capacity(text.len());
-    for c in text.chars().flat_map(char::to_lowercase) {
-        let plain = match c {
-            // Combining marks, which follow the letter in decomposed text.
-            '\u{300}'..='\u{36f}' => "",
-            'à'..='å' | 'ā' | 'ă' | 'ą' => "a",
-            'ç' | 'ć' | 'č' => "c",
-            'ď' | 'đ' => "d",
-            'è'..='ë' | 'ē' | 'ė' | 'ę' | 'ě' => "e",
-            'ğ' => "g",
-            'ì'..='ï' | 'ī' | 'ı' => "i",
-            'ł' => "l",
-            'ñ' | 'ń' | 'ň' => "n",
-            'ò'..='ö' | 'ø' | 'ō' | 'ő' => "o",
-            'ř' => "r",
-            'ś' | 'š' | 'ş' | 'ș' => "s",
-            'ß' => "ss",
-            'ť' | 'ţ' | 'ț' => "t",
-            'ù'..='ü' | 'ū' | 'ů' | 'ű' => "u",
-            'ý' | 'ÿ' => "y",
-            'ź' | 'ż' | 'ž' => "z",
-            'æ' => "ae",
-            'œ' => "oe",
-            _ => {
-                folded.push(c);
-                continue;
-            }
-        };
-        folded.push_str(plain);
+    // `nfd` splits an accented letter into the letter and its marks.
+    for c in text.nfd().flat_map(char::to_lowercase) {
+        match c {
+            '\u{300}'..='\u{36f}' => {}
+            // Letters that Unicode does not split.
+            'đ' => folded.push('d'),
+            'ı' => folded.push('i'),
+            'ł' => folded.push('l'),
+            'ø' => folded.push('o'),
+            'ß' => folded.push_str("ss"),
+            'æ' => folded.push_str("ae"),
+            'œ' => folded.push_str("oe"),
+            _ => folded.push(c),
+        }
     }
     folded
 }
@@ -49,6 +37,9 @@ mod tests {
             ("Jürgen GROß", "jurgen gross"),
             ("Ju\u{308}rgen", "jurgen"),
             ("Tomás Łukasz Šárka", "tomas lukasz sarka"),
+            ("Nguyễn Văn Trần", "nguyen van tran"),
+            ("Nguye\u{302}\u{303}n", "nguyen"),
+            ("Ľubomír İpek Øre Ærø", "lubomir ipek ore aero"),
             ("ASCII 1-2", "ascii 1-2"),
             ("東京 Москва", "東京 москва"),
         ] {

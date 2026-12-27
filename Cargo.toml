@@ -58,10 +58,12 @@ hex = "0.4"
 # URL parsing for SSRF guard + download/upload template expansion.
 url = "2.5"
 # XML parsing for WebDAV multistatus responses.
-roxmltree = "0.20"
+roxmltree = "0.21.3"
 # RFC 3339/iCalendar timestamp handling with a configurable default zone.
 chrono = "0.4"
 chrono-tz = "0.10"
+# Letters without their accents, for searches.
+unicode-normalization = "0.1"
 
 [dev-dependencies]
 tower = "0.5"

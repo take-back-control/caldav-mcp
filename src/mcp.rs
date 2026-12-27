@@ -25,7 +25,7 @@ use crate::caldav_client::{
     window,
 };
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
-use crate::missing::missing_arguments;
+use crate::missing::{missing_arguments, short_errors};
 use crate::rate_limit::{Category, Limiter};
 use crate::tool_access::ToolAccess;
 use crate::views;
@@ -339,8 +339,15 @@ fn listed(mut events: Vec<Event>) -> EventsResult {
         if let Some(text) = &mut event.description
             && let Some((cut, _)) = text.char_indices().nth(LISTED_DESCRIPTION)
         {
-            // Between words: half an address would be a broken link.
-            let cut = text[..cut].rfind(char::is_whitespace).unwrap_or(cut);
+            // Between words if one ends near the limit: half an address would be
+            // a broken link. Some text has no spaces.
+            let near = text
+                .char_indices()
+                .nth(LISTED_DESCRIPTION - 200)
+                .map_or(0, |(at, _)| at);
+            let cut = text[near..cut]
+                .rfind(char::is_whitespace)
+                .map_or(cut, |at| near + at);
             text.truncate(cut);
             text.push('…');
             event.description_shortened = true;
@@ -1216,9 +1223,8 @@ impl ServerHandler for CaldavMcpService {
         ) {
             return Ok(answer.into());
         }
-        self.tool_router
-            .call(ToolCallContext::new(self, request, context))
-            .await
+        let call = ToolCallContext::new(self, request, context);
+        short_errors(self.tool_router.call(call).await)
     }
 
     async fn list_tools(
@@ -1278,6 +1284,17 @@ mod tests {
         assert!(!listed.events[0].description_shortened);
         assert_eq!(listed.events[1].description, Some("ü".repeat(990) + "…"));
         assert!(listed.events[1].description_shortened);
+    }
+
+    #[test]
+    fn a_list_keeps_the_beginning_of_text_without_spaces() {
+        let mut event = crate::caldav_client::Event::for_test();
+        event.description = Some(format!("議題\n{}", "議".repeat(3000)));
+        let listed = listed(vec![event]);
+        assert_eq!(
+            listed.events[0].description,
+            Some(format!("議題\n{}…", "議".repeat(997)))
+        );
     }
 
     #[test]
