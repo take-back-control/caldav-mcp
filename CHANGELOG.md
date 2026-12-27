@@ -19,6 +19,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 - `update_event` with a new `start` and no `end` keeps the length of the event. Before, the end stayed where it was.
 - A call that lacks arguments is told all of them at once, each with its description, instead of only the first name.
+- `search_events` finds words in any order, across title, place, text and people, and ignores accents (`jurgen` finds Jürgen). Before, the exact phrase had to occur.
 - "Not found" says where to get the right address.
 - The tool list is shorter: schemas no longer repeat names and empty defaults.
 - Entries of a list no longer carry fields that are empty (`null`, `""`, `[]`), which makes long answers shorter.

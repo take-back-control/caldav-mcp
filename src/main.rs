@@ -9,6 +9,7 @@ mod auth;
 mod caldav_client;
 mod config;
 mod error_page;
+mod fold;
 mod http_log;
 mod last_used;
 mod logto_oidc;

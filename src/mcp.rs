@@ -325,7 +325,8 @@ struct SearchEventsParams {
     /// Exclusive window end. Defaults to 365 days after `start`.
     #[serde(default)]
     end: Option<String>,
-    /// Case-insensitive text matched against summary, description, location, organizer, and attendees.
+    /// Words that must all occur in summary, description, location, organizer, or attendees.
+    /// Order, case and accents do not matter.
     query: String,
 }
 

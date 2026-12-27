@@ -4,6 +4,7 @@
 //! No Basic credentials, app passwords, refresh tokens, or calendar data are
 //! stored by this service.
 
+use crate::fold::fold;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -615,7 +616,8 @@ impl CaldavClient {
         end: &str,
         query: &str,
     ) -> Result<Vec<Event>, CaldavError> {
-        let query = query.to_lowercase();
+        let query = fold(query);
+        let words: Vec<&str> = query.split_whitespace().collect();
         let events = match calendar_href {
             Some(href) => self.query_events(token, href, start, end).await?,
             None => self.query_all(token, start, end).await?,
@@ -623,7 +625,7 @@ impl CaldavClient {
         let matches: Vec<Event> = events
             .into_iter()
             .filter(|event| {
-                [
+                let values: Vec<String> = [
                     event.summary.as_deref(),
                     event.description.as_deref(),
                     event.location.as_deref(),
@@ -632,7 +634,11 @@ impl CaldavClient {
                 .into_iter()
                 .flatten()
                 .chain(event.attendees.iter().map(String::as_str))
-                .any(|value| value.to_lowercase().contains(&query))
+                .map(fold)
+                .collect();
+                words
+                    .iter()
+                    .all(|word| values.iter().any(|value| value.contains(word)))
             })
             .collect();
         ensure_within_result_cap(matches.len(), "narrow the time window or the query")?;
@@ -3424,6 +3430,27 @@ mod tests {
 
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].uid.as_deref(), Some("e7"));
+    }
+
+    #[tokio::test]
+    async fn a_search_ignores_accents_and_the_order_of_words() {
+        let server = MockServer::start().await;
+        let body = multistatus_with_events(2, |i| ["Lunch with Jürgen", "Lunch"][i].to_owned());
+        mount_events(&server, "/dav/cal/u/default/", body).await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        for (query, found) in [("jurgen lunch", 1), ("LUNCH", 2), ("lunch anna", 0)] {
+            let events = client
+                .search_events(
+                    "token",
+                    Some("/dav/cal/u/default/"),
+                    "2026-08-01",
+                    "2026-08-31",
+                    query,
+                )
+                .await
+                .unwrap();
+            assert_eq!(events.len(), found, "{query}");
+        }
     }
 
     #[tokio::test]
