@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use url::Url;
 
 use crate::oauth_redirect;
+use crate::tool_access::ToolAccess;
 
 /// Public URL of this MCP server, used as the OAuth `resource` identifier
 /// (RFC 8707) and as the `resource` field in the protected-resource metadata
@@ -108,6 +109,8 @@ pub struct Config {
     pub allowed_origins: Vec<String>,
     /// IANA zone for offset-free local times. See [`crate::timezone`].
     pub default_timezone: String,
+    /// Which tools are offered. See [`crate::tool_access`].
+    pub tool_access: ToolAccess,
 }
 
 impl Config {
@@ -143,6 +146,7 @@ impl Config {
             stalwart_audience: resource_url,
             allowed_origins,
             default_timezone: crate::timezone::FALLBACK_DEFAULT_TZ.to_owned(),
+            tool_access: ToolAccess::default(),
         })
     }
 
@@ -203,6 +207,7 @@ impl Config {
                 .ok()
                 .as_deref(),
         )?;
+        cfg.tool_access = ToolAccess::from_env()?;
         cfg.stalwart_audience = match std::env::var(ENV_STALWART_AUDIENCE)
             .ok()
             .map(|s| s.trim().to_owned())
@@ -451,5 +456,41 @@ mod tests {
         let c = cfg();
         assert_eq!(c.initialize_burst, 24);
         assert_eq!(c.initialize_refill, Duration::from_secs(60));
+    }
+
+    /// Every setting in the code is in the README table, and the other way round.
+    #[test]
+    fn the_readme_lists_every_setting() {
+        let sources = [
+            include_str!("config.rs"),
+            include_str!("main.rs"),
+            include_str!("oauth_redirect.rs"),
+            include_str!("origin_allowlist.rs"),
+            include_str!("telemetry.rs"),
+            include_str!("timezone.rs"),
+            include_str!("tool_access.rs"),
+        ];
+        let mut in_code: Vec<&str> = sources
+            .iter()
+            .flat_map(|source| source.split('"'))
+            .filter(|text| {
+                text.strip_prefix("CALDAV_MCP_").is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+                })
+            })
+            .collect();
+        in_code.sort_unstable();
+        in_code.dedup();
+        let mut in_readme: Vec<&str> = include_str!("../README.md")
+            .lines()
+            .filter_map(|line| {
+                line.strip_prefix("| `")?
+                    .split_once('`')
+                    .map(|(name, _)| name)
+            })
+            .filter(|name| name.starts_with("CALDAV_MCP_"))
+            .collect();
+        in_readme.sort_unstable();
+        assert_eq!(in_code, in_readme);
     }
 }

@@ -25,13 +25,15 @@ use crate::caldav_client::{
 };
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
 use crate::rate_limit::{Category, Limiter};
+use crate::tool_access::ToolAccess;
+use crate::views;
 
 #[derive(Clone)]
 pub struct CaldavMcpService {
     caldav: CaldavClient,
     logto: LogtoValidationClient,
     rate_limiter: Arc<Limiter>,
-    tool_router: ToolRouter<Self>,
+    tool_router: Arc<ToolRouter<Self>>,
 }
 
 impl std::fmt::Debug for CaldavMcpService {
@@ -41,17 +43,35 @@ impl std::fmt::Debug for CaldavMcpService {
 }
 
 impl CaldavMcpService {
-    pub fn new(
+    pub const fn new(
         caldav: CaldavClient,
         logto: LogtoValidationClient,
         rate_limiter: Arc<Limiter>,
+        tool_router: Arc<ToolRouter<Self>>,
     ) -> Self {
         Self {
             caldav,
             logto,
             rate_limiter,
-            tool_router: Self::caldav_router(),
+            tool_router,
         }
+    }
+
+    /// The tools the operator left on, each with its view.
+    pub fn router(access: &ToolAccess) -> anyhow::Result<ToolRouter<Self>> {
+        let mut router = Self::caldav_router();
+        for name in access.switched_off(&router.list_all())? {
+            router.remove_route(&name);
+        }
+        for route in router.map.values_mut() {
+            views::attach(&mut route.attr);
+        }
+        Ok(router)
+    }
+
+    #[cfg(test)]
+    pub fn all_tools() -> Vec<rmcp::model::Tool> {
+        Self::caldav_router().list_all()
     }
 
     fn rate_limit_check(
@@ -1013,7 +1033,12 @@ fn refuse_session_less(context: &RequestContext<RoleServer>) -> Result<(), Error
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for CaldavMcpService {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+        let mut capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .build();
+        capabilities.extensions = Some(views::extensions());
+        ServerConfig::new(capabilities).with_instructions(
             "caldav-mcp manages the authenticated user's Stalwart calendars through CalDAV. \
              Call list_calendars before event tools and use the returned same-origin hrefs. \
              Times without an explicit offset use the server default time zone, which \
@@ -1042,6 +1067,26 @@ impl ServerHandler for CaldavMcpService {
         Ok(rmcp::model::ListToolsResult::with_all_items(
             self.tool_router.list_all(),
         ))
+    }
+
+    async fn list_resources(
+        &self,
+        _: Option<rmcp::model::PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ListResourcesResult, ErrorData> {
+        refuse_session_less(&context)?;
+        Ok(rmcp::model::ListResourcesResult::with_all_items(
+            views::list(),
+        ))
+    }
+
+    async fn read_resource(
+        &self,
+        request: rmcp::model::ReadResourceRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::ReadResourceResponse, ErrorData> {
+        refuse_session_less(&context)?;
+        Ok(rmcp::model::ReadResourceResult::new(vec![views::read(&request.uri)?]).into())
     }
 
     /// Clients that probe with `server/discover` fall back to `initialize` only

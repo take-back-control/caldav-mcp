@@ -31,6 +31,10 @@ limited to 366 days. `get_event_raw` has the same 2 MiB limit. Offset-free date-
 an update uses the IANA zone stored with the event, if there is one. One-off
 events created here are stored in UTC. All-day end dates are exclusive. Updates use ETags for optimistic concurrency.
 
+Clients that support [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)
+show `list_events`, `search_events` and `free_busy` as a list or a calendar. The view is a
+static page without network access; other clients get the same result as text.
+
 More detail:
 
 - [Deployment guide](docs/deployment.md)
@@ -97,6 +101,9 @@ drops them and any login in progress.
 | `CALDAV_MCP_DCR_CLIENT_ID` | no | unset (`/register` off) | Public PKCE client returned by `/register` |
 | `CALDAV_MCP_ALLOWED_ORIGINS` | no | public origin + `http://localhost`, `http://127.0.0.1`, `http://[::1]` | Comma-separated browser `Origin` allowlist for `/mcp` (scheme required, `null` allowed, no port = any port). It only refuses other origins; see [browser clients](docs/deployment.md#browser-clients) |
 | `CALDAV_MCP_DEFAULT_TZ` | no | `UTC` | IANA zone for offset-free times and floating iCalendar times; an unknown zone stops startup |
+| `CALDAV_MCP_READ_ONLY` | no | `false` | `true` offers only the tools that change nothing |
+| `CALDAV_MCP_TOOLS` | no | all | Comma-separated tools to offer; `*` stands for any text, as in `list_*` |
+| `CALDAV_MCP_DISABLED_TOOLS` | no | none | Comma-separated tools to switch off, also with `*`. Wins over the two settings above. A name that matches no tool stops startup |
 | `CALDAV_MCP_STALWART_AUDIENCE` | no | the resource origin | Absolute resource indicator sent during OAuth and required by Stalwart |
 | `CALDAV_MCP_BIND_ADDR` | no | `0.0.0.0:3000` | Public HTTP listener |
 | `CALDAV_MCP_METRICS_BIND_ADDR` | no | `127.0.0.1:9090`, or `<POD_IP>:9090` | Prometheus listener; keep it internal |
@@ -111,6 +118,14 @@ drops them and any login in progress.
 | `RUST_LOG` | no | `caldav_mcp=info,tower_http=info,axum=info,rmcp=warn,rmcp::service=error` | Tracing filter |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | no | unset (off) | Enables OTLP trace export |
 | `CALDAV_MCP_BUILD_REVISION` | build time | `unknown` | Revision reported by `/health`; set as a build argument, not at run time |
+
+A tool that is switched off is missing from the list and refused when called.
+
+To check your settings without starting the server:
+
+```sh
+docker run --rm --env-file .env ghcr.io/take-back-control/caldav-mcp:latest --check-config
+```
 
 Production URLs must use HTTPS; cleartext HTTP is accepted only for loopback
 development URLs.

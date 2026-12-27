@@ -1,0 +1,19 @@
+:root{color-scheme:light;--bg:var(--color-background-primary,#fff);--bg2:var(--color-background-secondary,#f5f6f4);--fg:var(--color-text-primary,#1b211e);--fg2:var(--color-text-secondary,#5c6661);--line:var(--color-border-primary,#dde2de);--accent:#1f6f54;--tint:#e4f1eb;--now:#c93f28;--on-now:#fff}
+:root[data-theme=dark]{color-scheme:dark;--bg:var(--color-background-primary,#191d1b);--bg2:var(--color-background-secondary,#222825);--fg:var(--color-text-primary,#edf1ee);--fg2:var(--color-text-secondary,#a3aea8);--line:var(--color-border-primary,#38403c);--accent:#74cba9;--tint:#22392f;--now:#ff8a72;--on-now:#2a0d07}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 var(--font-sans,system-ui,-apple-system,"Segoe UI",sans-serif);-webkit-text-size-adjust:100%}
+#app{padding:14px 16px 16px;min-width:0}
+button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:pointer;text-align:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:4px}
+h1{font-size:17px;line-height:1.25;font-weight:650;margin:0;letter-spacing:-.01em;text-wrap:balance}
+.muted{color:var(--fg2)}
+.top{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;justify-content:space-between;margin-bottom:12px}
+.seg{display:inline-flex;background:var(--bg2);border-radius:8px;padding:2px}
+.seg button{padding:5px 12px;border-radius:6px;color:var(--fg2);min-height:30px}
+.seg button[aria-pressed=true]{background:var(--bg);color:var(--fg);box-shadow:0 1px 2px #0002;font-weight:550}
+.btn{border:1px solid var(--line);border-radius:8px;padding:5px 12px;min-height:32px}
+.btn:hover:not(:disabled){background:var(--bg2)}
+.btn:disabled{opacity:.4;cursor:default}
+.note{padding:28px 12px;text-align:center;color:var(--fg2);overflow-wrap:anywhere}
+.wait{height:14px;border-radius:4px;background:var(--bg2);margin:14px 0}
+@media (prefers-reduced-motion:no-preference){.wait{animation:wait 1.4s ease-in-out infinite alternate}@keyframes wait{to{opacity:.45}}}

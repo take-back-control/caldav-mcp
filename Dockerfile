@@ -22,6 +22,7 @@ RUN mkdir src && \
     rm -rf src target/release/deps/caldav_mcp* target/release/caldav-mcp*
 
 COPY src ./src
+COPY ui ./ui
 RUN cargo build --release --locked
 
 # Distroless runtime: no shell, no apt. The `cc` variant supplies glibc and

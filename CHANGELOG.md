@@ -3,6 +3,19 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 semantic versioning. Versions before 0.4.0 were not published here.
 
+## [Unreleased]
+
+### Added
+
+- Events and free/busy times appear as a list or a calendar in clients that support MCP Apps. Other clients get the same text as before.
+- `CALDAV_MCP_READ_ONLY`, `CALDAV_MCP_TOOLS` and `CALDAV_MCP_DISABLED_TOOLS` choose which tools the server offers.
+- `--check-config` checks the settings and prints which tools are on, without starting the server.
+- The server's address shows a page with instructions for connecting when opened in a browser.
+
+### Changed
+
+- A new session no longer builds the tool list again.
+
 ## [0.5.0] - 2026-12-25
 
 ### Security

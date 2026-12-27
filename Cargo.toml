@@ -36,6 +36,8 @@ thiserror = "2.0"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 # SHA-256 of access tokens for cache keys — never store the raw token as a key.
 sha2 = "0.10"
+# Content-policy hashes for the start page.
+base64 = "0.22"
 # Constant-time scheme comparison in the bearer extractor.
 subtle = "2.6"
 # Random event UID suffixes.
@@ -62,7 +64,6 @@ chrono = "0.4"
 chrono-tz = "0.10"
 
 [dev-dependencies]
-base64 = "0.22"
 tower = "0.5"
 # Mock Stalwart CalDAV + Logto JWKS endpoints in integration tests.
 wiremock = "0.6"

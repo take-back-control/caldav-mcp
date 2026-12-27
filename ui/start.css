@@ -1,0 +1,12 @@
+main{max-width:640px;margin:0 auto;padding:clamp(32px,9vh,88px) 20px 48px}
+main h1{font-size:clamp(26px,5vw,34px);letter-spacing:-.02em}
+main p{font-size:16px;line-height:1.55;margin:10px 0 0;max-width:60ch}
+.addr{display:flex;flex-wrap:wrap;gap:8px;margin:28px 0 8px;padding:8px 8px 8px 14px;border:1px solid var(--line);border-radius:12px;align-items:center;background:var(--bg2)}
+.addr code{flex:1 1 220px;min-width:0;overflow-wrap:anywhere;font:15px/1.4 var(--font-mono,ui-monospace,Menlo,monospace);user-select:all;-webkit-user-select:all}
+.addr button{background:var(--accent);color:var(--bg);border-radius:8px;padding:9px 18px;font-weight:600;min-height:40px}
+h2{font-size:15px;margin:36px 0 0}
+dl{margin:10px 0 0;border-top:1px solid var(--line)}
+dl div{display:grid;grid-template-columns:150px minmax(0,1fr);gap:4px 16px;padding:12px 0;border-bottom:1px solid var(--line)}
+dt{font-weight:600}dd{margin:0;color:var(--fg2);overflow-wrap:anywhere}dd code{font:13px/1.5 var(--font-mono,ui-monospace,Menlo,monospace);color:var(--fg)}
+footer{margin-top:28px;font-size:13px;color:var(--fg2)}a{color:var(--accent)}
+@media (max-width:480px){dl div{grid-template-columns:minmax(0,1fr)}}
