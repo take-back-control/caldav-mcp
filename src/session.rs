@@ -164,6 +164,8 @@ fn inner_manager() -> LocalSessionManager {
     // `Default::default()` to get a value, then mutate the public fields.
     let mut mgr = LocalSessionManager::default();
     mgr.session_config.keep_alive = Some(SESSION_KEEP_ALIVE);
+    // The default keeps every finished answer in memory for a minute.
+    mgr.session_config.completed_cache_ttl = std::time::Duration::ZERO;
     mgr
 }
 
