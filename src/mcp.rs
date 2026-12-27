@@ -404,10 +404,10 @@ struct UpdateEventParams {
     end: Option<String>,
     /// IANA timezone for offset-free `start` and `end`. Defaults to the zone
     /// stored with the event. Events stored in UTC, such as one-off events
-    /// created here, or with a zone name that is not IANA use the server
-    /// default. A recurring event repeats at the local time of this zone; to
-    /// move an existing series to another zone, send `start` and `end` too.
-    /// `timezone` alone changes nothing.
+    /// created here, or with an unknown zone name use the server default. A
+    /// recurring event repeats at the local time of this zone; to move an
+    /// existing series to another zone, send `start` and `end` too. `timezone`
+    /// alone changes nothing.
     #[serde(default)]
     timezone: Option<String>,
     /// Empty string clears the field; omission preserves it.
@@ -809,7 +809,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and update_occurrence changes a single one. Occurrences edited earlier keep a summary, description, location or status of their own, but cancelling the series cancels them too. The start of a series with removed, added or edited occurrences cannot be changed. Attendees may be mailed. Uses ETag concurrency control.",
+        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and update_occurrence changes a single one. Occurrences edited earlier keep a summary, description, location, length or status of their own, but cancelling the series cancels them too. The start of a series with removed, added or edited occurrences cannot be changed. Attendees may be mailed. Uses ETag concurrency control.",
         annotations(
             title = "Update event",
             read_only_hint = false,

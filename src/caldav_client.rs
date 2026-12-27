@@ -65,7 +65,10 @@ pub enum CaldavError {
     Upstream { status: u16 },
     #[error("event or calendar not found; take the href from list_events or list_calendars")]
     NotFound,
-    #[error("CalDAV write conflict (ETag or resource precondition failed)")]
+    #[error(
+        "the event has changed since it was read; read it again with get_event_raw and retry with \
+         the new etag"
+    )]
     Conflict,
     #[error(
         "the calendar server did not confirm the new event, so it may exist and invitations may \
@@ -181,7 +184,9 @@ pub struct Event {
     /// is the master resource either way — every component of a series lives
     /// in one calendar object — so there is no separate `master_href`: a
     /// second field that can never differ from `href` is a second source that
-    /// can only agree.
+    /// can only agree. Left out when false, and in lists: the server's
+    /// expansion marks every occurrence as one.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_override: bool,
     /// `EXDATE` entries on this component, verbatim. Absent from expanded
     /// instances, because RFC 4791 §9.6.5 requires the server to strip
@@ -519,8 +524,59 @@ impl CaldavClient {
                 "time window must not exceed {MAX_WINDOW_DAYS} days"
             )));
         }
-        let start_dav = format_dav_utc(start_utc);
-        let end_dav = format_dav_utc(end_utc);
+        // The server matches an all-day event as a day in UTC, so ask for the
+        // hours of the window on a UTC clock as well.
+        let zone = parse_timezone(crate::timezone::default_timezone())?;
+        let on_utc_clock = |at: DateTime<Utc>| at.with_timezone(&zone).naive_local().and_utc();
+        let from = start_utc.min(on_utc_clock(start_utc));
+        let to = end_utc.max(on_utc_clock(end_utc));
+        let mut events = match self.expand_events(token, calendar_href, from, to).await {
+            // Too much only because more was asked for than the caller wants.
+            Err(CaldavError::ResultCapExceeded(_) | CaldavError::ResponseTooLarge)
+                if (from, to) != (start_utc, end_utc) =>
+            {
+                let mut events = self
+                    .expand_events(token, calendar_href, start_utc, end_utc)
+                    .await?;
+                for (from, to) in [(from, start_utc), (end_utc, to)] {
+                    if from == to {
+                        continue;
+                    }
+                    let mut more = self.expand_events(token, calendar_href, from, to).await?;
+                    let key = |event: &Event| {
+                        let id = event.recurrence_id.clone();
+                        (event.href.clone(), id, event.start.clone())
+                    };
+                    let known: HashSet<_> = events.iter().map(key).collect();
+                    more.retain(|event| !known.contains(&key(event)));
+                    events.append(&mut more);
+                }
+                events
+            }
+            events => events?,
+        };
+        self.restore_all_day(token, calendar_href, &mut events)
+            .await?;
+        events.retain(|event| overlaps(event, start_utc, end_utc));
+        for event in &mut events {
+            // The expansion gives every occurrence a RECURRENCE-ID and UTC
+            // times, whether it was edited or not and whatever its zone.
+            event.is_override = false;
+            event.timezone.take_if(|zone| zone == "UTC");
+        }
+        Ok(events)
+    }
+
+    /// The instances the server finds between two instants, as it expands them.
+    async fn expand_events(
+        &self,
+        token: &str,
+        calendar_href: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<Event>, CaldavError> {
+        let start_dav = format_dav_utc(start);
+        let end_dav = format_dav_utc(end);
         let body = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
@@ -549,11 +605,7 @@ impl CaldavClient {
             )
             .await?;
         Self::require_success(&response)?;
-        let mut events = parse_events_xml(&response.body)?;
-        drop(response);
-        self.restore_all_day(token, calendar_href, &mut events)
-            .await?;
-        Ok(events)
+        parse_events_xml(&response.body)
     }
 
     /// Stalwart expands an all-day event to midnight UTC, which reads as 02:00
@@ -715,6 +767,8 @@ impl CaldavClient {
         match response.status {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {}
             StatusCode::PRECONDITION_FAILED => return Err(CaldavError::Conflict),
+            // RFC 4918 §9.7.1: 409 when the collection does not exist.
+            StatusCode::NOT_FOUND | StatusCode::CONFLICT => return Err(CaldavError::NotFound),
             StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => {
                 return Err(CaldavError::CreateUnconfirmed(href));
             }
@@ -1379,6 +1433,23 @@ fn starts_and_ends_at_utc_midnight(event: &Event) -> bool {
     event.start.as_ref().is_some_and(midnight) && event.end.as_ref().is_none_or(midnight)
 }
 
+/// Whether `event` lies in the window, with days read in the default zone. One
+/// that cannot be read stays.
+fn overlaps(event: &Event, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
+    let read = |value: &str| {
+        let value = parse_input_temporal(value, "UTC").ok()?;
+        temporal_to_utc(&value, crate::timezone::default_timezone()).ok()
+    };
+    let Some(from) = event.start.as_deref().and_then(read) else {
+        return true;
+    };
+    let ends_later = || {
+        let Some(to) = &event.end else { return false };
+        read(to).is_none_or(|to| to > start)
+    };
+    from < end && (from >= start || ends_later())
+}
+
 /// Turns an instance at midnight UTC back into a day if `stored`, the
 /// components of its object, says so.
 fn make_all_day(event: &mut Event, stored: &[Event]) {
@@ -1556,7 +1627,7 @@ fn series_occurrence(lines: &[String], recurrence_id: &str) -> Result<Recurrence
     // `list_events` returns UTC values, while the stored series and its
     // overrides use local ones.
     let local = zone
-        .and_then(|zone| zone.parse::<Tz>().ok())
+        .and_then(crate::timezone::named_zone)
         .zip(recurrence_id.strip_suffix('Z'))
         .and_then(|(zone, utc)| {
             let utc = NaiveDateTime::parse_from_str(utc, "%Y%m%dT%H%M%S").ok()?;
@@ -1611,7 +1682,9 @@ fn find_occurrence(lines: &[String], recurrence_id: &str) -> Result<Occurrence, 
     };
     let unreadable = || {
         CaldavError::InvalidInput(
-            "cannot read the start of this series; its time zone may be unknown".to_owned(),
+            "cannot read the start of this series; its time zone may be unknown. Give the series a \
+             known one first: update_event with its `start`, `end` and `timezone`"
+                .to_owned(),
         )
     };
     let start = instant(&line).ok_or_else(unreadable)?;
@@ -1749,7 +1822,7 @@ fn patch_occurrence(
         .map_or_else(
             || Some(crate::timezone::default_timezone().to_owned()),
             // With a name this server does not know, the occurrence's own zone counts.
-            |zone| zone.parse::<Tz>().is_ok().then(|| zone.to_owned()),
+            |zone| crate::timezone::named_zone(zone).map(|zone| zone.name().to_owned()),
         );
     let patch = EventPatch {
         timezone: patch.timezone.clone().or(zone),
@@ -2059,8 +2132,7 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
         lines.push(format!("ATTENDEE:mailto:{}", escape_ical(attendee)));
     }
     if let Some(rule) = &event.recurrence_rule {
-        validate_recurrence_rule(rule)?;
-        lines.push(format!("RRULE:{}", rule.trim()));
+        lines.push(recurrence_property(rule, Some(&start), &event.timezone)?);
     }
     lines.push("END:VEVENT".to_owned());
     lines.push("END:VCALENDAR".to_owned());
@@ -2080,7 +2152,7 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
     };
     let stored_zone = stored("DTSTART")
         .and_then(|(head, _)| parameter_value(head, "TZID"))
-        .filter(|zone| zone.parse::<Tz>().is_ok());
+        .filter(|zone| crate::timezone::named_zone(zone).is_some());
     let timezone = patch
         .timezone
         .as_deref()
@@ -2133,6 +2205,22 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
             "SUMMARY",
             vec![format!("SUMMARY:{}", escape_ical(summary))],
         );
+    }
+    let unreadable = |name: &str| {
+        stored(name).is_some_and(|(head, value)| parse_ical_temporal(head, value).is_none())
+    };
+    if match (&patch.start, &patch.end) {
+        (Some(_), None) => {
+            stored("DTEND").is_some() && (unreadable("DTSTART") || unreadable("DTEND"))
+        }
+        (None, Some(_)) => unreadable("DTSTART"),
+        _ => false,
+    } {
+        return Err(CaldavError::InvalidInput(
+            "cannot read the stored start or end of this event; its time zone may be unknown. \
+             To change it, send `start`, `end` and `timezone` together"
+                .to_owned(),
+        ));
     }
     for (name, input) in [("DTSTART", &patch.start), ("DTEND", &patch.end)] {
         let temporal = match input {
@@ -2250,8 +2338,15 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
                 remove_overrides(&mut lines, |_| true);
             }
         } else {
-            validate_recurrence_rule(rule)?;
-            replace_event_property(&mut lines, "RRULE", vec![format!("RRULE:{}", rule.trim())]);
+            let own = properties(&direct_event_properties(&event_lines(&lines)), "DTSTART");
+            let own = own.first().and_then(|line| split_property(line));
+            let start = own.and_then(|(head, value)| parse_ical_temporal(head, value));
+            let zone = own
+                .and_then(|(head, _)| parameter_value(head, "TZID"))
+                .filter(|zone| crate::timezone::named_zone(zone).is_some())
+                .unwrap_or(timezone);
+            let rule = recurrence_property(rule, start.as_ref(), zone)?;
+            replace_event_property(&mut lines, "RRULE", vec![rule]);
         }
     }
     // An object without a master holds unrelated single occurrences.
@@ -2465,6 +2560,23 @@ fn patch_overrides(lines: &mut Vec<String>, before: &[String], patch: &EventPatc
                 changed = true;
             }
         }
+        // An occurrence that still has the old length gets the new one.
+        let edited = event_from_lines(&own, String::new());
+        let read = |value: &str| parse_input_temporal(value, "UTC").ok();
+        if patch.end.is_some()
+            && let Some(from) = edited.start.as_deref().and_then(read)
+            && let Some(old) = moved_end(before, &from)
+            && let Some(new) = moved_end(&after, &from)
+            && old != new
+            && edited.end.as_deref().and_then(read) == Some(old)
+            && let Some(like) = recurrence_dates(&own, "DTSTART").first()
+            && let Ok(end) = date_like(like, &new)
+        {
+            let end = occurrence_property("DTEND", &end);
+            replace_property_at(lines, start, "DTEND", vec![end]);
+            replace_property_at(lines, start, "DURATION", Vec::new());
+            changed = true;
+        }
         if patch.attendees.is_some() {
             let listed = |list: &[String], line: &String| {
                 list.iter().any(|other| address(other) == address(line))
@@ -2536,8 +2648,8 @@ fn parameter_value<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// `None` when the value is malformed or the local time cannot be converted, for
-/// example because the `TZID` is a Windows zone name as written by Exchange. One
-/// such event must not hide the others.
+/// example because the `TZID` is a name of the sender's own. One such event must
+/// not hide the others.
 fn parse_ical_temporal(head: &str, value: &str) -> Option<Temporal> {
     if parameter_value(head, "VALUE").is_some_and(|value| value.eq_ignore_ascii_case("DATE"))
         || (value.len() == 8 && !value.contains('T'))
@@ -2659,16 +2771,23 @@ fn local_to_utc(value: NaiveDateTime, timezone: &str) -> Result<DateTime<Utc>, C
         })
 }
 
+/// For a zone the caller gives. It is written without a `VTIMEZONE`, so a
+/// Windows name will not do.
 fn validate_timezone(timezone: &str) -> Result<(), CaldavError> {
-    parse_timezone(timezone).map(|_| ())
+    match timezone.parse::<Tz>() {
+        Ok(_) => Ok(()),
+        Err(_) => Err(unknown_timezone(timezone)),
+    }
 }
 
 fn parse_timezone(timezone: &str) -> Result<Tz, CaldavError> {
-    timezone.parse().map_err(|_| {
-        CaldavError::InvalidInput(format!(
-            "unknown timezone {timezone:?}; use an IANA name such as Europe/Berlin"
-        ))
-    })
+    crate::timezone::named_zone(timezone).ok_or_else(|| unknown_timezone(timezone))
+}
+
+fn unknown_timezone(timezone: &str) -> CaldavError {
+    CaldavError::InvalidInput(format!(
+        "unknown timezone {timezone:?}; use an IANA name such as Europe/Berlin"
+    ))
 }
 
 /// A series must be written in its own zone: repeated in UTC, it moves by an
@@ -2807,14 +2926,87 @@ fn validate_optional_length(
     Ok(())
 }
 
-fn validate_recurrence_rule(value: &str) -> Result<(), CaldavError> {
-    let value = value.trim();
-    if value.contains(['\r', '\n']) || !value.starts_with("FREQ=") {
-        return Err(CaldavError::InvalidInput(
-            "recurrence_rule must be a single RFC 5545 RRULE beginning with FREQ=".to_owned(),
-        ));
+/// The `RRULE` line for `rule` in an event that begins at `start` in `zone`.
+///
+/// Stalwart stores a rule it cannot read, and the event then never repeats. It
+/// takes a plain date in `UNTIL` as midnight, before a meeting on that day.
+fn recurrence_property(
+    rule: &str,
+    start: Option<&Temporal>,
+    zone: &str,
+) -> Result<String, CaldavError> {
+    let rule = rule.trim();
+    if rule.contains(['\r', '\n']) || !rule.starts_with("FREQ=") {
+        return Err(invalid_rule(rule));
     }
-    Ok(())
+    let mut parts = Vec::new();
+    for part in rule.split(';') {
+        if !(part.trim().is_empty() || is_rule_part(part.trim())) {
+            return Err(invalid_rule(part));
+        }
+        let day = part
+            .trim()
+            .split_once('=')
+            .filter(|(name, _)| name.eq_ignore_ascii_case("UNTIL"))
+            .filter(|_| !matches!(start, Some(Temporal::Date(_))))
+            .and_then(|(_, day)| NaiveDate::parse_from_str(day, "%Y%m%d").ok()?.succ_opt());
+        parts.push(match day {
+            Some(next) => {
+                let last = temporal_to_utc(&Temporal::Date(next), zone)? - TimeDelta::seconds(1);
+                format!("UNTIL={}", format_dav_utc(last))
+            }
+            None => part.to_owned(),
+        });
+    }
+    Ok(format!("RRULE:{}", parts.join(";")))
+}
+
+fn invalid_rule(part: &str) -> CaldavError {
+    CaldavError::InvalidInput(format!(
+        "{part:?} is not valid in recurrence_rule, an RFC 5545 RRULE beginning with FREQ=. \
+         Examples: FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE (every two weeks), FREQ=MONTHLY;COUNT=6, \
+         FREQ=DAILY;UNTIL=20270608"
+    ))
+}
+
+/// Whether `part` is a `NAME=value` of an RFC 5545 `RRULE`.
+fn is_rule_part(part: &str) -> bool {
+    let part = part.to_ascii_uppercase();
+    let Some((name, value)) = part.split_once('=') else {
+        return false;
+    };
+    let weekday = |day: &str| matches!(day, "MO" | "TU" | "WE" | "TH" | "FR" | "SA" | "SU");
+    let up_to = |limit: u16| {
+        value.split(',').all(|number| {
+            let number = number.parse::<i16>();
+            number.is_ok_and(|number| number.unsigned_abs() <= limit)
+        })
+    };
+    match name {
+        "FREQ" => matches!(
+            value,
+            "SECONDLY" | "MINUTELY" | "HOURLY" | "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY"
+        ),
+        "UNTIL" => is_ical_start(value),
+        "COUNT" | "INTERVAL" => value.parse::<u32>().is_ok_and(|number| number > 0),
+        "WKST" => weekday(value),
+        "BYDAY" => value.split(',').all(|day| {
+            day.len()
+                .checked_sub(2)
+                .and_then(|at| day.split_at_checked(at))
+                .is_some_and(|(number, day)| {
+                    weekday(day) && (number.is_empty() || number.parse::<i8>().is_ok())
+                })
+        }),
+        "BYSECOND" => up_to(60),
+        "BYMINUTE" => up_to(59),
+        "BYHOUR" => up_to(23),
+        "BYMONTHDAY" => up_to(31),
+        "BYYEARDAY" | "BYSETPOS" => up_to(366),
+        "BYWEEKNO" => up_to(53),
+        "BYMONTH" => up_to(12),
+        _ => false,
+    }
 }
 
 fn normalize_etag(value: &str) -> String {
@@ -3245,7 +3437,7 @@ mod tests {
         server.verify().await;
     }
 
-    /// Exchange invitations name Windows zones and may quote them.
+    /// Exchange invitations may name zones of their own and quote them.
     #[tokio::test]
     async fn an_unknown_tzid_does_not_block_read_update_or_delete() {
         let server = MockServer::start().await;
@@ -3253,7 +3445,7 @@ mod tests {
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:one\r\nSUMMARY:Old\r\n",
             "ORGANIZER;SENT-BY=\"mailto:pa@example.test\":mailto:boss@example.test\r\n",
             "DTSTART;TZID=\"(UTC+01:00) Berlin; Rome\":20260908T090000\r\n",
-            "DTEND;TZID=W. Europe Standard Time:20260908T100000\r\n",
+            "DTEND;TZID=Customized Time Zone:20260908T100000\r\n",
             "END:VEVENT\r\nEND:VCALENDAR\r\n"
         );
         Mock::given(method("GET"))
@@ -4155,7 +4347,7 @@ mod tests {
 
     #[test]
     fn a_utc_exclusion_of_an_unknown_zone_has_no_tzid() {
-        let ics = WEEKLY_SERIES.replace("Asia/Shanghai", "China Standard Time");
+        let ics = WEEKLY_SERIES.replace("Asia/Shanghai", "Customized Time Zone");
         let exclusion = exclude_occurrence(&ics, "20260815T010000Z", false).unwrap();
         assert!(
             exclusion
@@ -5117,5 +5309,368 @@ mod tests {
         let calendars = parse_calendars_xml(&xml).unwrap();
         let hrefs: Vec<_> = calendars.iter().map(|c| c.href.as_str()).collect();
         assert_eq!(hrefs, ["/both/", "/unnamed/"]);
+    }
+
+    /// Answers like Stalwart: all-day events match as UTC days, are expanded to
+    /// midnight UTC, and only the stored object says that they are days.
+    /// `limit` is the longest window in hours that is not cut short.
+    async fn mount_days(server: &MockServer, limit: i64) {
+        let events = [
+            ("holiday", "20270907", "20270908", true),
+            ("trip", "20270910", "20270914", true),
+            ("early", "20270907T160000Z", "20270907T170000Z", false),
+            ("late", "20270909T030000Z", "20270909T040000Z", false),
+        ];
+        let answer = |inner: String| {
+            ResponseTemplate::new(207).set_body_string(format!(
+                "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{inner}</d:multistatus>"
+            ))
+        };
+        let object = |name: &str, lines: String| {
+            format!(
+                "<d:response><d:href>/dav/cal/u/{name}.ics</d:href><d:propstat><d:prop>\
+                 <c:calendar-data>BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:{name}\n{lines}\n\
+                 END:VEVENT\nEND:VCALENDAR\n</c:calendar-data></d:prop></d:propstat></d:response>"
+            )
+        };
+        let stored: String = events
+            .iter()
+            .map(|(name, start, _, day)| {
+                let kind = if *day { ";VALUE=DATE" } else { "" };
+                object(name, format!("DTSTART{kind}:{start}"))
+            })
+            .collect();
+        Mock::given(method("REPORT"))
+            .and(body_string_contains("calendar-multiget"))
+            .respond_with(answer(stored))
+            .mount(server)
+            .await;
+        Mock::given(method("PROPFIND"))
+            .respond_with(answer(String::new()))
+            .mount(server)
+            .await;
+        Mock::given(method("REPORT"))
+            .and(body_string_contains("calendar-query"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body = String::from_utf8_lossy(&request.body).into_owned();
+                let start = body.split("start=\"").nth(2).unwrap()[..16].to_owned();
+                let end = body.split("end=\"").nth(2).unwrap()[..16].to_owned();
+                let read =
+                    |value: &str| NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%SZ").unwrap();
+                if (read(&end) - read(&start)).num_hours() > limit {
+                    return answer(
+                        "<d:response><d:status>HTTP/1.1 507 Insufficient Storage</d:status>\
+                         </d:response>"
+                            .to_owned(),
+                    );
+                }
+                let midnight =
+                    |value: &str, day: bool| value.to_owned() + if day { "T000000Z" } else { "" };
+                let found = events
+                    .iter()
+                    .map(|(name, from, to, day)| (name, midnight(from, *day), midnight(to, *day)))
+                    .filter(|(_, from, to)| *from < end && *to > start)
+                    .map(|(name, from, to)| object(name, format!("DTSTART:{from}\nDTEND:{to}")))
+                    .collect();
+                answer(found)
+            })
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_day_is_found_on_its_own_date_in_every_zone() {
+        let windows = [
+            ("2027-09-06", "2027-09-07"),
+            ("2027-09-07", "2027-09-08"),
+            ("2027-09-07T00:00:00", "2027-09-07T03:00:00"),
+            ("2027-09-07T21:00:00", "2027-09-07T23:00:00"),
+            ("2027-09-08", "2027-09-09"),
+            ("2027-09-13", "2027-09-14"),
+            ("2027-09-14", "2027-09-15"),
+        ];
+        let day = ["holiday"].as_slice();
+        for (zone, timed) in [
+            // 8 September 00:00 and 9 September 11:00 in Singapore, 7 September
+            // 12:00 and 8 September 23:00 in New York.
+            ("Asia/Singapore", [day, &["early"]]),
+            ("America/New_York", [&["holiday", "early"], &["late"]]),
+            ("UTC", [&["holiday", "early"], &[]]),
+        ] {
+            crate::timezone::TEST_TZ.set(Some(zone));
+            // Enough for the window as asked, too little for a longer one.
+            for limit in [48, 24] {
+                let server = MockServer::start().await;
+                mount_days(&server, limit).await;
+                let client = CaldavClient::new(&server.uri(), None).unwrap();
+                let calendar = "/dav/cal/u/";
+                let expected = [[].as_slice(), timed[0], day, day, timed[1], &["trip"], &[]];
+                for ((start, end), expected) in windows.into_iter().zip(expected) {
+                    let names = |events: Vec<Event>| -> Vec<String> {
+                        events
+                            .into_iter()
+                            .filter_map(|event| event.summary)
+                            .collect()
+                    };
+                    let case = format!("{zone} {start} {end} {limit}");
+                    let listed = client.list_events("t", Some(calendar), start, end).await;
+                    assert_eq!(names(listed.unwrap()), expected, "{case}");
+                    let found = client
+                        .search_events("t", Some(calendar), start, end, "")
+                        .await;
+                    assert_eq!(names(found.unwrap()), expected, "{case}");
+                    let busy = client
+                        .free_busy("t", &[calendar.to_owned()], start, end)
+                        .await
+                        .unwrap();
+                    let busy: Vec<_> = busy.into_iter().filter_map(|busy| busy.summary).collect();
+                    assert_eq!(busy, expected, "{case}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_list_does_not_call_every_occurrence_edited_or_utc() {
+        let server = MockServer::start().await;
+        let body = multistatus_with_events(1, |_| "Standup".to_owned())
+            .replace("SUMMARY:", "RECURRENCE-ID:20260801T000000Z\r\nSUMMARY:");
+        mount_events(&server, "/dav/cal/u/default/", body).await;
+        let events = CaldavClient::new(&server.uri(), None)
+            .unwrap()
+            .list_events("t", Some("/dav/cal/u/default/"), "2026-08-01", "2026-08-02")
+            .await
+            .unwrap();
+        let json = serde_json::to_string(&events).unwrap();
+        assert!(
+            json.contains("\"recurrence_id_value\":\"20260801T000000Z\""),
+            "{json}"
+        );
+        assert!(
+            !json.contains("is_override") && !json.contains("timezone"),
+            "{json}"
+        );
+    }
+
+    #[test]
+    fn a_series_with_a_windows_zone_can_be_edited() {
+        let mut lines = unfold_ical_lines(WEEKLY_SERIES);
+        remove_overrides(&mut lines, |_| true);
+        let ics = lines
+            .join("\r\n")
+            .replace("Asia/Shanghai", "W. Europe Standard Time");
+        for (timezone, written) in [
+            (None, "W. Europe Standard Time"),
+            (Some("Europe/Berlin".to_owned()), "Europe/Berlin"),
+        ] {
+            let patch = EventPatch {
+                start: Some("2026-08-01T12:00:00".to_owned()),
+                timezone,
+                ..EventPatch::default()
+            };
+            let changed = patch_ics(&ics, &patch).unwrap();
+            for line in [
+                "DTSTART;TZID=ZONE:20260801T120000",
+                "DTEND;TZID=ZONE:20260801T123000",
+            ] {
+                assert!(
+                    changed.contains(&line.replace("ZONE", written)),
+                    "{changed}"
+                );
+            }
+        }
+
+        let title = EventPatch {
+            summary: Some("Retro".to_owned()),
+            ..EventPatch::default()
+        };
+        for id in ["20260815T090000", "20260815T070000Z"] {
+            let changed = changed_occurrence(&ics, id, &title);
+            let events = parse_ical_events(&changed, "");
+            assert_eq!(events[1].start.as_deref(), Some("2026-08-15T07:00:00Z"));
+            assert_eq!(events[1].end.as_deref(), Some("2026-08-15T07:30:00Z"));
+            assert_eq!(events[1].summary.as_deref(), Some("Retro"));
+        }
+        let moved = EventPatch {
+            start: Some("2026-08-16T10:00:00".to_owned()),
+            ..EventPatch::default()
+        };
+        let changed = changed_occurrence(&ics, "20260815T090000", &moved);
+        let events = parse_ical_events(&changed, "");
+        assert_eq!(events[1].start.as_deref(), Some("2026-08-16T08:00:00Z"));
+        assert_eq!(events[1].end.as_deref(), Some("2026-08-16T08:30:00Z"));
+    }
+
+    #[test]
+    fn an_unknown_zone_name_says_what_to_send() {
+        let ics = WEEKLY_SERIES.replace("Asia/Shanghai", "Customized Time Zone");
+        let half_known = ics.replace(
+            "DTEND;TZID=Customized Time Zone",
+            "DTEND;TZID=Europe/Berlin",
+        );
+        let at = |hour: u8| Some(format!("2026-08-01T{hour:02}:00:00"));
+        for (ics, start, end) in [
+            (&ics, at(12), None),
+            (&ics, None, at(12)),
+            (&half_known, at(1), None),
+        ] {
+            let patch = EventPatch {
+                start,
+                end,
+                ..EventPatch::default()
+            };
+            let error = patch_ics(ics, &patch).unwrap_err().to_string();
+            assert!(
+                error.contains("send `start`, `end` and `timezone`"),
+                "{error}"
+            );
+        }
+        let lines = unfold_ical_lines(&ics);
+        let error = find_occurrence(&lines, "20260815T090000").err().unwrap();
+        assert!(error.to_string().contains("update_event"), "{error}");
+    }
+
+    #[test]
+    fn a_new_length_reaches_occurrences_that_had_the_old_one() {
+        // The second override gets a length of its own.
+        let stored = series_with_two_overrides()
+            .replace("DTEND;TZID=Asia/Shanghai:20260815T103000", "DURATION:PT2H");
+        let patch = EventPatch {
+            end: Some("2026-08-01T10:30:00".to_owned()),
+            ..EventPatch::default()
+        };
+        let events = parse_ical_events(&patch_ics(&stored, &patch).unwrap(), "");
+        let ends: Vec<_> = events.iter().map(|event| event.end.as_deref()).collect();
+        assert_eq!(
+            ends,
+            [
+                Some("2026-08-01T02:30:00Z"),
+                Some("2026-08-08T07:30:00Z"),
+                Some("2026-08-15T04:00:00Z"),
+            ]
+        );
+
+        let days = concat!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\nDTSTART;VALUE=DATE:20260801\r\n",
+            "DTEND;VALUE=DATE:20260802\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID;VALUE=DATE:20260808\r\n",
+            "DTSTART;VALUE=DATE:20260809\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let patch = EventPatch {
+            end: Some("2026-08-04".to_owned()),
+            ..EventPatch::default()
+        };
+        let ics = patch_ics(days, &patch).unwrap();
+        assert!(ics.contains("DTEND;VALUE=DATE:20260812\r\n"), "{ics}");
+    }
+
+    #[test]
+    fn a_recurrence_rule_is_checked_before_it_is_stored() {
+        for rule in [
+            "FREQ=FORTNIGHTLY",
+            "FREQ=",
+            "FREQ=WEEKLY;EVERY=2",
+            "FREQ=WEEKLY;INTERVAL=two",
+            "FREQ=WEEKLY;COUNT=0",
+            "FREQ=WEEKLY;BYDAY=MONDAY",
+            "FREQ=WEEKLY;UNTIL=2027-06-08",
+            "FREQ=MONTHLY;BYMONTHDAY=99",
+            "FREQ=WEEKLY;COUNT",
+            "COUNT=3",
+        ] {
+            let mut event = invited_event(None);
+            event.attendees.clear();
+            event.recurrence_rule = Some(rule.to_owned());
+            let patch = EventPatch {
+                recurrence_rule: Some(rule.to_owned()),
+                ..EventPatch::default()
+            };
+            for result in [
+                build_new_ics("uid", &event),
+                patch_ics(WEEKLY_SERIES, &patch),
+            ] {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("FREQ=WEEKLY;INTERVAL=2"), "{rule}: {error}");
+            }
+        }
+        for rule in [
+            "FREQ=weekly;COUNT=3;",
+            "FREQ=WEEKLY; WKST=SU;BYDAY=MO,WE",
+            "FREQ=MONTHLY;BYDAY=-1FR,+2TU;BYSETPOS=-1",
+            "FREQ=YEARLY;BYMONTH=1,12;BYMONTHDAY=-1;UNTIL=20270608T100000",
+            "FREQ=DAILY;BYHOUR=0,23;BYMINUTE=0;BYSECOND=0;UNTIL=20270608T100000Z",
+        ] {
+            let patch = EventPatch {
+                recurrence_rule: Some(rule.to_owned()),
+                ..EventPatch::default()
+            };
+            let ics = patch_ics(WEEKLY_SERIES, &patch).unwrap();
+            assert!(ics.contains(&format!("RRULE:{rule}\r\n")), "{ics}");
+        }
+    }
+
+    /// Stalwart reads a plain date as its midnight, which drops a meeting later
+    /// that day.
+    #[test]
+    fn a_series_lasts_to_the_end_of_its_last_day() {
+        let mut event = invited_event(None);
+        event.attendees.clear();
+        event.recurrence_rule = Some("FREQ=WEEKLY;UNTIL=20270608".to_owned());
+        for (zone, until) in [
+            ("Asia/Singapore", "20270608T155959Z"),
+            ("America/New_York", "20270609T035959Z"),
+        ] {
+            event.timezone = zone.to_owned();
+            event.start = "2027-05-25T20:00:00".to_owned();
+            event.end = "2027-05-25T21:00:00".to_owned();
+            let ics = build_new_ics("uid", &event).unwrap();
+            assert!(
+                ics.contains(&format!("RRULE:FREQ=WEEKLY;UNTIL={until}\r\n")),
+                "{ics}"
+            );
+        }
+        let patch = EventPatch {
+            recurrence_rule: Some("FREQ=WEEKLY;until=20270608;INTERVAL=2".to_owned()),
+            // Alone it changes nothing: the series stays in Shanghai.
+            timezone: Some("America/New_York".to_owned()),
+            ..EventPatch::default()
+        };
+        let ics = patch_ics(WEEKLY_SERIES, &patch).unwrap();
+        assert!(
+            ics.contains("RRULE:FREQ=WEEKLY;UNTIL=20270608T155959Z;INTERVAL=2\r\n"),
+            "{ics}"
+        );
+
+        event.start = "2027-05-25".to_owned();
+        event.end = "2027-05-26".to_owned();
+        let ics = build_new_ics("uid", &event).unwrap();
+        assert!(
+            ics.contains("RRULE:FREQ=WEEKLY;UNTIL=20270608\r\n"),
+            "{ics}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_write_says_what_to_do_next() {
+        let mut event = invited_event(None);
+        event.attendees.clear();
+        for status in [404, 409] {
+            let server = MockServer::start().await;
+            Mock::given(method("PUT"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let client = CaldavClient::new(&server.uri(), None).unwrap();
+            let error = client
+                .create_event("t", "/dav/cal/u/gone/", &event)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("list_calendars"), "{error}");
+        }
+        let conflict = CaldavError::Conflict.to_string();
+        assert!(
+            conflict.contains("get_event_raw") && conflict.contains("etag"),
+            "{conflict}"
+        );
     }
 }

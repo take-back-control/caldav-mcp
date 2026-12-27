@@ -18,7 +18,7 @@ for services you run or own.
 | `list_calendars` | read | List every VEVENT-capable calendar belonging to the authenticated user. |
 | `list_events` | read | List events in a time window (default: the next seven days), in one calendar or in all. |
 | `search_events` | read | Search event text in one calendar or in all. |
-| `update_event` | write · destructive · reaches others | Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series; occurrences edited earlier keep a title, text, place or status of their own, but cancelling cancels them too. |
+| `update_event` | write · destructive · reaches others | Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series; occurrences edited earlier keep a title, text, place, length or status of their own, but cancelling cancels them too. |
 | `update_occurrence` | write · destructive · reaches others | Change one occurrence of a recurring series and leave the others as they are. Refuses a start the series does not have, and by default an event with attendees; `send_scheduling_messages: true` proceeds and mails them. |
 | `whoami` | read | Verify the authenticated Logto identity against Stalwart CalDAV and return the principal and calendar-home hrefs. |
 
@@ -29,7 +29,7 @@ Clients use them to decide what to confirm with you first.
 `list_events`, `search_events` and `free_busy` refuse a result of more than
 5000 event instances or 2 MiB, or one the server cut short, and windows are
 limited to 366 days. `get_event_raw` has the same 2 MiB limit. Offset-free date-times use `CALDAV_MCP_DEFAULT_TZ` (`UTC` by default);
-an update uses the IANA zone stored with the event, if there is one. One-off
+an update uses the zone stored with the event, if there is one (an IANA name or a Windows name from Outlook). One-off
 events created here are stored in UTC. All-day end dates are exclusive. Updates use ETags for optimistic concurrency.
 
 Clients that support [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)
