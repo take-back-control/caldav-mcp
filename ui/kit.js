@@ -59,7 +59,8 @@ function resultData(answer) {
 }
 const callTool = (name, args) => bridge.request("tools/call", { name, arguments: args }).then(resultData);
 const openLink = (url) => bridge.request("ui/open-link", { url: url.href }).catch(() => {});
-function start({ name, input, result, redraw }) {
+/** `result` gets the data and the whole answer; `refused` may show an error answer itself. */
+function start({ name, input, result, refused, redraw }) {
   document.documentElement.dataset.theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
   show(h("div", { role: "status", "aria-label": "Loading" }, [60, 90, 75].map((w) => h("div", { class: "wait", style: { width: w + "%" } }))));
   const fail = (text) => show(h("p", { class: "note", role: "alert" }, text));
@@ -76,9 +77,10 @@ function start({ name, input, result, redraw }) {
     const params = m.params || {};
     if (m.method === "ui/notifications/tool-input") input?.(params.arguments || {});
     else if (m.method === "ui/notifications/tool-result") {
+      if (params.isError && refused?.(params)) return;
       let data;
       try { data = resultData(params); } catch (error) { return fail(error.message); }
-      result(data);
+      result(data, params);
     } else if (m.method === "ui/notifications/tool-cancelled") fail("This request was cancelled.");
     else if (m.method === "ui/notifications/host-context-changed") { useContext(params); redraw?.(); }
     else if (m.id !== undefined) bridge.reply(m.id);

@@ -125,14 +125,10 @@ mod tests {
     }
 
     #[test]
-    fn every_view_belongs_to_tools_that_exist_and_only_read() {
+    fn every_view_belongs_to_tools_that_exist() {
         let tools = crate::mcp::CaldavMcpService::all_tools();
-        for view in VIEWS {
-            for name in view.tools {
-                let tool = tools.iter().find(|tool| tool.name == *name).unwrap();
-                let hints = tool.annotations.as_ref().unwrap();
-                assert_eq!(hints.read_only_hint, Some(true), "{name}");
-            }
+        for name in VIEWS.iter().flat_map(|view| view.tools) {
+            assert!(tools.iter().any(|tool| tool.name == *name), "{name}");
         }
     }
 

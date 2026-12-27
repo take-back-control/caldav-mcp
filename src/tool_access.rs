@@ -145,8 +145,17 @@ mod tests {
 
     #[test]
     fn lists_take_names_and_patterns_and_off_wins() {
-        let on = offered(None, Some("get_*, list_*"), Some("get_*")).unwrap();
-        assert!(!on.is_empty() && on.iter().all(|name| name.starts_with("list_")));
+        let tools = CaldavMcpService::all_tools();
+        let first = tools[0].name.to_string();
+        let pattern = format!("{}*", &first[..first.len() - 1]);
+        assert!(
+            offered(None, Some(&pattern), None)
+                .unwrap()
+                .contains(&first)
+        );
+        let on = offered(None, None, Some(&pattern)).unwrap();
+        assert!(!on.contains(&first) && on.len() < tools.len());
+        assert!(offered(None, Some(&first), Some(&first)).is_err());
     }
 
     #[test]
