@@ -7,6 +7,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Added
 
+- `update_occurrence` changes one occurrence of a repeating event, for example moves a single meeting, and leaves the others as they are.
 - Events and free/busy times appear as a list or a calendar in clients that support MCP Apps. Other clients get the same text as before.
 - `CALDAV_MCP_READ_ONLY`, `CALDAV_MCP_TOOLS` and `CALDAV_MCP_DISABLED_TOOLS` choose which tools the server offers.
 - `--check-config` checks the settings and prints which tools are on, without starting the server.
@@ -16,6 +17,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Changed
 
+- `update_event` with a new `start` and no `end` keeps the length of the event. Before, the end stayed where it was.
 - A call that lacks arguments is told all of them at once, each with its description, instead of only the first name.
 - "Not found" says where to get the right address.
 - The tool list is shorter: schemas no longer repeat names and empty defaults.
@@ -23,6 +25,10 @@ semantic versioning. Versions before 0.4.0 were not published here.
 - MCP library rmcp 3.17. A session no longer ends while a request is running, and a malformed request is answered with 400.
 - `list_events` and `search_events` shorten a description over 1,000 characters and say so in `description_shortened`. `get_event_raw` has the full text.
 - A new session no longer builds the tool list again.
+
+### Fixed
+
+- All-day events are listed as days. Before, `list_events`, `search_events` and `free_busy` gave them as midnight UTC, because Stalwart does, so they appeared as 02:00 to 02:00 in Berlin.
 
 ## [0.5.0] - 2026-12-25
 

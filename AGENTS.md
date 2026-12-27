@@ -65,9 +65,13 @@ cargo deny check
   also reach the overrides, or a cancelled series stays busy.
 - One unreadable event must not fail the whole window. Return its stored text.
 - Midnight does not exist on every day in every zone.
+- Stalwart expands an all-day event to midnight UTC and drops `VALUE=DATE`. Only
+  the stored object tells a day from a time; `restore_all_day` asks for it.
 - Return `RECURRENCE-ID`, its `TZID` and its `RANGE` as stored:
-  `delete_occurrence` needs the exact value, and `THISANDFUTURE` changes its
-  meaning.
+  `update_occurrence` and `delete_occurrence` need the exact value, and
+  `THISANDFUTURE` changes its meaning.
+- An override for a start the series does not have appears as an extra event.
+  Ask the server's expansion before writing one.
 - `ATTENDEE` without `ORGANIZER` notifies nobody while every response looks
   right. Create refuses it, and update refuses to add attendees to an event
   without an organizer. Test the stored object, not the response. Do not write

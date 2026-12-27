@@ -352,6 +352,7 @@ fn listed(mut events: Vec<Event>) -> EventsResult {
 struct CreateEventParams {
     /// Calendar href returned by `list_calendars`.
     calendar_href: String,
+    /// Title of the event.
     summary: String,
     /// RFC 3339, local YYYY-MM-DDTHH:MM:SS, or YYYY-MM-DD for an all-day event.
     start: String,
@@ -362,8 +363,10 @@ struct CreateEventParams {
     /// recurring event repeats at the local time of this zone.
     #[serde(default = "default_timezone")]
     timezone: String,
+    /// Notes for the event, as plain text.
     #[serde(default)]
     description: Option<String>,
+    /// A place or a meeting link.
     #[serde(default)]
     location: Option<String>,
     /// Email addresses. They are invited by mail.
@@ -381,10 +384,14 @@ struct UpdateEventParams {
     /// `ETag` returned by `list_events`. If omitted, caldav-mcp fetches the current `ETag` first.
     #[serde(default)]
     etag: Option<String>,
+    /// New title; omission preserves it.
     #[serde(default)]
     summary: Option<String>,
+    /// New start, in the forms `create_event` takes; omission preserves it.
     #[serde(default)]
     start: Option<String>,
+    /// New exclusive end, in the same form as `start`. Omission preserves it, or
+    /// the length of the event when `start` is given.
     #[serde(default)]
     end: Option<String>,
     /// IANA timezone for offset-free `start` and `end`. Defaults to the zone
@@ -444,6 +451,47 @@ struct DeleteOccurrenceParams {
     /// before writing.
     #[serde(default)]
     etag: Option<String>,
+    /// Proceed even though the event has attendees, accepting that the server
+    /// will send them calendar mail that cannot be recalled. Defaults to
+    /// false, which refuses and names them.
+    #[serde(default)]
+    send_scheduling_messages: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct UpdateOccurrenceParams {
+    /// Href of the event, as returned in `href` by `list_events`.
+    event_href: String,
+    /// The occurrence's **original** start: `recurrence_id_value` from
+    /// `list_events`, or its start such as `20260901T090000`. Never a moved
+    /// start.
+    recurrence_id: String,
+    /// `ETag` to guard the write with. Defaults to the one read immediately
+    /// before writing.
+    #[serde(default)]
+    etag: Option<String>,
+    /// New title.
+    #[serde(default)]
+    summary: Option<String>,
+    /// New start, in the forms `create_event` takes.
+    #[serde(default)]
+    start: Option<String>,
+    /// New exclusive end. Without it a new `start` keeps the length.
+    #[serde(default)]
+    end: Option<String>,
+    /// IANA timezone for offset-free `start` and `end`. Defaults to the zone
+    /// of the series.
+    #[serde(default)]
+    timezone: Option<String>,
+    /// Empty string clears the field.
+    #[serde(default)]
+    description: Option<String>,
+    /// Empty string clears the field.
+    #[serde(default)]
+    location: Option<String>,
+    /// TENTATIVE, CONFIRMED, or CANCELLED.
+    #[serde(default)]
+    status: Option<String>,
     /// Proceed even though the event has attendees, accepting that the server
     /// will send them calendar mail that cannot be recalled. Defaults to
     /// false, which refuses and names them.
@@ -753,7 +801,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and a single occurrence cannot be edited. Occurrences edited earlier keep a summary, description, location or status of their own, but cancelling the series cancels them too. The start of a series with removed, added or edited occurrences cannot be changed. Attendees may be mailed. Uses ETag concurrency control.",
+        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and update_occurrence changes a single one. Occurrences edited earlier keep a summary, description, location or status of their own, but cancelling the series cancels them too. The start of a series with removed, added or edited occurrences cannot be changed. Attendees may be mailed. Uses ETag concurrency control.",
         annotations(
             title = "Update event",
             read_only_hint = false,
@@ -863,6 +911,85 @@ impl CaldavMcpService {
             Some(&resource),
             started,
             result.is_ok().then_some(count),
+            &span,
+            &result,
+        );
+        result
+    }
+
+    #[tool(
+        description = "Change one occurrence of a recurring series, for example move a single meeting, and leave the others as they are. What you leave out stays as it is. Refuses a start the series does not have. Refuses by default when the event has attendees, because the resulting calendar mail cannot be recalled; send_scheduling_messages=true proceeds and mails them. Uses ETag concurrency control.",
+        annotations(
+            title = "Update occurrence",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn update_occurrence(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<UpdateOccurrenceParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let identity = identity_from_ctx(&ctx);
+        let user = user_label(identity.as_ref());
+        let resource = params.event_href.clone();
+        let span = make_tool_span("update_occurrence", &user, Some(&resource));
+        let mut result = async {
+            self.rate_limit_check(&ctx, Category::Write)?;
+            let patch = EventPatch {
+                summary: params.summary,
+                start: params.start,
+                end: params.end,
+                timezone: params.timezone,
+                description: params.description,
+                location: params.location,
+                attendees: None,
+                status: params.status,
+                recurrence_rule: None,
+            };
+            if [
+                &patch.summary,
+                &patch.start,
+                &patch.end,
+                &patch.description,
+                &patch.location,
+                &patch.status,
+            ]
+            .iter()
+            .all(|field| field.is_none())
+            {
+                return Err(ErrorData::invalid_params(
+                    "give at least one of summary, start, end, description, location or status",
+                    None,
+                ));
+            }
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let event = self
+                .caldav
+                .update_occurrence(
+                    &token.0,
+                    &params.event_href,
+                    &params.recurrence_id,
+                    params.etag.as_deref(),
+                    params.send_scheduling_messages,
+                    &patch,
+                )
+                .await
+                .map_err(map_caldav_err)?;
+            structured_result(&EventResult { event })
+        }
+        .instrument(span.clone())
+        .await;
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "update_occurrence",
+            &user,
+            Some(&resource),
+            started,
+            result.is_ok().then_some(1),
             &span,
             &result,
         );
@@ -1165,7 +1292,7 @@ mod tests {
     /// an empty attendee list clears them); `openWorld` when the call can
     /// reach people outside the caller's own calendars (attendee scheduling
     /// mail on create, update and delete).
-    const CATALOGUE: [(&str, bool, bool, bool, bool); 10] = [
+    const CATALOGUE: [(&str, bool, bool, bool, bool); 11] = [
         ("whoami", true, false, true, false),
         ("list_calendars", true, false, true, false),
         ("list_events", true, false, true, false),
@@ -1174,6 +1301,7 @@ mod tests {
         ("free_busy", true, false, true, false),
         ("create_event", false, false, false, true),
         ("update_event", false, true, false, true),
+        ("update_occurrence", false, true, false, true),
         ("delete_occurrence", false, true, true, true),
         ("delete_event", false, true, true, true),
     ];

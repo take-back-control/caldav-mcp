@@ -19,6 +19,7 @@ for services you run or own.
 | `list_events` | read | List events in a time window (default: the next seven days), in one calendar or in all. |
 | `search_events` | read | Search event text in one calendar or in all. |
 | `update_event` | write · destructive · reaches others | Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series; occurrences edited earlier keep a title, text, place or status of their own, but cancelling cancels them too. |
+| `update_occurrence` | write · destructive · reaches others | Change one occurrence of a recurring series and leave the others as they are. Refuses a start the series does not have, and by default an event with attendees; `send_scheduling_messages: true` proceeds and mails them. |
 | `whoami` | read | Verify the authenticated Logto identity against Stalwart CalDAV and return the principal and calendar-home hrefs. |
 
 *Access* comes from each tool's MCP annotations (`readOnlyHint`, `destructiveHint`,
