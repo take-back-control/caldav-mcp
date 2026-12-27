@@ -22,6 +22,7 @@ use crate::audit::{self, outcome};
 use crate::auth::AccessToken;
 use crate::caldav_client::{
     BusyInterval, CaldavClient, CaldavError, Calendar, Event, EventPatch, NewEvent, RecurrenceDate,
+    window,
 };
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
 use crate::rate_limit::{Category, Limiter};
@@ -301,24 +302,49 @@ struct FreeBusyResult {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ListEventsParams {
-    /// Calendar href returned by `list_calendars`.
-    calendar_href: String,
-    /// Inclusive window start: RFC 3339, local YYYY-MM-DDTHH:MM:SS, or YYYY-MM-DD.
-    start: String,
-    /// Exclusive window end: RFC 3339, local YYYY-MM-DDTHH:MM:SS, or YYYY-MM-DD.
-    end: String,
+    /// Calendar href returned by `list_calendars`. Omit for all calendars.
+    #[serde(default)]
+    calendar_href: Option<String>,
+    /// Inclusive window start: RFC 3339, local YYYY-MM-DDTHH:MM:SS, or YYYY-MM-DD. Defaults to today.
+    #[serde(default)]
+    start: Option<String>,
+    /// Exclusive window end, in the same forms. Defaults to seven days after `start`.
+    #[serde(default)]
+    end: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SearchEventsParams {
-    /// Calendar href returned by `list_calendars`.
-    calendar_href: String,
-    /// Inclusive window start.
-    start: String,
-    /// Exclusive window end.
-    end: String,
+    /// Calendar href returned by `list_calendars`. Omit for all calendars.
+    #[serde(default)]
+    calendar_href: Option<String>,
+    /// Inclusive window start. Defaults to 30 days ago.
+    #[serde(default)]
+    start: Option<String>,
+    /// Exclusive window end. Defaults to 365 days after `start`.
+    #[serde(default)]
+    end: Option<String>,
     /// Case-insensitive text matched against summary, description, location, organizer, and attendees.
     query: String,
+}
+
+/// A list gives the beginning of a long description. Meeting invitations
+/// repeat a page of dial-in text in every occurrence.
+const LISTED_DESCRIPTION: usize = 1000;
+
+fn listed(mut events: Vec<Event>) -> EventsResult {
+    for event in &mut events {
+        if let Some(text) = &mut event.description
+            && let Some((cut, _)) = text.char_indices().nth(LISTED_DESCRIPTION)
+        {
+            // Between words: half an address would be a broken link.
+            let cut = text[..cut].rfind(char::is_whitespace).unwrap_or(cut);
+            text.truncate(cut);
+            text.push('…');
+            event.description_shortened = true;
+        }
+    }
+    EventsResult { events }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -548,7 +574,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "List events in one calendar whose instances overlap a time window. Recurrences are expanded by the CalDAV server. Refuses a window holding more than 5000 instances; narrow it and call again.",
+        description = "List events overlapping a time window, in one calendar or in all: without arguments, the next seven days. Long descriptions are shortened; `get_event_raw` has the full text. Recurrences are expanded by the CalDAV server. Refuses a window holding more than 5000 instances; narrow it and call again.",
         annotations(
             title = "List events",
             read_only_hint = true,
@@ -566,17 +592,18 @@ impl CaldavMcpService {
         let identity = identity_from_ctx(&ctx);
         let user = user_label(identity.as_ref());
         let resource = params.calendar_href.clone();
-        let span = make_tool_span("list_events", &user, Some(&resource));
+        let span = make_tool_span("list_events", &user, resource.as_deref());
         let (mut result, count) = async {
             self.rate_limit_check(&ctx, Category::Read)?;
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let (start, end) = window(params.start, params.end, 0, 7).map_err(map_caldav_err)?;
             let events = self
                 .caldav
-                .list_events(&token.0, &params.calendar_href, &params.start, &params.end)
+                .list_events(&token.0, params.calendar_href.as_deref(), &start, &end)
                 .await
                 .map_err(map_caldav_err)?;
             let count = events.len();
-            let result = read_result(&EventsResult { events }, "narrow the time window");
+            let result = read_result(&listed(events), "narrow the time window");
             Ok::<_, ErrorData>((result, count))
         }
         .instrument(span.clone())
@@ -586,7 +613,7 @@ impl CaldavMcpService {
         emit_tool_audit(
             "list_events",
             &user,
-            Some(&resource),
+            resource.as_deref(),
             started,
             Some(count),
             &span,
@@ -596,7 +623,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Search event text within one calendar and a required time window. Refuses more than 5000 matches; narrow the window or the query.",
+        description = "Search event text in one calendar or in all, from 30 days ago to 11 months ahead unless a window is given. Long descriptions are shortened; `get_event_raw` has the full text. Refuses more than 5000 matches; narrow the window or the query.",
         annotations(
             title = "Search events",
             read_only_hint = true,
@@ -614,7 +641,7 @@ impl CaldavMcpService {
         let identity = identity_from_ctx(&ctx);
         let user = user_label(identity.as_ref());
         let resource = params.calendar_href.clone();
-        let span = make_tool_span("search_events", &user, Some(&resource));
+        let span = make_tool_span("search_events", &user, resource.as_deref());
         let (mut result, count) = async {
             self.rate_limit_check(&ctx, Category::Read)?;
             if params.query.trim().is_empty() {
@@ -627,22 +654,20 @@ impl CaldavMcpService {
                 ));
             }
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let (start, end) = window(params.start, params.end, 30, 365).map_err(map_caldav_err)?;
             let events = self
                 .caldav
                 .search_events(
                     &token.0,
-                    &params.calendar_href,
-                    &params.start,
-                    &params.end,
+                    params.calendar_href.as_deref(),
+                    &start,
+                    &end,
                     &params.query,
                 )
                 .await
                 .map_err(map_caldav_err)?;
             let count = events.len();
-            let result = read_result(
-                &EventsResult { events },
-                "narrow the time window or the query",
-            );
+            let result = read_result(&listed(events), "narrow the time window or the query");
             Ok::<_, ErrorData>((result, count))
         }
         .instrument(span.clone())
@@ -652,7 +677,7 @@ impl CaldavMcpService {
         emit_tool_audit(
             "search_events",
             &user,
-            Some(&resource),
+            resource.as_deref(),
             started,
             Some(count),
             &span,
@@ -1042,7 +1067,8 @@ impl ServerHandler for CaldavMcpService {
         capabilities.extensions = Some(views::extensions());
         ServerConfig::new(capabilities).with_instructions(
             "caldav-mcp manages the authenticated user's Stalwart calendars through CalDAV. \
-             Call list_calendars before event tools and use the returned same-origin hrefs. \
+             list_events, search_events and free_busy cover all calendars unless told otherwise; \
+             to create an event, take the calendar href from list_calendars. \
              Times without an explicit offset use the server default time zone, which \
              whoami reports. The Logto bearer is \
              forwarded to Stalwart; no Basic or shared credential path exists.",
@@ -1103,6 +1129,21 @@ impl ServerHandler for CaldavMcpService {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_shortens_long_descriptions_between_words() {
+        let event = |text: String| {
+            let mut event: Event = crate::caldav_client::Event::for_test();
+            event.description = Some(text);
+            event
+        };
+        let long = format!("{} https://example.org/{}", "ü".repeat(990), "a".repeat(50));
+        let listed = listed(vec![event("short".to_owned()), event(long)]);
+        assert_eq!(listed.events[0].description.as_deref(), Some("short"));
+        assert!(!listed.events[0].description_shortened);
+        assert_eq!(listed.events[1].description, Some("ü".repeat(990) + "…"));
+        assert!(listed.events[1].description_shortened);
+    }
 
     #[test]
     fn default_timezone_falls_back_to_utc() {

@@ -16,8 +16,8 @@ for services you run or own.
 | `free_busy` | read | Return busy event intervals across selected calendars for a time window. |
 | `get_event_raw` | read | Fetch a calendar object exactly as stored, with its ETag and every VEVENT it contains. |
 | `list_calendars` | read | List every VEVENT-capable calendar belonging to the authenticated user. |
-| `list_events` | read | List events in one calendar whose instances overlap a time window. |
-| `search_events` | read | Search event text within one calendar and a required time window. |
+| `list_events` | read | List events in a time window (default: the next seven days), in one calendar or in all. |
+| `search_events` | read | Search event text in one calendar or in all. |
 | `update_event` | write · destructive · reaches others | Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series; occurrences edited earlier keep a title, text, place or status of their own, but cancelling cancels them too. |
 | `whoami` | read | Verify the authenticated Logto identity against Stalwart CalDAV and return the principal and calendar-home hrefs. |
 

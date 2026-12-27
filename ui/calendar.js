@@ -75,7 +75,7 @@ function details(event) {
   const notes = { ...STATUS, confirmed: "Confirmed" }[event.status?.toLowerCase()];
   const urls = host.canOpenLinks ? links(event) : [];
   return h("div", { class: "more" },
-    h("dl", {}, row("Place", event.location), row("Organizer", event.organizer && mailbox(event.organizer)),
+    h("dl", {}, row("Calendar", event.calendar), row("Place", event.location), row("Organizer", event.organizer && mailbox(event.organizer)),
       row("Invited", event.attendees?.length > 0 && event.attendees.map(mailbox).join(", ")), row("Status", notes), row("Time zone", event.timezone)),
     event.description && h("div", {}, event.description.length > 1200 ? event.description.slice(0, 1200) + "…" : event.description),
     urls.length > 0 && h("p", { class: "nav", style: { "flex-wrap": "wrap", margin: "10px 0 0" } }, urls.map((url) => h("button", { class: "btn", onclick: () => openLink(url) }, "Open " + url.hostname))));

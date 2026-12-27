@@ -60,7 +60,7 @@ pub enum CaldavError {
     Http(#[from] reqwest::Error),
     #[error("CalDAV endpoint returned HTTP {status}")]
     Upstream { status: u16 },
-    #[error("CalDAV resource was not found")]
+    #[error("no such event or calendar; take the href from list_events or list_calendars")]
     NotFound,
     #[error("CalDAV write conflict (ETag or resource precondition failed)")]
     Conflict,
@@ -121,6 +121,9 @@ pub struct Calendar {
 #[derive(Clone, Debug, Serialize)]
 pub struct Event {
     pub href: String,
+    /// Name of its calendar, when more than one calendar was asked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,6 +141,9 @@ pub struct Event {
     pub all_day: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// True when a list holds only the beginning of `description`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub description_shortened: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -440,14 +446,18 @@ impl CaldavClient {
         parse_calendars_xml(&response.body)
     }
 
+    /// Without `calendar_href`, lists every calendar.
     pub async fn list_events(
         &self,
         token: &str,
-        calendar_href: &str,
+        calendar_href: Option<&str>,
         start: &str,
         end: &str,
     ) -> Result<Vec<Event>, CaldavError> {
-        let events = self.query_events(token, calendar_href, start, end).await?;
+        let events = match calendar_href {
+            Some(href) => self.query_events(token, href, start, end).await?,
+            None => self.query_all(token, start, end).await?,
+        };
         ensure_within_result_cap(events.len(), "narrow the time window")?;
         Ok(events)
     }
@@ -508,16 +518,45 @@ impl CaldavClient {
         parse_events_xml(&response.body)
     }
 
+    /// Events of all calendars in order of time, each with its calendar's name.
+    async fn query_all(
+        &self,
+        token: &str,
+        start: &str,
+        end: &str,
+    ) -> Result<Vec<Event>, CaldavError> {
+        let calendars = self.list_calendars(token).await?;
+        let mut found = Vec::new();
+        let mut queries = futures::stream::iter(calendars)
+            .map(|calendar| async move {
+                let events = self.query_events(token, &calendar.href, start, end).await;
+                (calendar.name, events)
+            })
+            .buffered(FREE_BUSY_CONCURRENCY);
+        while let Some((name, events)) = queries.next().await {
+            found.extend(events?.into_iter().map(|event| Event {
+                calendar: Some(name.clone()),
+                ..event
+            }));
+        }
+        found.sort_by(|left, right| left.start.cmp(&right.start));
+        Ok(found)
+    }
+
+    /// Without `calendar_href`, searches every calendar.
     pub async fn search_events(
         &self,
         token: &str,
-        calendar_href: &str,
+        calendar_href: Option<&str>,
         start: &str,
         end: &str,
         query: &str,
     ) -> Result<Vec<Event>, CaldavError> {
         let query = query.to_lowercase();
-        let events = self.query_events(token, calendar_href, start, end).await?;
+        let events = match calendar_href {
+            Some(href) => self.query_events(token, href, start, end).await?,
+            None => self.query_all(token, start, end).await?,
+        };
         let matches: Vec<Event> = events
             .into_iter()
             .filter(|event| {
@@ -1076,6 +1115,35 @@ fn parse_calendars_xml(xml: &str) -> Result<Vec<Calendar>, CaldavError> {
     Ok(calendars)
 }
 
+/// The window a caller means who left out one end or both: from `back` days
+/// before today, `span` days long.
+pub fn window(
+    start: Option<String>,
+    end: Option<String>,
+    back: u64,
+    span: u64,
+) -> Result<(String, String), CaldavError> {
+    let zone = crate::timezone::default_timezone();
+    let start = start.unwrap_or_else(|| {
+        let zone: Tz = zone.parse().unwrap_or(Tz::UTC);
+        let today = Utc::now().with_timezone(&zone).date_naive();
+        (today - chrono::Days::new(back)).to_string()
+    });
+    let end = match end {
+        Some(end) => end,
+        None => match start.parse::<NaiveDate>() {
+            Ok(day) => day
+                .checked_add_days(chrono::Days::new(span))
+                .ok_or_else(|| CaldavError::InvalidInput("start is too late".to_owned()))?
+                .to_string(),
+            Err(_) => (temporal_to_utc(&parse_input_temporal(&start, zone)?, zone)?
+                + chrono::Days::new(span))
+            .to_rfc3339(),
+        },
+    };
+    Ok((start, end))
+}
+
 const fn ensure_within_result_cap(count: usize, remedy: &'static str) -> Result<(), CaldavError> {
     if count > MAX_RESULT_EVENTS {
         return Err(CaldavError::ResultCapExceeded(remedy));
@@ -1415,6 +1483,13 @@ fn recurrence_dates(lines: &[String], name: &str) -> Vec<RecurrenceDate> {
     dates
 }
 
+#[cfg(test)]
+impl Event {
+    pub fn for_test() -> Self {
+        event_from_lines(&[], "/dav/cal/u/default/1.ics".to_owned())
+    }
+}
+
 fn event_from_lines(lines: &[String], href: String) -> Event {
     let direct_lines = direct_event_properties(lines);
     let lines = direct_lines.as_slice();
@@ -1461,6 +1536,8 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
 
     Event {
         href,
+        calendar: None,
+        description_shortened: false,
         etag: None,
         uid: property("UID").map(|(_, value)| unescape_ical(value)),
         summary: property("SUMMARY").map(|(_, value)| unescape_ical(value)),
@@ -2158,9 +2235,11 @@ fn validate_timezone(timezone: &str) -> Result<(), CaldavError> {
 }
 
 fn parse_timezone(timezone: &str) -> Result<Tz, CaldavError> {
-    timezone
-        .parse()
-        .map_err(|_| CaldavError::InvalidInput(format!("unknown timezone {timezone:?}")))
+    timezone.parse().map_err(|_| {
+        CaldavError::InvalidInput(format!(
+            "unknown timezone {timezone:?}; use an IANA name such as Europe/Berlin"
+        ))
+    })
 }
 
 /// A series must be written in its own zone: repeated in UTC, it moves by an
@@ -2544,7 +2623,12 @@ mod tests {
     async fn rejects_oversized_event_window_before_request() {
         let client = CaldavClient::new("https://dav.example.org", None).unwrap();
         let result = client
-            .list_events("token", "/dav/cal/u/default/", "2026-01-01", "2028-01-01")
+            .list_events(
+                "token",
+                Some("/dav/cal/u/default/"),
+                "2026-01-01",
+                "2028-01-01",
+            )
             .await;
         assert!(matches!(result, Err(CaldavError::InvalidInput(_))));
     }
@@ -2937,7 +3021,12 @@ mod tests {
         let client = CaldavClient::new(&server.uri(), None).unwrap();
 
         let events = client
-            .list_events("token", "/dav/cal/u/default/", "2026-08-01", "2026-08-31")
+            .list_events(
+                "token",
+                Some("/dav/cal/u/default/"),
+                "2026-08-01",
+                "2026-08-31",
+            )
             .await
             .unwrap();
 
@@ -2952,7 +3041,12 @@ mod tests {
         let client = CaldavClient::new(&server.uri(), None).unwrap();
 
         let result = client
-            .list_events("token", "/dav/cal/u/default/", "2026-08-01", "2026-08-31")
+            .list_events(
+                "token",
+                Some("/dav/cal/u/default/"),
+                "2026-08-01",
+                "2026-08-31",
+            )
             .await;
 
         assert!(
@@ -2983,7 +3077,7 @@ mod tests {
         let events = client
             .search_events(
                 "token",
-                "/dav/cal/u/default/",
+                Some("/dav/cal/u/default/"),
                 "2026-08-01",
                 "2026-08-31",
                 "Dentist",
@@ -3005,7 +3099,7 @@ mod tests {
         let result = client
             .search_events(
                 "token",
-                "/dav/cal/u/default/",
+                Some("/dav/cal/u/default/"),
                 "2026-08-01",
                 "2026-08-31",
                 "busy",
@@ -4003,7 +4097,7 @@ mod tests {
         let client = CaldavClient::new(&server.uri(), None).unwrap();
 
         let events = client
-            .list_events("token", calendar, "2026-08-01", "2026-08-02")
+            .list_events("token", Some(calendar), "2026-08-01", "2026-08-02")
             .await
             .unwrap();
         assert_eq!(events.len(), 3);
@@ -4022,6 +4116,94 @@ mod tests {
             .delete_event("token", "/dav/cal/u/default/bad.ics", None)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_an_href_every_calendar_is_listed_in_order_of_time() {
+        let server = MockServer::start().await;
+        let calendar = |name: &str| {
+            format!(
+                "<d:response><d:href>/dav/cal/u/{name}/</d:href><d:propstat><d:prop>\
+                 <d:displayname>{name}</d:displayname>\
+                 <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>\
+                 </d:prop></d:propstat></d:response>"
+            )
+        };
+        let home = "<d:response><d:propstat><d:prop>\
+             <d:current-user-principal><d:href>/principals/u/</d:href></d:current-user-principal>\
+             <c:calendar-home-set><d:href>/dav/cal/u/</d:href></c:calendar-home-set>\
+             </d:prop></d:propstat></d:response>";
+        let xml = |inner: &str| {
+            ResponseTemplate::new(207).set_body_string(format!(
+                "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{inner}</d:multistatus>"
+            ))
+        };
+        let event = |name: &str, start: &str| {
+            xml(&format!(
+                "<d:response><d:href>/dav/cal/u/{name}/1.ics</d:href><d:propstat><d:prop>\
+                 <c:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{name}\r\nSUMMARY:Lunch\r\n\
+                 DTSTART:{start}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n</c:calendar-data>\
+                 </d:prop></d:propstat></d:response>"
+            ))
+        };
+        Mock::given(method("PROPFIND"))
+            .and(path("/dav/cal/u/"))
+            .respond_with(xml(&(calendar("home") + &calendar("work"))))
+            .mount(&server)
+            .await;
+        Mock::given(method("PROPFIND"))
+            .respond_with(xml(home))
+            .with_priority(9)
+            .mount(&server)
+            .await;
+        for (name, start) in [("home", "20260803T100000Z"), ("work", "20260802T100000Z")] {
+            Mock::given(method("REPORT"))
+                .and(path(format!("/dav/cal/u/{name}/")))
+                .respond_with(event(name, start))
+                .mount(&server)
+                .await;
+        }
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+
+        let listed = client
+            .list_events("token", None, "2026-08-01", "2026-08-08")
+            .await
+            .unwrap();
+        let found = client
+            .search_events("token", None, "2026-08-01", "2026-08-08", "lunch")
+            .await
+            .unwrap();
+
+        for events in [listed, found] {
+            let names: Vec<_> = events
+                .iter()
+                .filter_map(|e| e.calendar.as_deref())
+                .collect();
+            assert_eq!(names, ["work", "home"]);
+        }
+    }
+
+    #[test]
+    fn a_window_has_defaults_and_keeps_what_is_given() {
+        let given = |text: &str| Some(text.to_owned());
+        let pair = |start: &str, end: &str| (start.to_owned(), end.to_owned());
+        assert_eq!(
+            window(given("2026-12-28"), None, 0, 7).unwrap(),
+            pair("2026-12-28", "2027-01-04")
+        );
+        assert_eq!(
+            window(given("2026-12-28T10:00:00+01:00"), None, 0, 7).unwrap(),
+            pair("2026-12-28T10:00:00+01:00", "2027-01-04T09:00:00+00:00")
+        );
+        assert_eq!(
+            window(given("a"), given("b"), 0, 7).unwrap(),
+            pair("a", "b")
+        );
+        assert!(window(given("tomorrow"), None, 0, 7).is_err());
+        let (start, end) = window(None, None, 30, 365).unwrap();
+        let day = |text: &str| text.parse::<NaiveDate>().unwrap();
+        assert_eq!((day(&end) - day(&start)).num_days(), 365);
+        assert!(day(&start) < Utc::now().date_naive());
     }
 
     #[tokio::test]

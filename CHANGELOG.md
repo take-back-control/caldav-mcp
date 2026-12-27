@@ -11,6 +11,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 - `CALDAV_MCP_READ_ONLY`, `CALDAV_MCP_TOOLS` and `CALDAV_MCP_DISABLED_TOOLS` choose which tools the server offers.
 - `--check-config` checks the settings and prints which tools are on, without starting the server.
 - The server's address shows a page with instructions for connecting when opened in a browser.
+- `list_events` and `search_events` cover all calendars when `calendar_href` is left out, and name each event's calendar. `start` and `end` have defaults.
 - A sign-in error shows a readable page in a browser. Apps get the same answer as before.
 
 ### Changed
@@ -18,6 +19,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 - The tool list is shorter: schemas no longer repeat names and empty defaults.
 - Entries of a list no longer carry fields that are empty (`null`, `""`, `[]`), which makes long answers shorter.
 - MCP library rmcp 3.17. A session no longer ends while a request is running, and a malformed request is answered with 400.
+- `list_events` and `search_events` shorten a description over 1,000 characters and say so in `description_shortened`. `get_event_raw` has the full text.
 - A new session no longer builds the tool list again.
 
 ## [0.5.0] - 2026-12-25
