@@ -6,7 +6,8 @@
 
 use rmcp::ErrorData;
 use rmcp::model::{ExtensionCapabilities, MetaObject, Resource, ResourceContents, Tool};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
 
 const EXTENSION: &str = "io.modelcontextprotocol/ui";
 const MIME_TYPE: &str = "text/html;profile=mcp-app";
@@ -59,8 +60,54 @@ pub fn extensions() -> ExtensionCapabilities {
     extensions
 }
 
-/// Names the view that shows the result of `tool`, if there is one.
+/// Takes out of a schema what no model needs: every chat pays for the tool
+/// list. A default stays only if it says more than "nothing given".
+fn slim(schema: &mut Map<String, Value>) {
+    schema.retain(|key, value| match key.as_str() {
+        "$schema" | "title" => !value.is_string(),
+        "default" => {
+            !matches!(value, Value::Null | Value::Bool(false))
+                && !matches!(value.as_str(), Some(""))
+                && !value.as_array().is_some_and(Vec::is_empty)
+        }
+        // Rust number types, unknown to JSON Schema.
+        "format" => !value.as_str().is_some_and(|format| {
+            format.starts_with("uint")
+                || format.starts_with("int")
+                || format == "double"
+                || format == "float"
+        }),
+        _ => true,
+    });
+    for (key, value) in schema.iter_mut() {
+        match (key.as_str(), value) {
+            // The keys in here are names, not schema keywords.
+            ("properties" | "$defs", Value::Object(named)) => {
+                for value in named.values_mut() {
+                    slim_value(value);
+                }
+            }
+            ("default" | "enum" | "const" | "examples", _) => {}
+            ("description", Value::String(text)) => {
+                *text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            }
+            (_, value) => slim_value(value),
+        }
+    }
+}
+
+fn slim_value(value: &mut Value) {
+    match value {
+        Value::Object(schema) => slim(schema),
+        Value::Array(list) => list.iter_mut().for_each(slim_value),
+        _ => {}
+    }
+}
+
+/// Shortens the schema of `tool` and names the view that shows its result, if
+/// there is one.
 pub fn attach(tool: &mut Tool) {
+    slim(Arc::make_mut(&mut tool.input_schema));
     if let Some(view) = VIEWS
         .iter()
         .find(|view| view.tools.contains(&tool.name.as_ref()))
@@ -100,6 +147,32 @@ mod tests {
     use super::*;
 
     /// The content comes from strangers. It may only reach the page as text.
+    #[test]
+    fn a_schema_loses_only_what_says_nothing() {
+        let mut schema = json!({
+            "$schema": "x", "title": "T", "type": "object", "required": ["title"],
+            "properties": {
+                "title": { "type": "string", "description": "Two\nlines", "default": "" },
+                "format": { "type": "integer", "format": "uint32", "minimum": 0, "default": 0 },
+                "on": { "type": "boolean", "default": true, "title": "On" },
+                "day": { "type": ["string", "null"], "format": "date", "default": null }
+            }
+        });
+        slim_value(&mut schema);
+        assert_eq!(
+            schema,
+            json!({
+                "type": "object", "required": ["title"],
+                "properties": {
+                    "title": { "type": "string", "description": "Two lines" },
+                    "format": { "type": "integer", "minimum": 0, "default": 0 },
+                    "on": { "type": "boolean", "default": true },
+                    "day": { "type": ["string", "null"], "format": "date" }
+                }
+            })
+        );
+    }
+
     #[test]
     fn no_view_can_insert_markup_or_load_anything() {
         for View { uri, html, .. } in VIEWS {
