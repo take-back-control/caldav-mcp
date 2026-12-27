@@ -60,7 +60,7 @@ pub enum CaldavError {
     Http(#[from] reqwest::Error),
     #[error("CalDAV endpoint returned HTTP {status}")]
     Upstream { status: u16 },
-    #[error("no such event or calendar; take the href from list_events or list_calendars")]
+    #[error("event or calendar not found; take the href from list_events or list_calendars")]
     NotFound,
     #[error("CalDAV write conflict (ETag or resource precondition failed)")]
     Conflict,
