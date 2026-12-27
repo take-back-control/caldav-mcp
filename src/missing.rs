@@ -16,25 +16,8 @@ pub fn wrong_arguments(
     let tool = tool?;
     let schema = &tool.input_schema;
     let fields = schema.get("properties")?.as_object()?;
-    let required = schema.get("required").and_then(Value::as_array);
-    let lacking: Vec<String> = required
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter_map(|name| fields.get(name).map(|field| (name, field)))
-        .filter(|(name, field)| {
-            // `null` is no value for a field of one plain type.
-            let plain = field["type"].is_string();
-            arguments
-                .and_then(|given| given.get(*name))
-                .is_none_or(|value| value.is_null() && plain)
-        })
-        .map(|(name, field)| {
-            let about = field["description"].as_str();
-            let about = about.map(|text| format!(": {text}")).unwrap_or_default();
-            format!("- `{name}`{about}")
-        })
-        .collect();
+    let mut lacking = Vec::new();
+    lacking_fields(schema, schema, arguments, "", &mut lacking);
     // With `additionalProperties` the tool itself decides about other names.
     let closed = !fields.is_empty() && !schema.contains_key("additionalProperties");
     let unknown: Vec<String> = arguments
@@ -58,6 +41,78 @@ pub fn wrong_arguments(
         ));
     }
     (!parts.is_empty()).then(|| CallToolResult::error(vec![ContentBlock::text(parts.join("\n"))]))
+}
+
+/// More than one answer needs.
+const MOST_LACKING: usize = 30;
+
+/// Collects the required fields that `given` lacks, also in the objects and
+/// lists in it. `path` is where `given` stands in the arguments.
+fn lacking_fields(
+    root: &JsonObject,
+    schema: &JsonObject,
+    given: Option<&JsonObject>,
+    path: &str,
+    lacking: &mut Vec<String>,
+) {
+    let fields = schema.get("properties").and_then(Value::as_object);
+    let required = schema.get("required").and_then(Value::as_array);
+    for (name, field) in fields.into_iter().flatten() {
+        let place = if path.is_empty() {
+            name.clone()
+        } else {
+            format!("{path}.{name}")
+        };
+        // `null` is no value for a field of one plain type.
+        let plain = resolved(root, field)["type"].is_string();
+        let value = given
+            .and_then(|given| given.get(name))
+            .filter(|value| !(value.is_null() && plain));
+        if value.is_none() {
+            let is_required = required.is_some_and(|all| all.iter().any(|one| one == name));
+            if !is_required || lacking.len() >= MOST_LACKING {
+                continue;
+            }
+            let about = field["description"].as_str();
+            let about = about.map(|text| format!(": {text}")).unwrap_or_default();
+            lacking.push(format!("- `{place}`{about}"));
+        }
+        lacking_inside(root, field, value, &place, lacking);
+    }
+}
+
+fn lacking_inside(
+    root: &JsonObject,
+    schema: &Value,
+    given: Option<&Value>,
+    path: &str,
+    lacking: &mut Vec<String>,
+) {
+    let schema = resolved(root, schema);
+    match given {
+        Some(Value::Array(list)) => {
+            for (at, item) in list.iter().enumerate() {
+                let path = format!("{path}[{at}]");
+                lacking_inside(root, &schema["items"], Some(item), &path, lacking);
+            }
+        }
+        None | Some(Value::Object(_)) => {
+            if let Some(schema) = schema.as_object() {
+                let given = given.and_then(Value::as_object);
+                lacking_fields(root, schema, given, path, lacking);
+            }
+        }
+        Some(_) => {}
+    }
+}
+
+/// The definition that a `$ref` names, or the schema itself.
+fn resolved<'a>(root: &'a JsonObject, schema: &'a Value) -> &'a Value {
+    schema["$ref"]
+        .as_str()
+        .and_then(|name| name.strip_prefix("#/$defs/"))
+        .and_then(|name| root.get("$defs")?.get(name))
+        .unwrap_or(schema)
 }
 
 /// More than any message needs, unless it repeats an oversized argument.
@@ -132,6 +187,57 @@ mod tests {
             Some("get_book also needs:\n- `name`")
         );
         assert!(answer(&json!(null)).is_some());
+    }
+
+    #[test]
+    fn missing_fields_in_objects_and_lists_are_named_too() {
+        let schema = json!({
+            "$defs": {
+                "Workout": {"type": "object", "required": ["title", "sets"], "properties": {
+                    "title": {"type": "string", "description": "Shown first."},
+                    "sets": {"type": "array", "items": {"$ref": "#/$defs/Set"}},
+                    "next": {"$ref": "#/$defs/Workout"},
+                }},
+                "Set": {"type": "object", "required": ["reps"], "properties": {
+                    "reps": {"type": "integer"},
+                }},
+            },
+            "properties": {"workout": {"$ref": "#/$defs/Workout"}},
+            "required": ["workout"],
+        });
+        let schema = schema.as_object().cloned().unwrap_or_default();
+        let tool = Tool::new("log", "", std::sync::Arc::new(schema));
+        for (given, names) in [
+            (
+                json!({}),
+                "- `workout`\n- `workout.sets`\n- `workout.title`: Shown first.",
+            ),
+            (
+                json!({"workout": {"sets": [{"reps": 1}, {}, 7]}}),
+                "- `workout.sets[1].reps`\n- `workout.title`: Shown first.",
+            ),
+            (
+                json!({"workout": {"title": "a", "sets": [], "next": {"title": null, "sets": []}}}),
+                "- `workout.next.title`: Shown first.",
+            ),
+        ] {
+            let answer = wrong_arguments(Some(&tool), given.as_object());
+            let text = answer.and_then(|answer| Some(answer.content[0].as_text()?.text.clone()));
+            assert_eq!(text, Some(format!("log also needs:\n{names}")), "{given}");
+        }
+        for given in [
+            json!({"workout": {"title": "a", "sets": []}}),
+            json!({"workout": "a text"}),
+        ] {
+            assert!(wrong_arguments(Some(&tool), given.as_object()).is_none());
+        }
+        let many = json!({"workout": {"title": "a", "sets": vec![json!({}); 1000]}});
+        let answer = wrong_arguments(Some(&tool), many.as_object());
+        let text = answer.and_then(|answer| Some(answer.content[0].as_text()?.text.clone()));
+        assert_eq!(
+            text.map(|text| text.lines().count()),
+            Some(MOST_LACKING + 1)
+        );
     }
 
     #[test]
