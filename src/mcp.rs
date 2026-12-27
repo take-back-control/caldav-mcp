@@ -131,7 +131,9 @@ fn structured_result<T: Serialize>(value: &T) -> Result<rmcp::model::CallToolRes
     let value = serde_json::to_value(value).map_err(|error| {
         ErrorData::internal_error(format!("serialize tool result: {error}"), None)
     })?;
-    Ok(rmcp::model::CallToolResult::structured(value))
+    Ok(rmcp::model::CallToolResult::structured(
+        crate::answer::without_empty_fields(value),
+    ))
 }
 
 /// Largest tool result, as JSON. More than any model can take in, and rmcp keeps

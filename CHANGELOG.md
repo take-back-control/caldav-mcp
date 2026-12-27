@@ -16,6 +16,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 ### Changed
 
 - The tool list is shorter: schemas no longer repeat names and empty defaults.
+- Entries of a list no longer carry fields that are empty (`null`, `""`, `[]`), which makes long answers shorter.
 - MCP library rmcp 3.17. A session no longer ends while a request is running, and a malformed request is answered with 400.
 - A new session no longer builds the tool list again.
 

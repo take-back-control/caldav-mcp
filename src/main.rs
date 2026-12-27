@@ -3,6 +3,7 @@
 //! Inbound Logto JWTs are validated against JWKS and forwarded verbatim to
 //! Stalwart `CalDAV`. The service is stateless and has no Basic credential path.
 
+mod answer;
 mod audit;
 mod auth;
 mod caldav_client;
