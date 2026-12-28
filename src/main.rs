@@ -23,6 +23,7 @@ mod origin_allowlist;
 mod rate_limit;
 mod session;
 mod start_page;
+mod suspicious;
 mod telemetry;
 mod timezone;
 mod token_introspect;

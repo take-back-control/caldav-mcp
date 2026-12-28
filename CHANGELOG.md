@@ -22,6 +22,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Fixed
 
+- Invisible control characters in a title, note or place are left out; the calendar format forbids them.
 - A series that ends exactly at its last start keeps that occurrence when it moves to a later time, and one that was split gets none added when it moves to an earlier one.
 - Several calls at the same time no longer fail with "HTTP 400". The calendar server takes only a few requests per person at once; the others now wait and are repeated.
 - **Security:** a search, list or free/busy question over several calendars keeps only what it answers with, and large answers are read one at a time. Many calendars with large descriptions could end the server for everybody, and an event file with thousands of events inside each other took seconds to edit; it is refused as damaged now.
@@ -59,6 +60,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Added
 
+- Events whose text tries to give the assistant instructions, or hides a name with characters that turn it around, are marked `suspicious`. Anybody can send an invitation.
 - `update_occurrence` changes one occurrence of a repeating event, for example moves a single meeting, and leaves the others as they are.
 - Events and free/busy times appear as a list or a calendar in clients that support MCP Apps. Other clients get the same text as before.
 - `CALDAV_MCP_READ_ONLY`, `CALDAV_MCP_TOOLS` and `CALDAV_MCP_DISABLED_TOOLS` choose which tools the server offers.
