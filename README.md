@@ -12,7 +12,7 @@ for services you run or own.
 |---|---|---|
 | `create_event` | write · additive · reaches others | Create an event in a calendar. With attendees it writes `ORGANIZER`, so they are invited by mail. |
 | `delete_event` | write · destructive · reaches others | Delete an event by href, optionally guarded by its ETag. For a recurring event this deletes the entire series. |
-| `delete_occurrence` | write · destructive · reaches others | Remove one occurrence from a recurring series in one conditional `PUT`. Refuses by default when the event has attendees; `send_scheduling_messages: true` proceeds and mails them. |
+| `delete_occurrence` | write · destructive · reaches others | Remove one occurrence from a recurring series in one conditional `PUT`. Refuses a start the series does not have, and by default an event with attendees; `send_scheduling_messages: true` proceeds and mails them. |
 | `free_busy` | read | Return busy event intervals across selected calendars for a time window. |
 | `get_event_raw` | read | Fetch a calendar object exactly as stored, with its ETag and every VEVENT it contains. |
 | `list_calendars` | read | List every VEVENT-capable calendar belonging to the authenticated user. |

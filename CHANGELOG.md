@@ -26,6 +26,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 - A series cannot begin in the hour that comes twice when clocks go back, if the second one is meant. Before, it was stored an hour early.
 - `mailto:` addresses are recognized in every spelling, such as `Mailto:` or `alice%40example.org`.
 - `delete_occurrence` refuses a start that the series does not have. Before, it reported success and nothing was removed.
+- `delete_occurrence` also finds an edited occurrence whose original start another program wrote in another form, such as UTC. Before, the edited one stayed.
 
 ## [0.7.0] - 2026-12-28
 

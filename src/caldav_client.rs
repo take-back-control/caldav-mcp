@@ -884,17 +884,15 @@ impl CaldavClient {
         let Some(updated) = exclusion.ics.clone() else {
             return Ok(exclusion);
         };
-        let line = occurrence_property("EXDATE", &exclusion.exdate);
         if !exclusion.removed_override
-            && let Some(start) =
-                split_property(&line).and_then(|(head, value)| parse_ical_temporal(head, value))
+            && let Some(start) = &exclusion.start
         {
             let master = event_from_lines(&event_lines(&unfold_ical_lines(&ics)), String::new());
             if !self
-                .series_has(token, event_href, master.uid.as_deref(), &start)
+                .series_has(token, event_href, master.uid.as_deref(), start)
                 .await?
             {
-                return Err(no_such_occurrence(&render_temporal(&start)));
+                return Err(no_such_occurrence(&render_temporal(start)));
             }
         }
         self.conditional_write(
@@ -996,18 +994,7 @@ impl CaldavClient {
                     &occurrence.start,
                 )
                 .await?;
-            let removed = recurrence_dates(&event_lines(&lines), "EXDATE")
-                .iter()
-                .any(|date| {
-                    if let Temporal::Date(day) = &occurrence.start {
-                        // Some programs write a day as its midnight. With a
-                        // zone it removes nothing.
-                        return date.tzid.is_none() && leading_day(&date.value) == Some(*day);
-                    }
-                    let line = occurrence_property("EXDATE", date);
-                    split_property(&line).and_then(|(head, value)| parse_ical_temporal(head, value))
-                        == Some(occurrence.start.clone())
-                });
+            let removed = is_excluded(&lines, &occurrence.start);
             if removed {
                 return Err(CaldavError::InvalidInput(format!(
                     "the occurrence that starts at {start} was removed from the series and cannot \
@@ -1662,6 +1649,8 @@ pub struct Exclusion {
     /// The `EXDATE` entry as written, so the caller can see the value type and
     /// `TZID` it was given rather than the one it asked for.
     pub exdate: RecurrenceDate,
+    /// The occurrence's original start; `None` in a zone nobody here can read.
+    start: Option<Temporal>,
 }
 
 /// Add an `EXDATE` for one occurrence and drop its override, in one write.
@@ -1676,29 +1665,54 @@ fn exclude_occurrence(
     allow_scheduling: bool,
 ) -> Result<Exclusion, CaldavError> {
     let mut lines = unfold_ical_lines(ics);
-    let exdate = series_occurrence(&lines, recurrence_id)?;
+    let mut exdate = series_occurrence(&lines, recurrence_id)?;
     if !allow_scheduling {
         refuse_scheduling(&lines)?;
     }
-    let recurrence_id = ical_start(recurrence_id.trim());
-    let recurrence_id = recurrence_id.as_ref();
-    let value = exdate.value.as_str();
-    let forms = [recurrence_id, value];
-    validate_exclusion_target(&lines, &forms)?;
+    let start = stored_start(&occurrence_property("EXDATE", &exdate));
+    let floating = properties(&direct_event_properties(&event_lines(&lines)), "DTSTART")
+        .first()
+        .and_then(|line| split_property(line))
+        .is_some_and(|(head, value)| {
+            parameter_value(head, "TZID").is_none() && !value.trim().ends_with('Z')
+        });
+    if floating && !exdate.is_date {
+        // As the series writes it: other programs do not read it as UTC.
+        exdate.value.truncate(15);
+    }
+    // Compared as text only in a zone nobody here can read.
+    let given = ical_start(recurrence_id.trim()).into_owned();
+    let written = exdate.value.clone();
+    let is_target = |line: &str| {
+        start.as_ref().map_or_else(
+            || {
+                split_property(line).is_some_and(|(_, value)| {
+                    [&given, &written].iter().any(|form| *form == value.trim())
+                })
+            },
+            |start| is_start(line, start),
+        )
+    };
+    validate_exclusion_target(&lines, &given, is_target)?;
 
     // Value **and** zone: `EXDATE;TZID=UTC:20260908T090000` does not exclude
-    // the 09:00 Shanghai occurrence. An equivalent exclusion written in another
-    // form is added again, which is redundant but harmless.
-    let already_excluded = recurrence_dates(&event_lines(&lines), "EXDATE")
-        .iter()
-        .any(|date| date.value == value && date.tzid == exdate.tzid);
-    let removed_override = remove_overrides(&mut lines, |value| forms.contains(&value));
+    // the 09:00 Shanghai occurrence.
+    let already_excluded = start.as_ref().map_or_else(
+        || {
+            recurrence_dates(&event_lines(&lines), "EXDATE")
+                .iter()
+                .any(|date| date.value == exdate.value && date.tzid == exdate.tzid)
+        },
+        |start| is_excluded(&lines, start),
+    );
+    let removed_override = remove_overrides(&mut lines, is_target);
     if already_excluded && !removed_override {
         return Ok(Exclusion {
             ics: None,
             already_excluded,
             removed_override,
             exdate,
+            start,
         });
     }
     if !already_excluded {
@@ -1717,7 +1731,38 @@ fn exclude_occurrence(
         already_excluded,
         removed_override,
         exdate,
+        start,
     })
+}
+
+/// When the occurrence that `line` names begins. Stalwart reads a local time
+/// without a zone as UTC, not in the default zone.
+fn stored_start(line: &str) -> Option<Temporal> {
+    let (head, value) = split_property(line)?;
+    let value = value.trim();
+    if parameter_value(head, "TZID").is_none() && value.contains('T') && !value.ends_with('Z') {
+        return parse_ical_temporal(head, &format!("{value}Z"));
+    }
+    parse_ical_temporal(head, value)
+}
+
+/// Whether `line`, a `RECURRENCE-ID` or `EXDATE` with one value, names the
+/// occurrence that begins at `start`.
+fn is_start(line: &str, start: &Temporal) -> bool {
+    let Temporal::Date(day) = start else {
+        return stored_start(line).as_ref() == Some(start);
+    };
+    // Some programs write a day as its midnight. With a zone it means nothing.
+    split_property(line).is_some_and(|(head, value)| {
+        parameter_value(head, "TZID").is_none() && leading_day(value) == Some(*day)
+    })
+}
+
+/// Whether the series leaves out the occurrence that begins at `start`.
+fn is_excluded(lines: &[String], start: &Temporal) -> bool {
+    recurrence_dates(&event_lines(lines), "EXDATE")
+        .iter()
+        .any(|date| is_start(&occurrence_property("EXDATE", date), start))
 }
 
 fn occurrence_property(name: &str, date: &RecurrenceDate) -> String {
@@ -1749,7 +1794,7 @@ fn series_occurrence(lines: &[String], recurrence_id: &str) -> Result<Recurrence
         ));
     }
     let start = properties(&master, "DTSTART");
-    let Some((dtstart_head, _)) = start.first().and_then(|line| split_property(line)) else {
+    let Some((dtstart_head, dtstart)) = start.first().and_then(|line| split_property(line)) else {
         return Err(CaldavError::InvalidInput(
             "series master has no DTSTART".to_owned(),
         ));
@@ -1771,11 +1816,21 @@ fn series_occurrence(lines: &[String], recurrence_id: &str) -> Result<Recurrence
             Some(local.format("%Y%m%dT%H%M%S").to_string())
         });
     let mut value = local.unwrap_or_else(|| recurrence_id.to_owned());
-    // Stalwart expands a day to midnight UTC.
-    if event_from_lines(&master, String::new()).all_day
-        && let Some(day) = value.strip_suffix("T000000Z")
-    {
-        value = day.to_owned();
+    if event_from_lines(&master, String::new()).all_day {
+        // Stalwart expands a day to midnight UTC.
+        if value.trim_end_matches('Z').ends_with("T000000") {
+            value.truncate(8);
+        }
+    } else if zone.is_none() && value.len() == 15 {
+        // A series in UTC has no local times, so the value is in the default
+        // zone; one without a zone holds such values itself, meant as UTC.
+        value = if dtstart.trim().ends_with('Z') {
+            parse_ical_temporal("DTSTART", &value)
+                .and_then(|start| temporal_to_utc(&start, "UTC").ok())
+                .map_or(value, format_dav_utc)
+        } else {
+            value + "Z"
+        };
     }
     let is_date = !value.contains('T');
     Ok(RecurrenceDate {
@@ -1817,12 +1872,8 @@ struct Occurrence {
 }
 
 fn find_occurrence(lines: &[String], recurrence_id: &str) -> Result<Occurrence, CaldavError> {
-    let mut date = series_occurrence(lines, recurrence_id)?;
-    let mut line = occurrence_property("RECURRENCE-ID", &date);
-    let instant = |line: &str| {
-        let (head, value) = split_property(line)?;
-        parse_ical_temporal(head, value)
-    };
+    let date = series_occurrence(lines, recurrence_id)?;
+    let line = occurrence_property("RECURRENCE-ID", &date);
     let unreadable = || {
         CaldavError::InvalidInput(
             "cannot read the start of this series; its time zone may be unknown. Give the series a \
@@ -1830,7 +1881,7 @@ fn find_occurrence(lines: &[String], recurrence_id: &str) -> Result<Occurrence, 
                 .to_owned(),
         )
     };
-    let start = instant(&line).ok_or_else(unreadable)?;
+    let start = stored_start(&line).ok_or_else(unreadable)?;
     let master = event_lines(lines);
     let series = event_from_lines(&master, String::new());
     if series.all_day != date.is_date {
@@ -1839,24 +1890,6 @@ fn find_occurrence(lines: &[String], recurrence_id: &str) -> Result<Occurrence, 
                 .to_owned(),
         ));
     }
-    // Stalwart reads a local time without a zone as UTC, not in the default zone.
-    if let Temporal::Instant(at) = start
-        && date.tzid.is_none()
-    {
-        date.value = format_dav_utc(at);
-        line = occurrence_property("RECURRENCE-ID", &date);
-    }
-    let is_target = |line: &str| {
-        // Other clients may name a day of an all-day series by its midnight.
-        if date.is_date {
-            split_property(line).is_some_and(|(head, value)| {
-                parameter_value(head, "TZID").is_none()
-                    && value.get(..8) == Some(date.value.as_str())
-            })
-        } else {
-            instant(line).is_some_and(|other| other == start)
-        }
-    };
     let position = lines.iter().enumerate().position(|(index, line)| {
         line.eq_ignore_ascii_case("BEGIN:VEVENT")
             && properties(
@@ -1864,7 +1897,7 @@ fn find_occurrence(lines: &[String], recurrence_id: &str) -> Result<Occurrence, 
                 "RECURRENCE-ID",
             )
             .first()
-            .is_some_and(|line| is_target(line))
+            .is_some_and(|line| is_start(line, &start))
     });
     let component = if let Some(position) = position {
         component_lines(lines, position)
@@ -1999,10 +2032,20 @@ fn patch_occurrence(
     Ok((format!("{}\r\n", lines.join("\r\n")), changed))
 }
 
+/// RFC 3339, with or without the seconds.
+fn with_offset(value: &str) -> chrono::ParseResult<DateTime<chrono::FixedOffset>> {
+    DateTime::parse_from_rfc3339(value).or_else(|error| {
+        let value = value
+            .strip_suffix(['Z', 'z'])
+            .map_or_else(|| value.to_owned(), |local| format!("{local}+00:00"));
+        DateTime::parse_from_str(&value, "%Y-%m-%dT%H:%M%:z").map_err(|_| error)
+    })
+}
+
 /// A start as other fields write it, such as `2026-09-01T09:00:00+08:00`, in
 /// the form of a `RECURRENCE-ID`. Anything else comes back as it is.
 fn ical_start(value: &str) -> Cow<'_, str> {
-    if let Ok(moment) = DateTime::parse_from_rfc3339(value) {
+    if let Ok(moment) = with_offset(value) {
         return moment
             .with_timezone(&Utc)
             .format("%Y%m%dT%H%M%SZ")
@@ -2036,15 +2079,18 @@ fn is_ical_start(value: &str) -> bool {
 /// Refuse a target whose override carries `RANGE=THISANDFUTURE`: excluding one
 /// occurrence is not what that override describes.
 ///
-/// A value type that differs from `DTSTART` and the first occurrence of the
-/// series are both accepted: Stalwart matches an exclusion by instant.
-fn validate_exclusion_target(lines: &[String], forms: &[&str; 2]) -> Result<(), CaldavError> {
-    if let Some(range) = override_range(lines, forms) {
+/// The first occurrence of the series is accepted: Stalwart matches an exclusion
+/// by instant.
+fn validate_exclusion_target(
+    lines: &[String],
+    given: &str,
+    is_target: impl Fn(&str) -> bool,
+) -> Result<(), CaldavError> {
+    if let Some(range) = override_range(lines, is_target) {
         return Err(CaldavError::InvalidInput(format!(
-            "the override for {} carries RANGE={range}, which applies to that \
+            "the override for {given} carries RANGE={range}, which applies to that \
              occurrence and every later one. Excluding it is not the same operation and is not \
-             supported",
-            forms[0]
+             supported"
         )));
     }
     Ok(())
@@ -2074,17 +2120,17 @@ fn all_attendees(lines: &[String]) -> Vec<String> {
     attendees
 }
 
-/// The `RANGE` parameter on the override whose `RECURRENCE-ID` is one of `forms`.
-fn override_range(lines: &[String], forms: &[&str; 2]) -> Option<String> {
+/// The `RANGE` parameter on the override whose `RECURRENCE-ID` line is a target.
+fn override_range(lines: &[String], is_target: impl Fn(&str) -> bool) -> Option<String> {
     lines.iter().find_map(|line| {
-        let (head, value) = split_property(line)?;
-        (property_name(head).eq_ignore_ascii_case("RECURRENCE-ID") && forms.contains(&value.trim()))
+        let (head, _) = split_property(line)?;
+        (property_name(head).eq_ignore_ascii_case("RECURRENCE-ID") && is_target(line))
             .then(|| parameter_value(head, "RANGE").map(str::to_uppercase))
             .flatten()
     })
 }
 
-/// Remove **every** `VEVENT` whose `RECURRENCE-ID` value is a target, not just
+/// Remove **every** `VEVENT` whose `RECURRENCE-ID` line is a target, not just
 /// the first.
 ///
 /// Duplicate overrides for one occurrence are invalid iCalendar, but one left
@@ -2108,9 +2154,9 @@ fn remove_overrides(lines: &mut Vec<String>, is_target: impl Fn(&str) -> bool) -
             }
             start = None;
         } else if start.is_some()
-            && let Some((head, value)) = split_property(&lines[index])
+            && let Some((head, _)) = split_property(&lines[index])
             && property_name(head).eq_ignore_ascii_case("RECURRENCE-ID")
-            && is_target(value.trim())
+            && is_target(&lines[index])
         {
             matches = true;
         }
@@ -2155,10 +2201,10 @@ fn remove_overrides_after_end(lines: &mut Vec<String>, rule: &str, zone: &str) {
                 (Temporal::Instant(at), Temporal::Instant(until)) => at > until,
                 (Temporal::Date(_), Temporal::Instant(_)) => false,
             };
-            (after && !is_added(&start, value)).then(|| value.trim().to_owned())
+            (after && !is_added(&start, value)).then_some(line)
         })
         .collect();
-    remove_overrides(lines, |value| late.iter().any(|late| late == value));
+    remove_overrides(lines, |line| late.iter().any(|late| late == line));
 }
 
 /// The day that an iCalendar date or time begins with.
@@ -3090,7 +3136,7 @@ fn parse_input_temporal(value: &str, timezone: &str) -> Result<Temporal, CaldavE
     if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
         return Ok(Temporal::Date(date));
     }
-    if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
+    if let Ok(timestamp) = with_offset(value) {
         return Ok(Temporal::Instant(timestamp.with_timezone(&Utc)));
     }
     for format in [
@@ -3104,7 +3150,7 @@ fn parse_input_temporal(value: &str, timezone: &str) -> Result<Temporal, CaldavE
         }
     }
     Err(CaldavError::InvalidInput(format!(
-        "timestamp {value:?} must be RFC 3339, local YYYY-MM-DDTHH:MM:SS, or YYYY-MM-DD"
+        "timestamp {value:?} must be RFC 3339, local YYYY-MM-DDTHH:MM, or YYYY-MM-DD"
     )))
 }
 
@@ -5195,6 +5241,59 @@ mod tests {
         assert_eq!(events[1].location.as_deref(), Some("Room 2"));
         assert_eq!(events[1].start.as_deref(), Some("2026-08-08T06:00:00Z"));
         assert_eq!(events[0].location, None);
+    }
+
+    #[test]
+    fn a_deletion_reads_the_start_as_the_server_does() {
+        crate::timezone::TEST_TZ.set(Some("Asia/Singapore"));
+        let series = |start: &str, more: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\n{start}\r\nRRULE:FREQ=WEEKLY\r\n\
+                 {more}END:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let utc = series("DTSTART:20260801T010000Z", "");
+        let floating = series("DTSTART:20260801T090000", "");
+        let days = series("DTSTART;VALUE=DATE:20260801", "");
+        for (ics, given, written) in [
+            (&utc, "2026-08-15T09:00", "EXDATE:20260815T010000Z\r\n"),
+            (&utc, "2026-08-15T01:00Z", "EXDATE:20260815T010000Z\r\n"),
+            (
+                &utc,
+                "2026-08-15T09:00+08:00",
+                "EXDATE:20260815T010000Z\r\n",
+            ),
+            (&floating, "20260815T090000", "EXDATE:20260815T090000\r\n"),
+            (&floating, "20260815T090000Z", "EXDATE:20260815T090000\r\n"),
+            (&days, "20260815T000000", "EXDATE;VALUE=DATE:20260815\r\n"),
+        ] {
+            let exclusion = exclude_occurrence(ics, given, false).unwrap();
+            let ics = exclusion.ics.unwrap();
+            assert!(ics.contains(written), "{given}: {ics}");
+        }
+    }
+
+    /// Other programs name the same start in another form.
+    #[test]
+    fn a_deletion_finds_overrides_and_exclusions_by_their_instant() {
+        for id in [
+            "RECURRENCE-ID:20260815T010000Z",
+            "RECURRENCE-ID;TZID=Asia/Tokyo:20260815T100000",
+        ] {
+            let ics = WEEKLY_SERIES.replace(
+                "END:VCALENDAR",
+                &format!(
+                    "BEGIN:VEVENT\r\nUID:x\r\n{id}\r\nDTSTART:20260817T010000Z\r\nEND:VEVENT\r\n\
+                     END:VCALENDAR"
+                ),
+            );
+            let exclusion = exclude_occurrence(&ics, "2026-08-15T09:00", false).unwrap();
+            assert!(exclusion.removed_override, "{id}");
+            assert!(!exclusion.ics.unwrap().contains("20260817"), "{id}");
+        }
+        let removed = WEEKLY_SERIES.replacen("RRULE:", "EXDATE:20260815T010000Z\r\nRRULE:", 1);
+        let exclusion = exclude_occurrence(&removed, "20260815T090000", false).unwrap();
+        assert!(exclusion.already_excluded && exclusion.ics.is_none());
     }
 
     /// Without the `Z`, Stalwart would show an extra event.

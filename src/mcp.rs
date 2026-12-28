@@ -306,7 +306,7 @@ struct ListEventsParams {
     /// Calendar href returned by `list_calendars`. Omit for all calendars.
     #[serde(default)]
     calendar_href: Option<String>,
-    /// Inclusive window start: RFC 3339, local YYYY-MM-DDTHH:MM:SS, or YYYY-MM-DD. Defaults to today.
+    /// Inclusive window start: RFC 3339, local YYYY-MM-DDTHH:MM, or YYYY-MM-DD. Defaults to today.
     #[serde(default)]
     start: Option<String>,
     /// Exclusive window end, in the same forms. Defaults to seven days after `start`.
@@ -362,7 +362,7 @@ struct CreateEventParams {
     calendar_href: String,
     /// Title of the event.
     summary: String,
-    /// RFC 3339, local YYYY-MM-DDTHH:MM:SS, or YYYY-MM-DD for an all-day event.
+    /// RFC 3339, local YYYY-MM-DDTHH:MM, or YYYY-MM-DD for an all-day event.
     start: String,
     /// Exclusive end. Use the following date for a one-day all-day event.
     end: String,
@@ -452,8 +452,8 @@ struct DeleteOccurrenceParams {
     /// `href` by `list_events` or `get_event_raw`.
     event_href: String,
     /// The occurrence's **original** start: `recurrence_id_value` from
-    /// `list_events`, or the value the `RRULE` generates, such as
-    /// `20260901T090000`. Never a moved start.
+    /// `list_events`, or its start such as `2026-09-01T09:00`. Never a moved
+    /// start.
     recurrence_id: String,
     /// `ETag` to guard the write with. Defaults to the one read immediately
     /// before writing.
@@ -471,7 +471,7 @@ struct UpdateOccurrenceParams {
     /// Href of the event, as returned in `href` by `list_events`.
     event_href: String,
     /// The occurrence's **original** start: `recurrence_id_value` from
-    /// `list_events`, or its start such as `20260901T090000`. Never a moved
+    /// `list_events`, or its start such as `2026-09-01T09:00`. Never a moved
     /// start.
     recurrence_id: String,
     /// `ETag` to guard the write with. Defaults to the one read immediately
