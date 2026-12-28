@@ -146,7 +146,7 @@ mod tests {
     async fn a_failed_connection_names_the_cause_but_not_the_address() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        let get = || {
+        let get = |address: std::net::SocketAddr| {
             reqwest::Client::builder()
                 .timeout(std::time::Duration::from_millis(50))
                 .build()
@@ -154,10 +154,10 @@ mod tests {
                 .get(format!("http://{address}/user@example.org"))
                 .send()
         };
-        let slow = transport(&get().await.unwrap_err());
+        let slow = transport(&get(address).await.unwrap_err());
         assert!(slow.contains("in time"), "{slow}");
-        drop(listener);
-        let refused = transport(&get().await.unwrap_err());
+        // Nobody listens there; the port of `listener` could go to another test.
+        let refused = transport(&get(([127, 0, 0, 1], 1).into()).await.unwrap_err());
         assert!(refused.contains("cannot be reached ("), "{refused}");
         assert!(!format!("{slow}{refused}").contains("example.org"));
     }

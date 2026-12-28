@@ -125,10 +125,13 @@ pub fn short_errors(
     match response {
         Ok(CallToolResponse::Complete(mut result)) if result.is_error == Some(true) => {
             for block in &mut result.content {
-                if let ContentBlock::Text(content) = block
-                    && let Some(short) = shortened(&content.text)
-                {
-                    content.text = short;
+                if let ContentBlock::Text(content) = block {
+                    if let Some(plain) = in_plain_words(&content.text) {
+                        content.text = plain;
+                    }
+                    if let Some(short) = shortened(&content.text) {
+                        content.text = short;
+                    }
                 }
             }
             Ok(CallToolResponse::Complete(result))
@@ -141,6 +144,32 @@ pub fn short_errors(
         }
         other => other,
     }
+}
+
+/// The library's error about a field inside an argument, without its jargon
+/// and without second spellings such as `forwardTo` beside `forward_to`.
+fn in_plain_words(text: &str) -> Option<String> {
+    const LIST: &str = "expected one of ";
+    let reason = text.strip_prefix("failed to deserialize parameters: ")?;
+    let names_at = reason.find(LIST).map_or(reason.len(), |at| at + LIST.len());
+    let (start, names) = reason.split_at(names_at);
+    let names: Vec<&str> = names.split(", ").collect();
+    let second_spelling = |name: &str| {
+        let mut snake = String::new();
+        for letter in name.chars() {
+            if letter.is_ascii_uppercase() {
+                snake.push('_');
+            }
+            snake.push(letter.to_ascii_lowercase());
+        }
+        snake != name && names.contains(&snake.as_str())
+    };
+    let kept: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|name| !second_spelling(name))
+        .collect();
+    Some(format!("The tool did not run: {start}{}", kept.join(", ")))
 }
 
 fn shortened(text: &str) -> Option<String> {
@@ -296,6 +325,24 @@ mod tests {
             assert!(text.len() < LONGEST_ERROR + 20, "{}", text.len());
             assert!(text.starts_with('`') && text.ends_with("call `list_books`"));
         }
+    }
+
+    #[test]
+    fn an_error_of_the_library_is_put_in_plain_words() {
+        let plain = |reason: &str| {
+            in_plain_words(&format!("failed to deserialize parameters: {reason}"))
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            plain("unknown field `asRead`, expected one of `as_read`, `sendTo`, `send_to`, `URL`"),
+            "The tool did not run: unknown field `asRead`, \
+             expected one of `as_read`, `send_to`, `URL`"
+        );
+        assert_eq!(
+            plain("invalid type: string \"5\", expected u32"),
+            "The tool did not run: invalid type: string \"5\", expected u32"
+        );
+        assert_eq!(in_plain_words("the folder is gone"), None);
     }
 
     #[test]
