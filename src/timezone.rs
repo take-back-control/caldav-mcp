@@ -59,6 +59,15 @@ pub fn named_zone(name: &str) -> Option<Tz> {
     name.parse().ok().or_else(windows)
 }
 
+/// Whether a zone is UTC under any of its names. `Europe/London` is not.
+pub fn is_utc(zone: Tz) -> bool {
+    let name = zone.name();
+    matches!(
+        name.strip_prefix("Etc/").unwrap_or(name),
+        "UTC" | "UCT" | "GMT" | "GMT0" | "GMT+0" | "GMT-0" | "Greenwich" | "Universal" | "Zulu"
+    )
+}
+
 /// Windows zone names with the IANA zone that Unicode CLDR gives for each
 /// (`windowsZones.xml`, territory 001).
 const WINDOWS_ZONES: &[(&str, &str)] = &[

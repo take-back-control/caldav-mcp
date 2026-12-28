@@ -2142,8 +2142,11 @@ fn refuse_unclear_override(
     let in_utc = properties(&master, "DTSTART").iter().any(|line| {
         split_property(line).is_some_and(|(head, value)| {
             value.trim().ends_with('Z')
-                || parameter_value(head, "TZID")
-                    .is_some_and(|zone| matches!(zone, "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT"))
+                || parameter_value(head, "TZID").is_some_and(|zone| {
+                    // An unknown zone may be UTC under another name.
+                    crate::timezone::named_zone(zone)
+                        .map_or_else(|| date.value.ends_with('Z'), crate::timezone::is_utc)
+                })
         })
     });
     let unclear = event_components(lines)
@@ -5432,8 +5435,13 @@ mod tests {
                 ":20260809T230000Z",
             );
         assert!(utc.contains("DTSTART:2026"), "{utc}");
-        let named = utc.replace(":20260809T230000Z", ";TZID=Etc/UTC:20260809T230000");
-        assert!(exclude_occurrence(&named, "20260813T230000Z", false).is_err());
+        // An unknown zone may be UTC as well.
+        for zone in ["Etc/UTC", "Zulu", "tzone//Microsoft/Utc"] {
+            let named = format!(";TZID={zone}:20260809T230000");
+            let named = utc.replace(":20260809T230000Z", &named);
+            let refused = exclude_occurrence(&named, "20260813T230000Z", false);
+            assert!(refused.is_err(), "{zone}");
+        }
         let floating = utc.replace(":20260809T230000Z", ":20260810T090000");
         assert!(find_occurrence(&unfold_ical_lines(&floating), "20260815T090000").is_ok());
         assert!(exclude_occurrence(&utc, "20260813T230000Z", false).is_err());
