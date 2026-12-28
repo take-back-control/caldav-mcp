@@ -1702,6 +1702,10 @@ fn exclude_occurrence(
         .any(|line| is_target(&line))
     {
         refuse_unclear_override(&lines, &exdate, start.as_ref())?;
+        // The server cannot be asked about a zone it does not know either.
+        if start.is_none() && !own_time && has_one_time_of_day(&lines) {
+            return Err(no_such_occurrence(&given));
+        }
     }
 
     // Value **and** zone: `EXDATE;TZID=UTC:20260908T090000` does not exclude
@@ -1853,6 +1857,20 @@ fn series_occurrence(lines: &[String], recurrence_id: &str) -> Result<Recurrence
         value,
         is_date,
     })
+}
+
+/// Whether every occurrence starts at the time of day of `DTSTART`.
+fn has_one_time_of_day(lines: &[String]) -> bool {
+    let master = direct_event_properties(&event_lines(lines));
+    let varies = |rule: &String| {
+        let rule = rule.to_ascii_uppercase();
+        [
+            "BYHOUR", "BYMINUTE", "BYSECOND", "HOURLY", "MINUTELY", "SECONDLY",
+        ]
+        .iter()
+        .any(|part| rule.contains(part))
+    };
+    properties(&master, "RDATE").is_empty() && !properties(&master, "RRULE").iter().any(varies)
 }
 
 fn no_such_occurrence(start: &str) -> CaldavError {
@@ -2132,13 +2150,20 @@ fn refuse_unclear_override(
             let same_zone = zone.is_some() && zone == date.tzid.as_deref();
             let clear = match start {
                 Some(Temporal::Date(_)) => is_day(head, value),
-                Some(Temporal::Instant(_)) => stored_start(line).is_some(),
+                Some(Temporal::Instant(_)) => {
+                    matches!(stored_start(line), Some(Temporal::Instant(_)))
+                }
                 None => false,
             };
-            // No zone is more than a day away.
+            // Two zones can be two calendar days apart. A plain day is the day.
+            let reach = if date.is_date || value.contains('T') {
+                2
+            } else {
+                0
+            };
             let near = leading_day(value)
                 .zip(day)
-                .is_none_or(|(other, day)| (other - day).num_days().abs() <= 1);
+                .is_none_or(|(other, day)| (other - day).num_days().abs() <= reach);
             near && !same_zone && !clear
         });
     unclear.map_or(Ok(()), |line| {
@@ -5378,6 +5403,16 @@ mod tests {
         assert!(!exclusion.removed_override);
         let exclusion = exclude_occurrence(daily, "20260814T090000", false).unwrap();
         assert!(exclusion.removed_override);
+        assert!(exclude_occurrence(daily, "20260815T100000", false).is_err());
+        // A plain day in a series with times is that day.
+        let mixed = daily
+            .replace(
+                "ID;TZID=Customized Time Zone:20260814T090000",
+                "ID;VALUE=DATE:20260814",
+            )
+            .replace("Customized Time Zone", "Asia/Shanghai");
+        assert!(exclude_occurrence(&mixed, "20260814T090000", false).is_err());
+        assert!(exclude_occurrence(&mixed, "20260815T090000", false).is_ok());
         // An edited day written as a time could be this day or the next one.
         let days = daily
             .replace(
