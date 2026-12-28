@@ -2075,6 +2075,129 @@ fn moved_end(event: &[String], start: &Temporal) -> Option<Temporal> {
     }
 }
 
+/// The zone and the local time of a property such as `DTSTART`.
+fn local_time(line: &str) -> Option<(&str, NaiveDateTime)> {
+    let (head, value) = split_property(line)?;
+    let (zone, value) = match (parameter_value(head, "TZID"), value.strip_suffix('Z')) {
+        (Some(zone), None) => (zone, value),
+        (None, Some(value)) => ("Z", value),
+        _ => return None,
+    };
+    let time = NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok()?;
+    Some((zone, time))
+}
+
+/// `line` with another local time and all its parameters.
+fn with_local_time(line: &str, time: NaiveDateTime) -> Option<String> {
+    let (head, value) = split_property(line)?;
+    let utc = if value.ends_with('Z') { "Z" } else { "" };
+    Some(format!("{head}:{}{utc}", time.format("%Y%m%dT%H%M%S")))
+}
+
+/// A series got a new time of day in `lines`; `before` is its main event as it
+/// was. Its removed, added and edited occurrences are named by their old start,
+/// so they get the new time as well. One that was moved by hand keeps its own
+/// time. `None` when that is not certain to work: `lines` is not to be used
+/// then.
+fn move_named_occurrences(lines: &mut [String], before: &[String]) -> Option<()> {
+    let of = |event: &[String], name: &str| properties(event, name).into_iter().next();
+    let after = direct_event_properties(&event_lines(lines));
+    let (old_line, new_line) = (of(before, "DTSTART")?, of(&after, "DTSTART")?);
+    let ((zone, old), (new_zone, new)) = (local_time(&old_line)?, local_time(&new_line)?);
+    let rule = of(&after, "RRULE").unwrap_or_default().to_uppercase();
+    if zone != new_zone
+        || old.date() != new.date()
+        || ["BYHOUR", "BYMINUTE", "BYSECOND"]
+            .iter()
+            .any(|part| rule.contains(part))
+    {
+        return None;
+    }
+    let events: Vec<usize> = (0..lines.len())
+        .filter(|at| lines[*at].eq_ignore_ascii_case("BEGIN:VEVENT"))
+        .collect();
+    for begin in events {
+        let mut places = Vec::new();
+        let mut depth = 0_u32;
+        for (at, line) in lines.iter().enumerate().skip(begin + 1) {
+            if line.starts_with("BEGIN:") {
+                depth += 1;
+            } else if line.starts_with("END:") {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            } else if depth == 0 {
+                let name = property_name(line.split(':').next()?).to_uppercase();
+                places.push((name, at));
+            }
+        }
+        let place = |name: &str| {
+            places
+                .iter()
+                .find(|(one, _)| one == name)
+                .map(|(_, at)| *at)
+        };
+
+        for (name, at) in &places {
+            if name != "EXDATE" && name != "RDATE" {
+                continue;
+            }
+            let (head, values) = split_property(&lines[*at])?;
+            let mut moved = Vec::new();
+            for value in values.split(',') {
+                let line = format!("{head}:{value}");
+                let (its_zone, time) = local_time(&line)?;
+                if its_zone != zone || (name == "EXDATE" && time.time() != old.time()) {
+                    return None;
+                }
+                let time = if time.time() == old.time() {
+                    time.date().and_time(new.time())
+                } else {
+                    time
+                };
+                let line = with_local_time(&line, time)?;
+                moved.push(split_property(&line)?.1.to_owned());
+            }
+            lines[*at] = format!("{head}:{}", moved.join(","));
+        }
+
+        let Some(id_at) = place("RECURRENCE-ID") else {
+            continue;
+        };
+        let id_line = lines[id_at].clone();
+        let (id_zone, id) = local_time(&id_line)?;
+        if id_zone != zone
+            || id.time() != old.time()
+            || parameter_value(split_property(&id_line)?.0, "RANGE").is_some()
+        {
+            return None;
+        }
+        let new_id = id.date().and_time(new.time());
+        lines[id_at] = with_local_time(&id_line, new_id)?;
+        let start_at = place("DTSTART")?;
+        let start_line = lines[start_at].clone();
+        let (start_zone, start) = local_time(&start_line)?;
+        if start_zone != zone {
+            return None;
+        }
+        if start != id {
+            continue;
+        }
+        lines[start_at] = with_local_time(&start_line, new_id)?;
+        if let Some(end_at) = place("DTEND") {
+            let end_line = lines[end_at].clone();
+            let (end_zone, end) = local_time(&end_line)?;
+            if end_zone != zone {
+                return None;
+            }
+            // Whoever had the old length gets the new one in `patch_overrides`.
+            lines[end_at] = with_local_time(&end_line, new_id.checked_add_signed(end - start)?)?;
+        }
+    }
+    Some(())
+}
+
 /// An object with only this event.
 fn alone(component: &[String]) -> String {
     let mut lines = vec!["BEGIN:VCALENDAR", "BEGIN:VEVENT"];
@@ -2765,11 +2888,16 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
                 && parse_ical_events(ics, "")
                     .iter()
                     .any(|event| event.is_override));
-        if tied && (&before.start, &before.timezone) != (&after.start, &after.timezone) {
+        if tied
+            && (&before.start, &before.timezone) != (&after.start, &after.timezone)
+            && move_named_occurrences(&mut lines, &master).is_none()
+        {
             return Err(CaldavError::InvalidInput(
-                "cannot change the start of this series: it has removed, added or edited \
-                 occurrences (EXDATE, RDATE or RECURRENCE-ID), which would come back, stay at \
-                 the old time or appear twice. Create a new series and delete this one instead"
+                "cannot change the start of this series like this: it has removed, added or \
+                 edited occurrences (EXDATE, RDATE or RECURRENCE-ID), which would come back, stay \
+                 at the old time or appear twice. A new time of day works, with the day and the \
+                 time zone of the first occurrence as they are; for another day create a new \
+                 series and delete this one"
                     .to_owned(),
             ));
         }
@@ -2912,6 +3040,25 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
             };
             let rule = rule.replacen(until, &format!("UNTIL={new_until}"), 1);
             replace_event_property(&mut lines, "RRULE", vec![format!("RRULE:{rule}")]);
+        } else if let Some(Temporal::Instant(before)) = before
+            && let Temporal::Instant(after) = after
+            && let Some(until) = rule.split(';').find(|part| is_until(part))
+        {
+            // Another time of day: an end between the old and the new time
+            // would drop the last occurrence or let one more in.
+            let old_zone = stored_zone.unwrap_or(default_tz);
+            let old = before
+                .with_timezone(&parse_timezone(old_zone)?)
+                .naive_local();
+            let new = after.with_timezone(&parse_timezone(zone)?).naive_local();
+            if old != new
+                && old.date() == new.date()
+                && let Some(day) = last_day(&until[6..], &Temporal::Instant(before), old_zone)
+            {
+                let new_until = format!("UNTIL={}", end_of_day(day, zone)?);
+                let rule = rule.replacen(until, &new_until, 1);
+                replace_event_property(&mut lines, "RRULE", vec![format!("RRULE:{rule}")]);
+            }
         }
     }
     // An object without a master holds unrelated single occurrences.
@@ -3835,6 +3982,100 @@ mod tests {
         );
     }
 
+    /// Patches the times of day of a series in Berlin that starts on 5 January
+    /// 2027, 18:30 to 19:30, with these other lines.
+    fn retimed(more: &str, overrides: &str, start: &str, end: Option<&str>) -> String {
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART;TZID=Europe/Berlin:20270105T183000\r\n\
+             DTEND;TZID=Europe/Berlin:20270105T193000\r\n{more}\r\nEND:VEVENT\r\n{overrides}END:VCALENDAR\r\n"
+        );
+        let patch = EventPatch {
+            start: Some(start.to_owned()),
+            end: end.map(ToOwned::to_owned),
+            ..EventPatch::default()
+        };
+        patch_ics(&ics, &patch).unwrap_or_else(|error| error.to_string())
+    }
+
+    #[test]
+    fn a_new_time_of_day_takes_the_changed_occurrences_along() {
+        let edited = |id: &str, start: &str, end: &str| {
+            format!(
+                "BEGIN:VEVENT\r\nUID:u\r\nRECURRENCE-ID;TZID=Europe/Berlin:{id}\r\n\
+                 DTSTART;TZID=Europe/Berlin:{start}\r\nDTEND;TZID=Europe/Berlin:{end}\r\nEND:VEVENT\r\n"
+            )
+        };
+        let overrides = [
+            // Moved by hand, renamed only, and longer.
+            edited("20270112T183000", "20270113T200000", "20270113T210000"),
+            edited("20270126T183000", "20270126T183000", "20270126T193000"),
+            edited("20270202T183000", "20270202T183000", "20270202T213000"),
+        ]
+        .concat();
+        let more = "RRULE:FREQ=WEEKLY\r\n\
+                    EXDATE;TZID=Europe/Berlin:20270119T183000,20270209T183000\r\n\
+                    RDATE;TZID=Europe/Berlin:20270121T183000,20270122T080000";
+        let ics = retimed(
+            more,
+            &overrides,
+            "2027-01-05T19:00",
+            Some("2027-01-05T20:30"),
+        );
+        for line in [
+            "DTSTART;TZID=Europe/Berlin:20270105T190000",
+            "DTEND;TZID=Europe/Berlin:20270105T203000",
+            "EXDATE;TZID=Europe/Berlin:20270119T190000,20270209T190000",
+            "RDATE;TZID=Europe/Berlin:20270121T190000,20270122T080000",
+            "RECURRENCE-ID;TZID=Europe/Berlin:20270112T190000",
+            "DTSTART;TZID=Europe/Berlin:20270113T200000",
+            "DTEND;TZID=Europe/Berlin:20270113T213000",
+            "RECURRENCE-ID;TZID=Europe/Berlin:20270126T190000",
+            "DTSTART;TZID=Europe/Berlin:20270126T190000",
+            "DTEND;TZID=Europe/Berlin:20270126T203000",
+            "DTSTART;TZID=Europe/Berlin:20270202T190000",
+            "DTEND;TZID=Europe/Berlin:20270202T220000",
+        ] {
+            assert!(ics.contains(&format!("{line}\r\n")), "{line}\n{ics}");
+        }
+        assert!(!ics.contains("T183000"), "{ics}");
+
+        // Not certain to work: another day, a rule or a name with a time of
+        // its own, a change that is meant for all later ones.
+        let later = overrides.replacen("RECURRENCE-ID;", "RECURRENCE-ID;RANGE=THISANDFUTURE;", 1);
+        for (more, overrides, start) in [
+            (more, &overrides, "2027-01-06T19:00"),
+            ("RRULE:FREQ=DAILY;BYHOUR=18", &overrides, "2027-01-05T19:00"),
+            (
+                "RRULE:FREQ=DAILY\r\nEXDATE:20270119T173000Z",
+                &String::new(),
+                "2027-01-05T19:00",
+            ),
+            ("RRULE:FREQ=WEEKLY", &later, "2027-01-05T19:00"),
+        ] {
+            let error = retimed(more, overrides, start, None);
+            assert!(error.contains("cannot change the start"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_new_time_of_day_keeps_the_last_occurrence() {
+        for (until, start, expected) in [
+            // The last start itself, as Outlook writes it.
+            ("20270209T173000Z", "2027-01-05T19:00", "20270209T225959Z"),
+            // One second before the next one, as after a split.
+            ("20270209T172959Z", "2027-01-05T18:00", "20270208T225959Z"),
+            ("20270209T225959Z", "2027-01-05T18:00", "20270209T225959Z"),
+            // Another day: the end stays.
+            ("20270209T173000Z", "2027-01-06T19:00", "20270209T173000Z"),
+        ] {
+            let ics = retimed(&format!("RRULE:FREQ=WEEKLY;UNTIL={until}"), "", start, None);
+            assert!(
+                ics.contains(&format!("UNTIL={expected}\r\n")),
+                "{until}: {ics}"
+            );
+        }
+    }
+
     #[test]
     fn a_series_with_changed_occurrences_keeps_its_start() {
         let with_override = WEEKLY_SERIES.to_owned();
@@ -3850,7 +4091,7 @@ mod tests {
         );
         for ics in [with_override, with_exdate, with_rdate_only] {
             let mut patch = EventPatch {
-                start: Some("2026-08-01T07:00:00".to_owned()),
+                start: Some("2026-08-02T07:00:00".to_owned()),
                 ..EventPatch::default()
             };
             let error = patch_ics(&ics, &patch).unwrap_err();

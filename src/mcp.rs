@@ -809,7 +809,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and update_occurrence changes a single one. Occurrences edited earlier keep a summary, description, location, length or status of their own, but cancelling the series cancels them too. The start of a series with removed, added or edited occurrences cannot be changed. In a meeting organized by somebody else only summary and description can be changed. Attendees may be mailed. Uses ETag concurrency control.",
+        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and update_occurrence changes a single one. Occurrences edited earlier keep a summary, description, location, length or status of their own, but cancelling the series cancels them too. A series with removed, added or edited occurrences can get a new time of day, but not another first day; an occurrence moved by hand keeps its time. In a meeting organized by somebody else only summary and description can be changed. Attendees may be mailed. Uses ETag concurrency control.",
         annotations(
             title = "Update event",
             read_only_hint = false,

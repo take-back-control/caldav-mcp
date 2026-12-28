@@ -7,6 +7,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Changed
 
+- A series with removed, added or edited occurrences can get a new time of day; they get it too, and one that was moved by hand stays. Before, this was refused.
 - An error about a field inside an argument reads "The tool did not run: …" and names each valid field once.
 - Errors say what is wrong with the calendar server and what to do: too many requests, not available, no space left, too large, unreachable, no answer in time. Before, most named only a number or the technical cause with the address.
 - The start page and the README name the current menus of Claude and ChatGPT.
@@ -17,6 +18,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Fixed
 
+- A series that ends exactly at its last start keeps that occurrence when it moves to a later time, and one that was split gets none added when it moves to an earlier one.
 - Several calls at the same time no longer fail with "HTTP 400". The calendar server takes only a few requests per person at once; the others now wait and are repeated.
 - **Security:** a search, list or free/busy question over several calendars keeps only what it answers with, and large answers are read one at a time. Many calendars with large descriptions could end the server for everybody, and an event file with thousands of events inside each other took seconds to edit; it is refused as damaged now.
 - A web page instead of an answer, such as the login or maintenance page of a proxy, is an error. Before, the calendar looked empty and a new event was reported as created.
