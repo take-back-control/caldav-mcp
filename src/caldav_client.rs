@@ -2144,8 +2144,7 @@ fn refuse_unclear_override(
             value.trim().ends_with('Z')
                 || parameter_value(head, "TZID").is_some_and(|zone| {
                     // An unknown zone may be UTC under another name.
-                    crate::timezone::named_zone(zone)
-                        .map_or_else(|| date.value.ends_with('Z'), crate::timezone::is_utc)
+                    crate::timezone::named_zone(zone).is_none_or(crate::timezone::is_utc)
                 })
         })
     });
@@ -5439,8 +5438,10 @@ mod tests {
         for zone in ["Etc/UTC", "Zulu", "tzone//Microsoft/Utc"] {
             let named = format!(";TZID={zone}:20260809T230000");
             let named = utc.replace(":20260809T230000Z", &named);
-            let refused = exclude_occurrence(&named, "20260813T230000Z", false);
-            assert!(refused.is_err(), "{zone}");
+            for id in ["20260813T230000Z", "20260813T230000"] {
+                let refused = exclude_occurrence(&named, id, false);
+                assert!(refused.is_err(), "{zone} {id}");
+            }
         }
         let floating = utc.replace(":20260809T230000Z", ":20260810T090000");
         assert!(find_occurrence(&unfold_ical_lines(&floating), "20260815T090000").is_ok());
