@@ -726,19 +726,23 @@ impl CaldavClient {
         start: &str,
         end: &str,
         remedy: &'static str,
-        keep: impl Fn(&Event) -> bool,
+        keep: impl Fn(&Event) -> bool + Sync,
     ) -> Result<Vec<Event>, CaldavError> {
         let calendars = self.list_calendars(token).await?;
         let mut found = Vec::new();
         let mut bytes = 0;
+        let keep = &keep;
         let mut queries = futures::stream::iter(calendars)
             .map(|calendar| async move {
-                let events = self.query_events(token, &calendar.href, start, end).await;
+                let mut events = self.query_events(token, &calendar.href, start, end).await;
+                if let Ok(events) = &mut events {
+                    events.retain(keep);
+                }
                 (calendar.name, events)
             })
             .buffered(FREE_BUSY_CONCURRENCY);
         while let Some((name, events)) = queries.next().await {
-            for event in events?.into_iter().filter(&keep) {
+            for event in events? {
                 bytes += text_bytes(&event);
                 found.push(Event {
                     calendar: Some(name.clone()),
@@ -3185,9 +3189,9 @@ fn patch_overrides(lines: &mut Vec<String>, before: &[String], patch: &EventPatc
 }
 
 fn unfold_ical_lines(ics: &str) -> Vec<String> {
-    let normalized = ics.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<String> = Vec::new();
-    for line in normalized.split('\n') {
+    // The empty piece inside a CRLF is skipped like any empty line.
+    for line in ics.split(['\r', '\n']) {
         if (line.starts_with(' ') || line.starts_with('\t')) && !lines.is_empty() {
             if let Some(previous) = lines.last_mut() {
                 previous.push_str(&line[1..]);
