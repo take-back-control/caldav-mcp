@@ -34,7 +34,7 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// which it keeps until it is parsed. Parsing needs several times the size of
 /// the response, so without this one user could use up the memory of all.
 const LARGE_RESPONSE_BYTES: usize = 1024 * 1024;
-const LARGE_RESPONSES: usize = 2;
+const LARGE_RESPONSES: usize = 1;
 const MAX_WINDOW_DAYS: i64 = 366;
 const MAX_SUMMARY_BYTES: usize = 1024;
 const MAX_DESCRIPTION_BYTES: usize = 256 * 1024;
@@ -1257,7 +1257,7 @@ impl CaldavClient {
             if let Some(body) = body {
                 request = request.body(body.to_owned());
             }
-            let response = request.send().await?;
+            let response = upstream::send(request).await?;
             let status = response.status();
             if status == StatusCode::UNAUTHORIZED {
                 self.evict(token);

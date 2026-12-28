@@ -16,6 +16,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Fixed
 
+- Several calls at the same time no longer fail with "HTTP 400". The calendar server takes only a few requests per person at once; the others now wait and are repeated.
 - **Security:** a search, list or free/busy question over several calendars keeps only what it answers with. Many calendars with large descriptions could end the server for everybody, and an event file with thousands of events inside each other took seconds to edit; it is refused as damaged now.
 - A web page instead of an answer, such as the login or maintenance page of a proxy, is an error. Before, the calendar looked empty and a new event was reported as created.
 - When the answer to a change or deletion gets lost, the error says that the change may have been made.

@@ -41,6 +41,37 @@ pub fn transport(error: &reqwest::Error) -> String {
     }
 }
 
+/// Sends `request`. Stalwart answers only a few requests per person at a time
+/// and refuses the others before it does anything, so those are repeated for a
+/// few seconds. Whatever is still refused then reads as "too many requests".
+pub async fn send(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    let mut wait = std::time::Duration::from_millis(100);
+    let mut request = request;
+    loop {
+        let again = request.try_clone();
+        let response = request.send().await?;
+        let is_short = response.content_length().is_some_and(|len| len < 4096);
+        if response.status() != reqwest::StatusCode::BAD_REQUEST || !is_short {
+            return Ok(response);
+        }
+        let headers = response.headers().clone();
+        let body = response.bytes().await?;
+        let mut answer = axum::http::Response::new(body);
+        *answer.status_mut() = reqwest::StatusCode::BAD_REQUEST;
+        *answer.headers_mut() = headers;
+        if !String::from_utf8_lossy(answer.body()).contains("maxConcurrentRequests") {
+            return Ok(answer.into());
+        }
+        *answer.status_mut() = reqwest::StatusCode::TOO_MANY_REQUESTS;
+        let Some(next) = again.filter(|_| wait.as_secs() < 5) else {
+            return Ok(answer.into());
+        };
+        tokio::time::sleep(wait).await;
+        wait *= 2;
+        request = next;
+    }
+}
+
 /// Whether the answer is a web page: a login or maintenance page of a proxy.
 /// An empty answer is none, whatever its label.
 pub fn is_web_page(headers: &reqwest::header::HeaderMap) -> bool {
@@ -71,6 +102,35 @@ mod tests {
         ] {
             assert!(status(code).contains(word), "{}", status(code));
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_refused_for_too_many_at_once_is_repeated() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        let limit =
+            r#"{"type":"urn:ietf:params:jmap:error:limit","limit":"maxConcurrentRequests"}"#;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(limit))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(201))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let http = reqwest::Client::new();
+        let put = send(http.put(server.uri()).body("x")).await.unwrap();
+        assert_eq!(put.status(), 201);
+        // Any other refusal is passed on as it is, body included.
+        let post = send(http.post(server.uri())).await.unwrap();
+        assert_eq!(post.status(), 400);
+        assert_eq!(post.text().await.unwrap(), "bad");
     }
 
     #[test]

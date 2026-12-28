@@ -48,6 +48,10 @@ LABEL org.opencontainers.image.title="caldav-mcp" \
 WORKDIR /app
 COPY --from=builder /build/target/release/caldav-mcp /app/caldav-mcp
 
+# With a memory pool per thread, glibc keeps what large answers needed several
+# times over: four searches in large calendars at once took 386 MB instead of 131.
+ENV MALLOC_ARENA_MAX=1
+
 # Non-root by default (distroless `nonroot`, UID 65532).
 USER nonroot:nonroot
 
