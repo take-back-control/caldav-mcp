@@ -266,6 +266,9 @@ pub struct BusyInterval {
     pub calendar_href: String,
     pub event_href: String,
     pub summary: Option<String>,
+    /// As in [`Event`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub suspicious: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1219,6 +1222,7 @@ impl CaldavClient {
                     calendar_href: calendar_href.clone(),
                     event_href: event.href,
                     summary: event.summary,
+                    suspicious: event.suspicious,
                 });
             }
             // Checked per calendar so a refusal stops reading the rest.
@@ -3785,7 +3789,8 @@ fn escape_ical(value: &str) -> String {
         .replace(';', "\\;")
         .replace(',', "\\,")
         .replace("\r\n", "\\n")
-        .replace(['\r', '\n'], "\\n")
+        // Word writes its soft line break as a vertical tab.
+        .replace(['\r', '\n', '\u{b}', '\u{c}', '\u{85}'], "\\n")
         // RFC 5545 forbids the other control characters.
         .replace(|character: char| character.is_control() && character != '\t', "")
 }
@@ -4305,7 +4310,7 @@ mod tests {
         ));
         assert!(!suspicious("DESCRIPTION:Agenda"));
         assert!(!suspicious("COMMENT:<system>"));
-        assert_eq!(escape_ical("a\u{7}b\tc\r\nd\u{7f}"), "ab\tc\\nd");
+        assert_eq!(escape_ical("a\u{7}b\tc\r\nd\u{b}e\u{7f}"), "ab\tc\\nd\\ne");
     }
 
     #[test]

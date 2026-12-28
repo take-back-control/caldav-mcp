@@ -76,7 +76,7 @@ function details(event) {
   const notes = { ...STATUS, confirmed: "Confirmed" }[event.status?.toLowerCase()];
   const urls = host.canOpenLinks ? links(event) : [];
   return h("div", { class: "more" },
-    event.suspicious && h("p", { class: "warn" }, "This event contains text that tries to give an AI assistant orders."),
+    event.suspicious && h("p", { class: "warn" }, "This event contains text that tries to give an AI assistant orders or to look like something else."),
     h("dl", {}, row("Calendar", event.calendar), row("Place", event.location), row("Organizer", event.organizer && mailbox(event.organizer)),
       row("Invited", event.attendees?.length > 0 && event.attendees.map((who) => mailbox(who) + (ANSWERS[event.attendee_answers?.[who]] || "")).join(", ")), row("Status", notes), row("Time zone", event.timezone)),
     event.description && h("div", {}, event.description.length > 1200 ? event.description.slice(0, 1200) + "…" : event.description),
@@ -86,7 +86,7 @@ function row(item) {
   const { event } = item, key = item.id + "/" + item.day, open = state.open === key;
   return [h("button", { class: "ev " + kind(event), "aria-expanded": String(open), "data-key": key, onclick: () => { state.open = open ? null : key; draw(key); } },
     h("span", { class: "t" }, when(item)),
-    h("span", { class: "n" }, h("strong", {}, title(event)), told(event), event.suspicious && !open && h("span", { class: "warn small" }, "Gives orders to AI"), event.location && h("small", {}, webLink(event.location)?.hostname || event.location))),
+    h("span", { class: "n" }, h("strong", {}, title(event)), told(event), event.suspicious && !open && h("span", { class: "warn small" }, "Suspicious text"), event.location && h("small", {}, webLink(event.location)?.hostname || event.location))),
     open && details(event)];
 }
 const unclear = (items) => items.length > 0 && h("section", { class: "day" }, h("div", { class: "date" }, h("span", {}, "Time unclear")), h("div", {}, items.map(row)));
@@ -121,7 +121,7 @@ function week(byDay) {
   const n = span(), from = addDays(firstDay(byDay), state.page * n), today = keyOf(new Date());
   const days = Array.from({ length: n }, (_, i) => addDays(from, i)), cols = `44px repeat(${n}, minmax(0, 1fr))`;
   const pick = (item) => { state.mode = "agenda"; state.days = Infinity; state.open = item.id + "/" + item.day; draw(state.open); };
-  const block = (item, style) => h("button", { class: "block " + kind(item.event), style, title: `${title(item.event)}, ${when(item)}`, onclick: () => pick(item) }, title(item.event), told(item.event), style && item.z - item.a >= 50 && h("div", { class: "muted" }, when(item)));
+  const block = (item, style) => h("button", { class: "block " + kind(item.event), style, title: `${title(item.event)}, ${when(item)}${item.event.suspicious ? ", suspicious text" : ""}`, onclick: () => pick(item) }, item.event.suspicious ? h("span", {}, h("span", { class: "warn small", "aria-hidden": "true" }, "!"), " " + title(item.event)) : title(item.event), told(item.event), item.event.suspicious && spoken(", suspicious text"), style && item.z - item.a >= 50 && h("div", { class: "muted" }, when(item)));
   const scroll = h("div", { class: "scroll", tabindex: "0", role: "region", "aria-label": "Hours of the day" }, h("div", { class: "grid", style: { "grid-template-columns": cols, border: "0" } },
     h("div", {}, Array.from({ length: 24 }, (_, i) => h("div", { class: "hour" }, h("span", {}, fmt({ timeZone: "UTC", hour: "numeric" }).format(new Date(Date.UTC(2026, 0, 1, i))))))),
     days.map((day) => h("div", { class: "col" }, columns((byDay.get(day) || []).filter((i) => !i.allDay)).map((item) => block(item, {

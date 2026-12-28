@@ -19,6 +19,7 @@ mod missing;
 mod oauth_metadata;
 mod oauth_proxy;
 mod oauth_redirect;
+mod orders;
 mod origin_allowlist;
 mod rate_limit;
 mod session;

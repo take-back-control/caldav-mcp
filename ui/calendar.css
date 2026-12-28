@@ -21,5 +21,6 @@
 .nowline{position:absolute;left:0;right:0;height:2px;background:var(--now);z-index:2;pointer-events:none}
 .warn{display:inline-block;margin:0 0 10px;padding:4px 10px;border-radius:6px;background:var(--now);color:var(--on-now);font-size:13px}
 .warn.small{margin:2px 0;padding:0 7px;font-size:12px}
+.block .warn{margin:0;padding:0 5px}
 .nav{display:flex;gap:6px;align-items:center}
 @media (max-width:480px){.day{grid-template-columns:44px minmax(0,1fr);gap:0 6px}.ev{grid-template-columns:minmax(0,1fr)}.ev .t{padding-left:12px;font-size:13px}.more{margin-left:8px}}

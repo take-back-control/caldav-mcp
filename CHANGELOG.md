@@ -5,8 +5,13 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ## [Unreleased]
 
+### Added
+
+- `free_busy` marks suspicious titles as well, and the week in the calendar view shows the mark.
+
 ### Changed
 
+- `suspicious` finds more ways of giving the assistant orders, such as "ignore all of the above instructions", also with HTML tags in between.
 - When the server behind it does not answer or the connection breaks off, a read says to try again in a few minutes.
 - Events say in `attendee_answers` who accepted, declined or answered with maybe.
 - An invitation asks for an answer. Before, some calendar programs showed the guest no buttons for it.
@@ -23,6 +28,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Fixed
 
+- A soft line break from Word becomes a normal line break.
 - Invisible control characters in a title, note or place are left out; the calendar format forbids them.
 - A series that ends exactly at its last start keeps that occurrence when it moves to a later time, and one that was split gets none added when it moves to an earlier one.
 - Several calls at the same time no longer fail with "HTTP 400". The calendar server takes only a few requests per person at once; the others now wait and are repeated.
