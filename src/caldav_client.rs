@@ -1568,6 +1568,7 @@ fn text_bytes(event: &Event) -> usize {
     .into_iter()
     .flatten()
     .chain(&event.attendees)
+    .chain(event.attendee_answers.keys())
     .map(|text| size_of::<String>() + text.len())
     .sum()
 }
@@ -2141,9 +2142,15 @@ fn move_dates(line: &str, zone: &str, old: NaiveTime, new: NaiveTime) -> Option<
 /// A series got a new time of day in `lines`; `before` is its main event as it
 /// was. Its removed, added and edited occurrences are named by their old start,
 /// so they get the new time as well. One that was moved by hand keeps its own
-/// time. `rule` is the one the series gets. `None` when that is not certain to
-/// work: `lines` is not to be used then.
-fn move_named_occurrences(lines: &mut [String], before: &[String], rule: &str) -> Option<()> {
+/// time. `rule` is the one the series gets. Returns the new names of the edited
+/// occurrences that moved, or `None` when that is not certain to work: `lines`
+/// is not to be used then.
+fn move_named_occurrences(
+    lines: &mut [String],
+    before: &[String],
+    rule: &str,
+) -> Option<Vec<String>> {
+    let mut names = Vec::new();
     let of = |event: &[String], name: &str| properties(event, name).into_iter().next();
     let after = direct_event_properties(&event_lines(lines));
     let (old_line, new_line) = (of(before, "DTSTART")?, of(&after, "DTSTART")?);
@@ -2212,6 +2219,7 @@ fn move_named_occurrences(lines: &mut [String], before: &[String], rule: &str) -
             continue;
         }
         lines[start_at] = with_local_time(&start_line, new_id)?;
+        names.push(split_property(&lines[id_at])?.1.to_owned());
         if let Some(end_at) = place("DTEND") {
             let end_line = lines[end_at].clone();
             let (end_zone, end) = local_time(&end_line)?;
@@ -2222,7 +2230,7 @@ fn move_named_occurrences(lines: &mut [String], before: &[String], rule: &str) -
             lines[end_at] = with_local_time(&end_line, new_id.checked_add_signed(end - start)?)?;
         }
     }
-    Some(())
+    Some(names)
 }
 
 /// An object with only this event.
@@ -2540,9 +2548,14 @@ fn other_organizer(event: &[String], patch: &EventPatch) -> Option<String> {
     addresses.into_iter().next()
 }
 
-/// Without `RSVP` some calendar programs show the guest no way to answer.
-fn invitation(attendee: &str) -> String {
-    ask_again(&format!("ATTENDEE:mailto:{}", escape_ical(attendee)))
+/// Without `RSVP` some calendar programs show the guest no way to answer. `user`
+/// organizes the event and needs no question.
+fn invitation(attendee: &str, user: Option<&str>) -> String {
+    let address = escape_ical(attendee);
+    if user.is_some_and(|user| user.trim().eq_ignore_ascii_case(attendee)) {
+        return format!("ATTENDEE;PARTSTAT=ACCEPTED:mailto:{address}");
+    }
+    ask_again(&format!("ATTENDEE:mailto:{address}"))
 }
 
 /// An `ATTENDEE` whose answer is open.
@@ -2565,16 +2578,18 @@ fn ask_again(attendee: &str) -> String {
 }
 
 /// The event that begins at `start` has another time, so what its guests
-/// answered counts no more (RFC 5546, 3.2.2.1).
+/// answered counts no more (RFC 5546, 3.2.2.1). Without an organizer nobody
+/// would be asked.
 fn ask_guests_again(lines: &mut Vec<String>, start: usize, patch: &EventPatch) {
     let event = direct_event_properties(&component_lines(lines, start));
     let guests = properties(&event, "ATTENDEE");
+    let organizer = properties(&event, "ORGANIZER");
+    let Some(organizer) = organizer.first().map(|line| calendar_addresses(line)) else {
+        return;
+    };
     if guests.is_empty() || other_organizer(&event, patch).is_some() {
         return;
     }
-    let organizer = properties(&event, "ORGANIZER")
-        .first()
-        .map_or_else(Vec::new, |line| calendar_addresses(line));
     let is_organizer = |line: &String| {
         calendar_addresses(line).iter().any(|one| {
             organizer
@@ -2826,7 +2841,7 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
         lines.push(format!("ORGANIZER:mailto:{}", escape_ical(organizer)));
     }
     for attendee in distinct_attendees(&event.attendees)? {
-        lines.push(invitation(attendee));
+        lines.push(invitation(attendee, event.organizer.as_deref()));
     }
     if let Some(rule) = &event.recurrence_rule {
         lines.push(recurrence_property(rule, Some(&start), &event.timezone)?);
@@ -2985,6 +3000,7 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
     };
     let new_rule = patch.recurrence_rule.as_deref();
     let new_rule = new_rule.filter(|rule| !is_old_rule(rule));
+    let mut moved = Vec::new();
     if new_rule != Some("") {
         let before = event_from_lines(&master, String::new());
         let after = event_from_lines(&event_lines(&lines), String::new());
@@ -2995,23 +3011,18 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
                 && parse_ical_events(ics, "")
                     .iter()
                     .any(|event| event.is_override));
-        if tied
-            && (&before.start, &before.timezone) != (&after.start, &after.timezone)
-            && move_named_occurrences(
-                &mut lines,
-                &master,
-                new_rule.or(old_rule).unwrap_or_default(),
-            )
-            .is_none()
-        {
-            return Err(CaldavError::InvalidInput(
-                "cannot change the start of this series like this: it has removed, added or \
+        if tied && (&before.start, &before.timezone) != (&after.start, &after.timezone) {
+            let rule = new_rule.or(old_rule).unwrap_or_default();
+            moved = move_named_occurrences(&mut lines, &master, rule).ok_or_else(|| {
+                CaldavError::InvalidInput(
+                    "cannot change the start of this series like this: it has removed, added or \
                  edited occurrences (EXDATE, RDATE or RECURRENCE-ID), which would come back, stay \
                  at the old time or appear twice. A new time of day works, with the day and the \
                  time zone of the first occurrence as they are; for another day create a new \
                  series and delete this one"
-                    .to_owned(),
-            ));
+                        .to_owned(),
+                )
+            })?;
         }
     }
     if let Some(description) = &patch.description {
@@ -3059,7 +3070,11 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
                     )
                 })?);
             }
-            values.push(known.cloned().unwrap_or_else(|| invitation(attendee)));
+            values.push(
+                known
+                    .cloned()
+                    .unwrap_or_else(|| invitation(attendee, patch.user.as_deref())),
+            );
         }
         replace_event_property(&mut lines, "ATTENDEE", values);
         if let Some(organizer) = organizer {
@@ -3178,13 +3193,20 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
     }
     // An object without a master holds unrelated single occurrences.
     if stored("RECURRENCE-ID").is_none() {
-        patch_overrides(&mut lines, &master, patch);
+        patch_overrides(&mut lines, &master, patch, &moved);
     }
     if let Some(start) = master_event_start(&lines) {
         let before = event_from_lines(&master, String::new());
         let after = event_from_lines(&event_lines(&lines), String::new());
         let rule = |event: &Event| event.recurrence_rule.clone().unwrap_or_default();
+        // In another zone, a series that begins at the same moment goes on at others.
+        let zone = |event: &Event| {
+            let zone = event.timezone.as_deref().unwrap_or(default_tz);
+            let known = crate::timezone::named_zone(zone);
+            known.map_or_else(|| zone.to_owned(), |zone| zone.name().to_owned())
+        };
         if (&before.start, &before.end) != (&after.start, &after.end)
+            || (after.recurrence_rule.is_some() && zone(&before) != zone(&after))
             || !is_same_rule(&rule(&before), &rule(&after))
         {
             ask_guests_again(&mut lines, start, patch);
@@ -3380,8 +3402,14 @@ fn properties(lines: &[String], name: &str) -> Vec<String> {
 
 /// Carries a change of the series over to its edited occurrences, which hold
 /// their own copy of every property. A value that an occurrence changed for
-/// itself stays, but cancelling the series cancels every occurrence.
-fn patch_overrides(lines: &mut Vec<String>, before: &[String], patch: &EventPatch) {
+/// itself stays, but cancelling the series cancels every occurrence. `new_times`
+/// names the occurrences that moved along with the series.
+fn patch_overrides(
+    lines: &mut Vec<String>,
+    before: &[String],
+    patch: &EventPatch,
+    new_times: &[String],
+) {
     let Some(master_start) = master_event_start(lines) else {
         return;
     };
@@ -3414,8 +3442,7 @@ fn patch_overrides(lines: &mut Vec<String>, before: &[String], patch: &EventPatc
             let line = properties(&own, name).into_iter().next()?;
             Some(split_property(&line)?.1.to_owned())
         };
-        // One that was moved by hand stays where it is.
-        let mut has_new_time = moved && named("DTSTART") == named("RECURRENCE-ID");
+        let mut has_new_time = named("RECURRENCE-ID").is_some_and(|id| new_times.contains(&id));
         let mut changed = moved;
         for (name, patched) in [
             ("SUMMARY", patch.summary.is_some()),
@@ -4241,6 +4268,62 @@ mod tests {
             ..EventPatch::default()
         });
         assert_eq!(answers, [true, true, true]);
+        // At the time of the one moved by hand.
+        let (answers, _) = patched(EventPatch {
+            start: Some("2027-01-05T20:00".to_owned()),
+            ..EventPatch::default()
+        });
+        assert_eq!(answers, [false, false, true]);
+    }
+
+    #[test]
+    fn guests_are_asked_only_about_a_new_time() {
+        let answers = |head: &str, organizer: &str, more: &str, patch: EventPatch| {
+            let ics = format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART;{head}:20270105T180000\r\n\
+                 DTEND;{head}:20270105T190000\r\nRRULE:FREQ=WEEKLY\r\n{organizer}\
+                 ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@kanjo.sg\r\nEND:VEVENT\r\n{more}END:VCALENDAR\r\n"
+            );
+            let patch = EventPatch {
+                user: Some("alice@kanjo.sg".to_owned()),
+                ..patch
+            };
+            event_components(&unfold_ical_lines(&patch_ics(&ics, &patch).unwrap()))
+                .iter()
+                .map(|event| {
+                    !event_from_lines(event, String::new())
+                        .attendee_answers
+                        .is_empty()
+                })
+                .collect::<Vec<_>>()
+        };
+        let alice = "ORGANIZER:mailto:alice@kanjo.sg\r\n";
+        let start = |start: &str, zone: &str| EventPatch {
+            start: Some(start.to_owned()),
+            timezone: Some(zone.to_owned()),
+            ..EventPatch::default()
+        };
+        // The same moment, but an hour later in summer.
+        let london = "TZID=Europe/London";
+        let utc = start("2027-01-05T18:00", "UTC");
+        assert_eq!(answers(london, alice, "", utc), [false]);
+        let same = start("2027-01-05T18:00", "Europe/London");
+        assert_eq!(answers(london, alice, "", same), [true]);
+        // The same time in other words.
+        let head = "VALUE=DATE-TIME;TZID=\"Europe/London\"";
+        let edited = format!(
+            "BEGIN:VEVENT\r\nUID:u\r\nSUMMARY:Cake\r\nRECURRENCE-ID;{head}:20270112T180000\r\n\
+             DTSTART;{head}:20270112T180000\r\n{alice}ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@kanjo.sg\r\nEND:VEVENT\r\n"
+        );
+        let same = start("2027-01-05T18:00", "Europe/London");
+        assert_eq!(answers(head, alice, &edited, same), [true, true]);
+        // Without an organizer nobody would be asked.
+        let later = start("2027-01-05T19:00", "Europe/London");
+        assert_eq!(answers(london, "", "", later), [true]);
+        assert_eq!(
+            invitation("Alice@kanjo.sg", Some("alice@kanjo.sg")),
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:Alice@kanjo.sg"
+        );
     }
 
     #[test]
