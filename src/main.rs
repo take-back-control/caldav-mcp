@@ -104,9 +104,31 @@ async fn main() -> Result<()> {
     serve(listener, app, metrics_listener).await
 }
 
+/// Values that were left as they are in `.env.example`.
+fn example_values(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
+    let mut names: Vec<String> = vars
+        .filter(|(name, value)| {
+            name.starts_with("CALDAV_MCP_")
+                && (value.contains("your-domain.example") || value.starts_with("replace-with-"))
+        })
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    names
+}
+
 /// Reads all settings, prints what they lead to and exits. Contacts nobody.
 #[allow(clippy::print_stdout)]
 fn check_config() -> Result<()> {
+    let unchanged =
+        example_values(std::env::vars_os().filter_map(|(name, value)| {
+            Some((name.into_string().ok()?, value.into_string().ok()?))
+        }));
+    anyhow::ensure!(
+        unchanged.is_empty(),
+        "still set to the example value: {}",
+        unchanged.join(", ")
+    );
     let config = Config::from_env()?;
     let tools = CaldavMcpService::router(&config.tool_access)?.list_all();
     // Also finds mistakes that only show when the parts are put together.
@@ -424,6 +446,28 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[test]
+    fn example_values_are_found_by_name() {
+        let vars = include_str!("../.env.example")
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let own = [
+            ("CALDAV_MCP_LOG_FORMAT", "json"),
+            ("OTHER", "https://a.your-domain.example"),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        let found = super::example_values(vars.chain(own));
+        for name in ["AUTHORIZATION_SERVER", "DCR_CLIENT_ID", "RESOURCE_URL"] {
+            assert!(found.contains(&format!("CALDAV_MCP_{name}")), "{found:?}");
+        }
+        assert!(
+            !found
+                .iter()
+                .any(|name| name.ends_with("LOG_FORMAT") || name == "OTHER")
+        );
+    }
 
     pub fn test_config() -> Config {
         Config::new(

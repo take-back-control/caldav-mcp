@@ -7,6 +7,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Changed
 
+- `--check-config` names the variables that still hold the value from `.env.example`. Before, it called them valid.
 - A meeting that somebody else organizes can no longer be moved, given other guests or cancelled with `update_event` and `update_occurrence` when the sign-in names the invited address. In other cases `note` says who organizes it. Before, only one's own copy changed, and the call reported success.
 - A timed event keeps the time zone it was created with, so a later change without `timezone` means the same one.
 

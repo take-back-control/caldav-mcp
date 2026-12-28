@@ -1,6 +1,7 @@
 services:
   caldav-mcp:
     image: ghcr.io/take-back-control/caldav-mcp:latest
+    platform: linux/amd64
     env_file:
       - ../.env
     ports:

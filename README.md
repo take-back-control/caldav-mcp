@@ -44,10 +44,12 @@ More detail:
 ## Quick start
 
 ```sh
-docker run --rm -p 3000:3000 --env-file .env ghcr.io/take-back-control/caldav-mcp:latest
+docker run --rm --platform linux/amd64 -p 3000:3000 --env-file .env ghcr.io/take-back-control/caldav-mcp:latest
 ```
 
-Copy [`.env.example`](.env.example) to `.env` and fill it in first. The image is `linux/amd64` only.
+First register the server with your OIDC provider and Stalwart, as described in the
+[deployment guide](docs/deployment.md#oidc-provider), then copy [`.env.example`](.env.example) to `.env` and
+fill it in. The image is `linux/amd64` only. On an ARM machine, such as an Apple silicon Mac, Docker has to emulate it.
 [examples/docker-compose.yml](examples/docker-compose.yml) and
 [examples/kubernetes.yaml](examples/kubernetes.yaml) are starting points.
 
@@ -125,7 +127,7 @@ A tool that is switched off is missing from the list and refused when called.
 To check your settings without starting the server:
 
 ```sh
-docker run --rm --env-file .env ghcr.io/take-back-control/caldav-mcp:latest --check-config
+docker run --rm --platform linux/amd64 --env-file .env ghcr.io/take-back-control/caldav-mcp:latest --check-config
 ```
 
 Production URLs must use HTTPS; cleartext HTTP is accepted only for loopback
@@ -163,7 +165,7 @@ See the [deployment guide](docs/deployment.md).
 | | |
 |---|---|
 | MCP protocol | up to 2025-11-25, negotiated via `initialize`; 2026-07-28 and `server/discover`: no |
-| SDK | rmcp 3.9.0 |
+| SDK | rmcp 3 |
 | Rust | 1.93 |
 | Tested with | Logto (identity), Stalwart (CalDAV) |
 
