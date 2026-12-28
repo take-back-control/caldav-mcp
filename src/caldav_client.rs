@@ -1680,20 +1680,19 @@ fn exclude_occurrence(
         // As the series writes it: other programs do not read it as UTC.
         exdate.value.truncate(15);
     }
-    // Compared as text only in a zone nobody here can read.
+    // A start in a zone nobody here can read is compared as text.
     let given = ical_start(recurrence_id.trim()).into_owned();
     let written = exdate.value.clone();
-    let is_target = |line: &str| {
-        start.as_ref().map_or_else(
-            || {
-                split_property(line).is_some_and(|(_, value)| {
-                    [&given, &written].iter().any(|form| *form == value.trim())
-                })
-            },
-            |start| is_start(line, start),
-        )
+    let same_text = |line: &str| {
+        split_property(line)
+            .is_some_and(|(_, value)| [&given, &written].iter().any(|form| *form == value.trim()))
+    };
+    let is_target = |line: &str| match (&start, stored_start(line)) {
+        (Some(start), Some(_)) => is_start(line, start),
+        _ => same_text(line),
     };
     validate_exclusion_target(&lines, &given, is_target)?;
+    refuse_unreadable_override(&lines, &given, is_target)?;
 
     // Value **and** zone: `EXDATE;TZID=UTC:20260908T090000` does not exclude
     // the 09:00 Shanghai occurrence.
@@ -1754,7 +1753,10 @@ fn is_start(line: &str, start: &Temporal) -> bool {
     };
     // Some programs write a day as its midnight. With a zone it means nothing.
     split_property(line).is_some_and(|(head, value)| {
-        parameter_value(head, "TZID").is_none() && leading_day(value) == Some(*day)
+        let time = value.trim().get(8..).unwrap_or_default();
+        parameter_value(head, "TZID").is_none()
+            && matches!(time, "" | "T000000" | "T000000Z")
+            && leading_day(value) == Some(*day)
     })
 }
 
@@ -2094,6 +2096,40 @@ fn validate_exclusion_target(
         )));
     }
     Ok(())
+}
+
+/// Refuses if an edited occurrence could be the one meant, but its start is in
+/// a zone nobody here can read. It would stay although its date is excluded.
+fn refuse_unreadable_override(
+    lines: &[String],
+    given: &str,
+    is_target: impl Fn(&str) -> bool,
+) -> Result<(), CaldavError> {
+    let starts: Vec<String> = event_components(lines)
+        .iter()
+        .flat_map(|component| properties(component, "RECURRENCE-ID"))
+        .collect();
+    if starts.iter().any(|line| is_target(line)) {
+        return Ok(());
+    }
+    let day = leading_day(given);
+    // No zone is more than a day away.
+    let is_near = |line: &str| {
+        let start = split_property(line).and_then(|(_, value)| leading_day(value));
+        start
+            .zip(day)
+            .is_none_or(|(start, day)| (start - day).num_days().abs() <= 1)
+    };
+    starts
+        .iter()
+        .find(|line| stored_start(line).is_none() && is_near(line))
+        .map_or(Ok(()), |line| {
+            Err(CaldavError::InvalidInput(format!(
+                "nothing was deleted: the edited occurrence {line} has a time zone that is not \
+                 known here, so it may be the one at {given}. If it is, give its start exactly as \
+                 it stands there; if not, delete the occurrence in a calendar app"
+            )))
+        })
 }
 
 /// Every `ATTENDEE` in the object, master and overrides alike.
@@ -5291,9 +5327,36 @@ mod tests {
             assert!(exclusion.removed_override, "{id}");
             assert!(!exclusion.ics.unwrap().contains("20260817"), "{id}");
         }
+        // In a zone that is not known here only the text can tell.
+        let id = "RECURRENCE-ID;TZID=\"Customized Time Zone\":20260815T090000";
+        let ics = WEEKLY_SERIES.replace(
+            "END:VCALENDAR",
+            &format!(
+                "BEGIN:VEVENT\r\nUID:x\r\n{id}\r\nDTSTART:20260817T010000Z\r\nEND:VEVENT\r\n\
+                 END:VCALENDAR"
+            ),
+        );
+        let exclusion = exclude_occurrence(&ics, "20260815T090000", false).unwrap();
+        assert!(exclusion.removed_override);
+        let shifted = ics.replace("Zone\":20260815T09", "Zone\":20260815T03");
+        assert!(exclude_occurrence(&shifted, "20260815T090000", false).is_err());
+        assert!(exclude_occurrence(&shifted, "20260829T090000", false).is_ok());
         let removed = WEEKLY_SERIES.replacen("RRULE:", "EXDATE:20260815T010000Z\r\nRRULE:", 1);
         let exclusion = exclude_occurrence(&removed, "20260815T090000", false).unwrap();
         assert!(exclusion.already_excluded && exclusion.ics.is_none());
+    }
+
+    /// Midnight in Singapore is not the day in UTC.
+    #[test]
+    fn an_exclusion_at_another_time_does_not_remove_a_day() {
+        let start = Temporal::Date(NaiveDate::from_ymd_opt(2026, 8, 15).unwrap());
+        for (line, same) in [
+            ("EXDATE;VALUE=DATE:20260815", true),
+            ("EXDATE:20260815T000000Z", true),
+            ("EXDATE:20260815T160000Z", false),
+        ] {
+            assert_eq!(is_start(line, &start), same, "{line}");
+        }
     }
 
     /// Without the `Z`, Stalwart would show an extra event.
