@@ -869,10 +869,8 @@ impl CaldavClient {
     /// master and drop its override, in one `PUT`.
     ///
     /// The `EXDATE`'s `TZID` comes from the master's `DTSTART`, not from the
-    /// caller. `recurrence_id` is trusted as given — this does not
-    /// expand the `RRULE` to check the occurrence exists, because we have no
-    /// expander, and the tool description says so rather than implying a
-    /// validation that does not happen.
+    /// caller. The server's own expansion has to contain the occurrence, unless
+    /// the series is in a zone nobody here can read.
     pub async fn delete_occurrence(
         &self,
         token: &str,
@@ -886,6 +884,19 @@ impl CaldavClient {
         let Some(updated) = exclusion.ics.clone() else {
             return Ok(exclusion);
         };
+        let line = occurrence_property("EXDATE", &exclusion.exdate);
+        if !exclusion.removed_override
+            && let Some(start) =
+                split_property(&line).and_then(|(head, value)| parse_ical_temporal(head, value))
+        {
+            let master = event_from_lines(&event_lines(&unfold_ical_lines(&ics)), String::new());
+            if !self
+                .series_has(token, event_href, master.uid.as_deref(), &start)
+                .await?
+            {
+                return Err(no_such_occurrence(&render_temporal(&start)));
+            }
+        }
         self.conditional_write(
             token,
             Method::PUT,
@@ -895,6 +906,45 @@ impl CaldavClient {
         )
         .await?;
         Ok(exclusion)
+    }
+
+    /// Whether the server's expansion of the series has an occurrence with this
+    /// original start.
+    async fn series_has(
+        &self,
+        token: &str,
+        event_href: &str,
+        uid: Option<&str>,
+        start: &Temporal,
+    ) -> Result<bool, CaldavError> {
+        let (from, to) = match start {
+            Temporal::Date(day) => (
+                Temporal::Date(*day - TimeDelta::days(1)),
+                Temporal::Date(*day + TimeDelta::days(2)),
+            ),
+            Temporal::Instant(at) => (
+                Temporal::Instant(*at),
+                Temporal::Instant(*at + TimeDelta::seconds(1)),
+            ),
+        };
+        let calendar = event_href
+            .trim_end_matches('/')
+            .rsplit_once('/')
+            .map_or("", |(calendar, _)| calendar);
+        let start = render_temporal(start);
+        Ok(self
+            .query_events(
+                token,
+                &format!("{calendar}/"),
+                &render_temporal(&from),
+                &render_temporal(&to),
+            )
+            .await?
+            .iter()
+            .any(|event| {
+                event.uid.as_deref() == uid
+                    && event.recurrence_id.as_ref().or(event.start.as_ref()) == Some(&start)
+            }))
     }
 
     /// Change one occurrence of a series, as an override in the same object.
@@ -937,34 +987,15 @@ impl CaldavClient {
                         .to_owned(),
                 ));
             }
-            let (from, to) = match occurrence.start {
-                Temporal::Date(day) => (
-                    Temporal::Date(day - TimeDelta::days(1)),
-                    Temporal::Date(day + TimeDelta::days(2)),
-                ),
-                Temporal::Instant(at) => (
-                    Temporal::Instant(at),
-                    Temporal::Instant(at + TimeDelta::seconds(1)),
-                ),
-            };
-            let calendar = event_href
-                .trim_end_matches('/')
-                .rsplit_once('/')
-                .map_or("", |(calendar, _)| calendar);
             let start = render_temporal(&occurrence.start);
             let exists = self
-                .query_events(
+                .series_has(
                     token,
-                    &format!("{calendar}/"),
-                    &render_temporal(&from),
-                    &render_temporal(&to),
+                    event_href,
+                    occurrence.uid.as_deref(),
+                    &occurrence.start,
                 )
-                .await?
-                .iter()
-                .any(|event| {
-                    event.uid == occurrence.uid
-                        && event.recurrence_id.as_ref().or(event.start.as_ref()) == Some(&start)
-                });
+                .await?;
             let removed = recurrence_dates(&event_lines(&lines), "EXDATE")
                 .iter()
                 .any(|date| {
@@ -984,10 +1015,7 @@ impl CaldavClient {
                 )));
             }
             if !exists {
-                return Err(CaldavError::InvalidInput(format!(
-                    "the series has no occurrence that starts at {start}; take \
-                     `recurrence_id_value` from list_events"
-                )));
+                return Err(no_such_occurrence(&start));
             }
         }
         // Before the PUT, so that nothing can fail once the write is done.
@@ -1641,7 +1669,7 @@ pub struct Exclusion {
 /// `recurrence_id` is the occurrence's **original** start, verbatim, as
 /// `RECURRENCE-ID` or the `RRULE` generates it, never a moved start. A UTC
 /// value is converted to the zone of the master's `DTSTART`. A value that no
-/// occurrence has is accepted by the server and excludes nothing.
+/// occurrence has would be accepted by the server and exclude nothing.
 fn exclude_occurrence(
     ics: &str,
     recurrence_id: &str,
@@ -1652,7 +1680,8 @@ fn exclude_occurrence(
     if !allow_scheduling {
         refuse_scheduling(&lines)?;
     }
-    let recurrence_id = recurrence_id.trim();
+    let recurrence_id = ical_start(recurrence_id.trim());
+    let recurrence_id = recurrence_id.as_ref();
     let value = exdate.value.as_str();
     let forms = [recurrence_id, value];
     validate_exclusion_target(&lines, &forms)?;
@@ -1704,7 +1733,8 @@ fn occurrence_property(name: &str, date: &RecurrenceDate) -> String {
 /// Reads `recurrence_id` against the recurring series in `lines`: its value in
 /// the zone of the master's `DTSTART`.
 fn series_occurrence(lines: &[String], recurrence_id: &str) -> Result<RecurrenceDate, CaldavError> {
-    let recurrence_id = recurrence_id.trim();
+    let recurrence_id = ical_start(recurrence_id.trim());
+    let recurrence_id = recurrence_id.as_ref();
     // Goes into the object unescaped, so nothing but a well-formed value.
     if !is_ical_start(recurrence_id) {
         return Err(CaldavError::InvalidInput(
@@ -1755,6 +1785,13 @@ fn series_occurrence(lines: &[String], recurrence_id: &str) -> Result<Recurrence
         value,
         is_date,
     })
+}
+
+fn no_such_occurrence(start: &str) -> CaldavError {
+    CaldavError::InvalidInput(format!(
+        "the series has no occurrence that starts at {start}; take `recurrence_id_value` from \
+         list_events"
+    ))
 }
 
 fn refuse_scheduling(lines: &[String]) -> Result<(), CaldavError> {
@@ -1960,6 +1997,27 @@ fn patch_occurrence(
         );
     }
     Ok((format!("{}\r\n", lines.join("\r\n")), changed))
+}
+
+/// A start as other fields write it, such as `2026-09-01T09:00:00+08:00`, in
+/// the form of a `RECURRENCE-ID`. Anything else comes back as it is.
+fn ical_start(value: &str) -> Cow<'_, str> {
+    if let Ok(moment) = DateTime::parse_from_rfc3339(value) {
+        return moment
+            .with_timezone(&Utc)
+            .format("%Y%m%dT%H%M%SZ")
+            .to_string()
+            .into();
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
+        return date.format("%Y%m%d").to_string().into();
+    }
+    ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
+        .map_or(Cow::Borrowed(value), |local| {
+            local.format("%Y%m%dT%H%M%S").to_string().into()
+        })
 }
 
 /// `YYYYMMDD`, `YYYYMMDDTHHMMSS` or `YYYYMMDDTHHMMSSZ`.
@@ -3035,7 +3093,12 @@ fn parse_input_temporal(value: &str, timezone: &str) -> Result<Temporal, CaldavE
     if let Ok(timestamp) = DateTime::parse_from_rfc3339(value) {
         return Ok(Temporal::Instant(timestamp.with_timezone(&Utc)));
     }
-    for format in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"] {
+    for format in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(value, format) {
             return Ok(Temporal::Instant(local_to_utc(naive, timezone)?));
         }
@@ -5060,6 +5123,16 @@ mod tests {
     }
 
     #[test]
+    fn a_time_may_leave_out_its_seconds() {
+        for text in ["2027-02-03T16:30", "2027-02-03 16:30"] {
+            assert_eq!(
+                parse_input_temporal(text, "Asia/Singapore").unwrap(),
+                parse_input_temporal("2027-02-03T08:30:00Z", "UTC").unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn a_non_recurring_event_cannot_have_an_occurrence_excluded() {
         let ics = concat!(
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:one\r\nSUMMARY:Once\r\n",
@@ -5249,19 +5322,20 @@ mod tests {
     }
 
     /// The server's expansion decides whether an occurrence exists.
+    fn expanded(start: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" \
+             xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:response>\
+             <d:href>/dav/cal/u/default/series.ics</d:href><d:propstat><d:prop>\
+             <d:getetag>\"v1\"</d:getetag><c:calendar-data>BEGIN:VCALENDAR\r\n\
+             BEGIN:VEVENT\r\nUID:series\r\nRECURRENCE-ID:{start}\r\nDTSTART:{start}\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n</c:calendar-data></d:prop>\
+             <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+        )
+    }
+
     #[tokio::test]
     async fn update_occurrence_writes_only_when_the_series_has_that_start() {
-        let expanded = |start: &str| {
-            format!(
-                "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" \
-                 xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:response>\
-                 <d:href>/dav/cal/u/default/series.ics</d:href><d:propstat><d:prop>\
-                 <d:getetag>\"v1\"</d:getetag><c:calendar-data>BEGIN:VCALENDAR\r\n\
-                 BEGIN:VEVENT\r\nUID:series\r\nRECURRENCE-ID:{start}\r\nDTSTART:{start}\r\n\
-                 END:VEVENT\r\nEND:VCALENDAR\r\n</c:calendar-data></d:prop>\
-                 <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
-            )
-        };
         let patch = EventPatch {
             summary: Some("Retro".to_owned()),
             ..EventPatch::default()
@@ -5485,6 +5559,42 @@ mod tests {
 
         assert!(exclusion.removed_override);
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn delete_occurrence_refuses_a_start_that_the_series_does_not_have() {
+        for (given, start, writes) in [
+            ("2026-08-15T09:00", "20260815T010000Z", 1),
+            ("2026-08-15T01:00:00Z", "20260815T010000Z", 1),
+            ("2026-08-15T09:00:00+08:00", "20260815T010000Z", 1),
+            ("20260815T100000", "20260815T010000Z", 0),
+            ("2026-08-15", "20260815T010000Z", 0),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(WEEKLY_SERIES))
+                .mount(&server)
+                .await;
+            Mock::given(method("REPORT"))
+                .respond_with(ResponseTemplate::new(207).set_body_string(expanded(start)))
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(body_string_contains(
+                    "EXDATE;TZID=Asia/Shanghai:20260815T090000",
+                ))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(writes)
+                .mount(&server)
+                .await;
+            let client = CaldavClient::new(&server.uri(), None).unwrap();
+            let href = "/dav/cal/u/default/series.ics";
+            let result = client
+                .delete_occurrence("token", href, given, None, false)
+                .await;
+            assert_eq!(result.is_ok(), writes == 1, "{given}: {result:?}");
+            server.verify().await;
+        }
     }
 
     /// Already excluded means nothing to write, so there must be no `PUT` at
@@ -5746,7 +5856,7 @@ mod tests {
             "20261308",
             "20260808Z",
             "20260808T096000",
-            "2026-08-08",
+            "2026-08-32",
         ] {
             assert!(
                 matches!(

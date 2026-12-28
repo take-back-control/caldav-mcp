@@ -1007,7 +1007,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Remove one occurrence from a recurring series: adds its EXDATE to the master component and deletes any override for it, in a single conditional PUT. recurrence_id is trusted as given: this does not expand the RRULE to confirm the occurrence exists, so an unmatched value writes an EXDATE that excludes nothing. Refuses by default when the event has attendees, because the resulting calendar mail cannot be recalled and CalDAV offers no way to suppress it for this kind of write; send_scheduling_messages=true proceeds and mails them.",
+        description = "Remove one occurrence from a recurring series: adds its EXDATE to the master component and deletes any override for it, in a single conditional PUT. A start that no occurrence has is refused. Refuses by default when the event has attendees, because the resulting calendar mail cannot be recalled and CalDAV offers no way to suppress it for this kind of write; send_scheduling_messages=true proceeds and mails them.",
         annotations(
             title = "Delete occurrence",
             read_only_hint = false,
