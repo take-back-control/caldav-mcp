@@ -2155,11 +2155,12 @@ fn refuse_unclear_override(
                 }
                 None => false,
             };
-            // Two zones can be two calendar days apart. A plain day is the day.
+            // Two zones can be two calendar days apart. A plain day is the day,
+            // but a series in UTC has another one than the calendar shows.
             let reach = if date.is_date || value.contains('T') {
                 2
             } else {
-                0
+                i64::from(date.value.ends_with('Z'))
             };
             let near = leading_day(value)
                 .zip(day)
@@ -5413,6 +5414,17 @@ mod tests {
             .replace("Customized Time Zone", "Asia/Shanghai");
         assert!(exclude_occurrence(&mixed, "20260814T090000", false).is_err());
         assert!(exclude_occurrence(&mixed, "20260815T090000", false).is_ok());
+        let utc = daily
+            .replace(
+                "ID;TZID=Customized Time Zone:20260814T090000",
+                "ID;VALUE=DATE:20260814",
+            )
+            .replace(
+                ";TZID=Customized Time Zone:20260810T090000",
+                ":20260809T230000Z",
+            );
+        assert!(utc.contains("DTSTART:2026"), "{utc}");
+        assert!(exclude_occurrence(&utc, "20260813T230000Z", false).is_err());
         // An edited day written as a time could be this day or the next one.
         let days = daily
             .replace(
