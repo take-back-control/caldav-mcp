@@ -513,7 +513,10 @@ impl CaldavClient {
     ) -> Result<Vec<Event>, CaldavError> {
         let events = match calendar_href {
             Some(href) => self.query_calendar(token, href, start, end).await?,
-            None => self.query_all(token, start, end).await?,
+            None => {
+                self.query_all(token, start, end, "narrow the time window", |_| true)
+                    .await?
+            }
         };
         ensure_within_result_cap(events.len(), "narrow the time window")?;
         Ok(events)
@@ -714,15 +717,20 @@ impl CaldavClient {
         Ok(())
     }
 
-    /// Events of all calendars in order of time, each with its calendar's name.
+    /// Those events of all calendars that `keep` accepts, in order of time, each
+    /// with its calendar's name. Refuses once they are too many, so that no
+    /// more than a few calendars are in memory at a time.
     async fn query_all(
         &self,
         token: &str,
         start: &str,
         end: &str,
+        remedy: &'static str,
+        keep: impl Fn(&Event) -> bool,
     ) -> Result<Vec<Event>, CaldavError> {
         let calendars = self.list_calendars(token).await?;
         let mut found = Vec::new();
+        let mut bytes = 0;
         let mut queries = futures::stream::iter(calendars)
             .map(|calendar| async move {
                 let events = self.query_events(token, &calendar.href, start, end).await;
@@ -730,10 +738,17 @@ impl CaldavClient {
             })
             .buffered(FREE_BUSY_CONCURRENCY);
         while let Some((name, events)) = queries.next().await {
-            found.extend(events?.into_iter().map(|event| Event {
-                calendar: Some(name.clone()),
-                ..event
-            }));
+            for event in events?.into_iter().filter(&keep) {
+                bytes += event.description.as_ref().map_or(0, String::len);
+                found.push(Event {
+                    calendar: Some(name.clone()),
+                    ..event
+                });
+            }
+            ensure_within_result_cap(found.len(), remedy)?;
+            if bytes > MAX_RESPONSE_BYTES {
+                return Err(CaldavError::ResultCapExceeded(remedy));
+            }
         }
         found.sort_by(|left, right| left.start.cmp(&right.start));
         Ok(found)
@@ -750,30 +765,32 @@ impl CaldavClient {
     ) -> Result<Vec<Event>, CaldavError> {
         let query = fold(query);
         let words: Vec<&str> = query.split_whitespace().collect();
-        let events = match calendar_href {
-            Some(href) => self.query_calendar(token, href, start, end).await?,
-            None => self.query_all(token, start, end).await?,
-        };
-        let matches: Vec<Event> = events
+        let is_match = |event: &Event| {
+            let values: Vec<String> = [
+                event.summary.as_deref(),
+                event.description.as_deref(),
+                event.location.as_deref(),
+                event.organizer.as_deref(),
+            ]
             .into_iter()
-            .filter(|event| {
-                let values: Vec<String> = [
-                    event.summary.as_deref(),
-                    event.description.as_deref(),
-                    event.location.as_deref(),
-                    event.organizer.as_deref(),
-                ]
-                .into_iter()
-                .flatten()
-                .chain(event.attendees.iter().map(String::as_str))
-                .map(fold)
-                .collect();
-                words
-                    .iter()
-                    .all(|word| values.iter().any(|value| value.contains(word)))
-            })
+            .flatten()
+            .chain(event.attendees.iter().map(String::as_str))
+            .map(fold)
             .collect();
-        ensure_within_result_cap(matches.len(), "narrow the time window or the query")?;
+            words
+                .iter()
+                .all(|word| values.iter().any(|value| value.contains(word)))
+        };
+        let remedy = "narrow the time window or the query";
+        let matches = match calendar_href {
+            Some(href) => {
+                let mut events = self.query_calendar(token, href, start, end).await?;
+                events.retain(is_match);
+                events
+            }
+            None => self.query_all(token, start, end, remedy, is_match).await?,
+        };
+        ensure_within_result_cap(matches.len(), remedy)?;
         Ok(matches)
     }
 
@@ -2920,11 +2937,12 @@ fn event_lines(lines: &[String]) -> Vec<String> {
     master_event_start(lines).map_or_else(Vec::new, |start| component_lines(lines, start))
 }
 
-/// The lines of the `VEVENT` that begins at `start`.
+/// The lines of the `VEVENT` that begins at `start`. An event cannot hold
+/// another one, so a next beginning ends it too.
 fn component_lines(lines: &[String], start: usize) -> Vec<String> {
     let mut event = Vec::new();
     for line in lines.iter().skip(start + 1) {
-        if line.eq_ignore_ascii_case("END:VEVENT") {
+        if line.eq_ignore_ascii_case("END:VEVENT") || line.eq_ignore_ascii_case("BEGIN:VEVENT") {
             break;
         }
         event.push(line.clone());
@@ -6187,6 +6205,82 @@ mod tests {
             .delete_event("token", "/dav/cal/u/default/bad.ics", None)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn nested_beginnings_do_not_multiply_the_work() {
+        let mut lines = vec!["BEGIN:VEVENT".to_owned(); 20_000];
+        lines.push("SUMMARY:x".to_owned());
+        lines.push("END:VEVENT".to_owned());
+        let components = event_components(&lines);
+        assert_eq!(components.len(), 20_000);
+        assert_eq!(components.iter().map(Vec::len).sum::<usize>(), 1);
+        assert_eq!(event_lines(&lines[19_999..]), ["SUMMARY:x"]);
+    }
+
+    /// Calendars of 6 MB of text each: a list refuses them before the last was
+    /// read, a search that finds nothing keeps none of them.
+    #[tokio::test]
+    async fn large_calendars_are_not_collected() {
+        let server = MockServer::start().await;
+        let xml = |inner: &str| {
+            ResponseTemplate::new(207).set_body_string(format!(
+                "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{inner}</d:multistatus>"
+            ))
+        };
+        let calendars: Vec<String> = (0..12)
+            .map(|n| {
+                format!(
+                    "<d:response><d:href>/dav/cal/u/{n}/</d:href><d:propstat><d:prop>\
+                     <d:resourcetype><d:collection/><c:calendar/></d:resourcetype>\
+                     </d:prop></d:propstat></d:response>"
+                )
+            })
+            .collect();
+        let home = "<d:response><d:propstat><d:prop>\
+             <d:current-user-principal><d:href>/principals/u/</d:href></d:current-user-principal>\
+             <c:calendar-home-set><d:href>/dav/cal/u/</d:href></c:calendar-home-set>\
+             </d:prop></d:propstat></d:response>";
+        let event = format!(
+            "<d:response><d:href>/dav/cal/u/x/1.ics</d:href><d:propstat><d:prop>\
+             <c:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nDESCRIPTION:{}\r\n\
+             DTSTART:20260803T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n</c:calendar-data>\
+             </d:prop></d:propstat></d:response>",
+            "x".repeat(6 * 1024 * 1024)
+        );
+        Mock::given(method("PROPFIND"))
+            .and(path("/dav/cal/u/"))
+            .respond_with(xml(&calendars.concat()))
+            .mount(&server)
+            .await;
+        Mock::given(method("PROPFIND"))
+            .respond_with(xml(home))
+            .with_priority(9)
+            .mount(&server)
+            .await;
+        Mock::given(method("REPORT"))
+            .respond_with(xml(&event))
+            .mount(&server)
+            .await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+
+        let listed = client
+            .list_events("token", None, "2026-08-01", "2026-08-08")
+            .await;
+        assert!(
+            matches!(listed, Err(CaldavError::ResultCapExceeded(_))),
+            "{:?}",
+            listed.map(|events| events.len())
+        );
+        let reports = server.received_requests().await.unwrap();
+        let reports = reports.iter().filter(|r| r.method.as_str() == "REPORT");
+        assert!(reports.count() < 12);
+
+        let found = client
+            .search_events("token", None, "2026-08-01", "2026-08-08", "lunch")
+            .await
+            .unwrap();
+        assert!(found.is_empty());
     }
 
     #[tokio::test]
