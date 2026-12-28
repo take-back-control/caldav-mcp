@@ -27,7 +27,12 @@ pub fn transport(error: &reqwest::Error) -> String {
         while let Some(inner) = cause.and_then(std::error::Error::source) {
             cause = Some(inner);
         }
-        let cause = cause.map(|cause| format!(" ({cause})")).unwrap_or_default();
+        let cause = match cause.map(ToString::to_string) {
+            // The text of a certificate error lists host names.
+            Some(text) if text.contains("certificate") => " (its certificate is not valid)".into(),
+            Some(text) => format!(" ({text})"),
+            None => String::new(),
+        };
         format!("{SERVER} cannot be reached{cause}; try again in a few minutes")
     } else if error.is_timeout() {
         format!("{SERVER} did not answer in time")
@@ -37,15 +42,16 @@ pub fn transport(error: &reqwest::Error) -> String {
 }
 
 /// Whether the answer is a web page: a login or maintenance page of a proxy.
+/// An empty answer is none, whatever its label.
 pub fn is_web_page(headers: &reqwest::header::HeaderMap) -> bool {
-    headers
-        .get(reqwest::header::CONTENT_TYPE)
-        .is_some_and(|value| {
-            value
-                .as_bytes()
-                .to_ascii_lowercase()
-                .starts_with(b"text/html")
-        })
+    let is = |name, test: fn(&[u8]) -> bool| {
+        headers
+            .get(name)
+            .is_some_and(|value| test(value.as_bytes()))
+    };
+    is(reqwest::header::CONTENT_TYPE, |kind| {
+        kind.to_ascii_lowercase().starts_with(b"text/html")
+    }) && !is(reqwest::header::CONTENT_LENGTH, |length| length == b"0")
 }
 
 #[cfg(test)]
@@ -65,6 +71,15 @@ mod tests {
         ] {
             assert!(status(code).contains(word), "{}", status(code));
         }
+    }
+
+    #[test]
+    fn an_empty_answer_is_no_web_page() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("content-type", "text/HTML; charset=utf-8".parse().unwrap());
+        assert!(is_web_page(&headers));
+        headers.insert("content-length", "0".parse().unwrap());
+        assert!(!is_web_page(&headers));
     }
 
     #[tokio::test]
