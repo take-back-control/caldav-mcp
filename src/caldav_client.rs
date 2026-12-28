@@ -264,6 +264,18 @@ pub struct EventPatch {
     pub user: Option<String>,
 }
 
+impl EventPatch {
+    /// Whether it names anything that only the organizer can change.
+    const fn changes_meeting(&self) -> bool {
+        self.start.is_some()
+            || self.end.is_some()
+            || self.location.is_some()
+            || self.attendees.is_some()
+            || self.status.is_some()
+            || self.recurrence_rule.is_some()
+    }
+}
+
 #[derive(Clone)]
 pub struct CaldavClient {
     http: reqwest::Client,
@@ -883,7 +895,9 @@ impl CaldavClient {
                  too. That is not supported"
             )));
         }
-        refuse_change_by_guest(&direct_event_properties(&occurrence.component), patch)?;
+        let before = alone(&occurrence.component);
+        // First, so that nobody confirms a change that is refused then.
+        let (updated, changed) = patch_occurrence(lines.clone(), &occurrence, patch)?;
         if !allow_scheduling {
             refuse_scheduling(&lines)?;
         }
@@ -928,8 +942,9 @@ impl CaldavClient {
                 .iter()
                 .any(|date| {
                     if let Temporal::Date(day) = &occurrence.start {
-                        // Some programs write a day as its midnight.
-                        return leading_day(&date.value) == Some(*day);
+                        // Some programs write a day as its midnight. With a
+                        // zone it removes nothing.
+                        return date.tzid.is_none() && leading_day(&date.value) == Some(*day);
                     }
                     let line = occurrence_property("EXDATE", date);
                     split_property(&line).and_then(|(head, value)| parse_ical_temporal(head, value))
@@ -948,10 +963,9 @@ impl CaldavClient {
                 )));
             }
         }
-        let (updated, changed) = patch_occurrence(lines, occurrence, patch)?;
         // Before the PUT, so that nothing can fail once the write is done.
         let mut event = parse_ical_event(&changed, event_href)?;
-        event.note = own_copy_note(&event_lines(&unfold_ical_lines(&changed)), patch);
+        event.note = own_copy_note(&before, &changed, patch);
         let response = self
             .conditional_write(
                 token,
@@ -1025,7 +1039,7 @@ impl CaldavClient {
         let updated_ics = patch_ics(&ics, patch)?;
         // Before the PUT, so that nothing can fail once the write is done.
         let mut event = parse_ical_event(&updated_ics, event_href)?;
-        event.note = own_copy_note(&event_lines(&unfold_ical_lines(&updated_ics)), patch);
+        event.note = own_copy_note(&ics, &updated_ics, patch);
         if patch.recurrence_rule.is_some() {
             event.edited_occurrences = parse_ical_events(&updated_ics, "")
                 .into_iter()
@@ -1856,10 +1870,18 @@ fn moved_end(event: &[String], start: &Temporal) -> Option<Temporal> {
     }
 }
 
+/// An object with only this event.
+fn alone(component: &[String]) -> String {
+    let mut lines = vec!["BEGIN:VCALENDAR", "BEGIN:VEVENT"];
+    lines.extend(component.iter().map(String::as_str));
+    lines.extend(["END:VEVENT", "END:VCALENDAR"]);
+    lines.join("\r\n")
+}
+
 /// Changes one occurrence and leaves the rest of the series as it is.
 fn patch_occurrence(
     mut lines: Vec<String>,
-    occurrence: Occurrence,
+    occurrence: &Occurrence,
     patch: &EventPatch,
 ) -> Result<(String, String), CaldavError> {
     // An earlier change may have given this occurrence another zone.
@@ -1876,10 +1898,7 @@ fn patch_occurrence(
         timezone: patch.timezone.clone().or(zone),
         ..patch.clone()
     };
-    let mut alone = vec!["BEGIN:VCALENDAR".to_owned(), "BEGIN:VEVENT".to_owned()];
-    alone.extend(occurrence.component);
-    alone.extend(["END:VEVENT".to_owned(), "END:VCALENDAR".to_owned()]);
-    let changed = patch_ics(&alone.join("\r\n"), &patch)?;
+    let changed = patch_ics(&alone(&occurrence.component), &patch)?;
     let component = event_lines(&unfold_ical_lines(&changed));
     if let Some(position) = occurrence.position {
         let length = component_lines(&lines, position).len();
@@ -2010,13 +2029,19 @@ fn remove_overrides_after_end(lines: &mut Vec<String>, rule: &str, zone: &str) {
         return;
     };
     // Dates added to the series do not end with the rule.
-    let added: Vec<Temporal> = recurrence_dates(&event_lines(lines), "RDATE")
-        .iter()
-        .filter_map(|date| {
+    let added = recurrence_dates(&event_lines(lines), "RDATE");
+    let is_added = |start: &Temporal, value: &str| {
+        added.iter().any(|date| {
+            if matches!(until, Temporal::Date(_)) {
+                return leading_day(&date.value) == leading_day(value);
+            }
             let line = occurrence_property("RDATE", date);
-            split_property(&line).and_then(|(head, value)| parse_ical_temporal(head, value))
+            split_property(&line).and_then(|(head, value)| {
+                // A period begins with its start.
+                parse_ical_temporal(head, value.split('/').next()?)
+            }) == Some(start.clone())
         })
-        .collect();
+    };
     let late: Vec<String> = event_components(lines)
         .iter()
         .flat_map(|component| properties(component, "RECURRENCE-ID"))
@@ -2028,7 +2053,7 @@ fn remove_overrides_after_end(lines: &mut Vec<String>, rule: &str, zone: &str) {
                 (Temporal::Instant(at), Temporal::Instant(until)) => at > until,
                 (Temporal::Date(_), Temporal::Instant(_)) => false,
             };
-            (after && !added.contains(&start)).then(|| value.trim().to_owned())
+            (after && !is_added(&start, value)).then(|| value.trim().to_owned())
         })
         .collect();
     remove_overrides(lines, |value| late.iter().any(|late| late == value));
@@ -2070,40 +2095,44 @@ fn other_organizer(event: &[String], patch: &EventPatch) -> Option<String> {
     addresses.into_iter().next()
 }
 
-/// Refuses a change that only the organizer of a meeting can make: a guest
-/// would change nothing but the own copy.
-fn refuse_change_by_guest(event: &[String], patch: &EventPatch) -> Result<(), CaldavError> {
-    let (Some(organizer), Some(user)) = (other_organizer(event, patch), patch.user.as_deref())
-    else {
-        return Ok(());
-    };
+/// What only the organizer of a meeting can change for everybody.
+fn meeting(ics: &str) -> impl PartialEq + use<> {
+    let event = event_from_lines(&event_lines(&unfold_ical_lines(ics)), String::new());
+    (
+        (event.start, event.end, event.location),
+        (event.attendees, event.status, event.recurrence_rule),
+    )
+}
+
+/// The answer to a guest who would change nothing but the own copy.
+fn guest_refusal(ics: &str, patch: &EventPatch) -> Option<CaldavError> {
+    let event = direct_event_properties(&event_lines(&unfold_ical_lines(ics)));
+    let organizer = other_organizer(&event, patch)?;
+    let user = patch.user.as_deref()?.trim();
     // Someone who is not listed may be the organizer under another address.
-    let is_guest = properties(event, "ATTENDEE")
+    let is_guest = properties(&event, "ATTENDEE")
         .iter()
         .flat_map(|line| calendar_addresses(line))
-        .any(|address| address.eq_ignore_ascii_case(user.trim()));
-    let changes = patch.start.is_some()
-        || patch.end.is_some()
-        || patch.location.is_some()
-        || patch.attendees.is_some()
-        || patch.status.is_some()
-        || patch.recurrence_rule.is_some();
-    if is_guest && changes {
-        return Err(CaldavError::InvalidInput(format!(
+        .any(|address| address.eq_ignore_ascii_case(user));
+    is_guest.then(|| {
+        CaldavError::InvalidInput(format!(
             "{organizer} organizes this meeting, and only the organizer can change its time, \
              place, guests, status or recurrence. A change here would not reach anybody else, so \
              nothing was changed; ask the organizer. If {organizer} is another address of the \
              user, the change has to be made in their calendar app"
-        )));
-    }
-    Ok(())
+        ))
+    })
 }
 
-fn own_copy_note(event: &[String], patch: &EventPatch) -> Option<String> {
-    let organizer = other_organizer(&direct_event_properties(event), patch)?;
-    Some(format!(
-        "{organizer} organizes this meeting. Unless that is the user, only their own copy changed"
-    ))
+fn own_copy_note(before: &str, after: &str, patch: &EventPatch) -> Option<String> {
+    let event = direct_event_properties(&event_lines(&unfold_ical_lines(before)));
+    let organizer = other_organizer(&event, patch)?;
+    (meeting(before) != meeting(after)).then(|| {
+        format!(
+            "{organizer} organizes this meeting. Unless that is the user, only their own copy \
+             changed"
+        )
+    })
 }
 
 /// `EXDATE`/`RDATE` entries, one per value: both properties may repeat and
@@ -2294,8 +2323,21 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
     Ok(format!("{}\r\n", lines.join("\r\n")))
 }
 
-#[allow(clippy::too_many_lines)]
+/// `ics` with the changes of `patch`, unless they are the organizer's to make.
 fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
+    let patched = apply_patch(ics, patch);
+    let Some(refusal) = guest_refusal(ics, patch) else {
+        return patched;
+    };
+    match &patched {
+        Ok(after) if meeting(after) == meeting(ics) => patched,
+        Err(_) if !patch.changes_meeting() => patched,
+        _ => Err(refusal),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
     let mut lines = unfold_ical_lines(ics);
     let default_tz: &str = crate::timezone::default_timezone();
     let master = direct_event_properties(&event_lines(&lines));
@@ -2305,8 +2347,13 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
             .filter_map(|line| split_property(line))
             .find(|(head, _)| property_name(head).eq_ignore_ascii_case(name))
     };
+    // Only the end names the zone when the start is in the hour that comes
+    // twice, see `temporal_property`.
     let stored_zone = stored("DTSTART")
-        .and_then(|(head, _)| parameter_value(head, "TZID"))
+        .and_then(|(head, value)| match parameter_value(head, "TZID") {
+            None if value.ends_with('Z') => parameter_value(stored("DTEND")?.0, "TZID"),
+            zone => zone,
+        })
         .filter(|zone| crate::timezone::named_zone(zone).is_some());
     let timezone = patch
         .timezone
@@ -2322,7 +2369,6 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         .as_ref()
         .map_or(was_series, |rule| !rule.is_empty());
     let written_zone = written_zone(timezone, default_tz, recurs, stored_zone.is_some());
-    refuse_change_by_guest(&master, patch)?;
     if let Some(summary) = &patch.summary
         && summary.len() > MAX_SUMMARY_BYTES
     {
@@ -3027,14 +3073,10 @@ fn unknown_timezone(timezone: &str) -> CaldavError {
 /// a later change without a zone means the same one; plain UTC would read as
 /// "no zone given".
 fn written_zone<'a>(zone: &'a str, default_tz: &str, recurs: bool, has_zone: bool) -> &'a str {
-    if recurs || has_zone {
-        zone
-    } else if zone == default_tz {
-        "UTC"
-    } else if zone == "UTC" {
-        "Etc/UTC"
-    } else {
-        zone
+    match zone {
+        "UTC" if default_tz != "UTC" => "Etc/UTC",
+        _ if zone == default_tz && !recurs && !has_zone => "UTC",
+        _ => zone,
     }
 }
 
@@ -3055,7 +3097,8 @@ fn temporal_property(
     };
     let local = value.with_timezone(&parse_timezone(zone)?).naive_local();
     // When clocks go back, a local time comes twice and would mean the first.
-    let is_second = !recurs && local_to_utc(local, zone)? != value;
+    // The start of a series needs its zone even so.
+    let is_second = !(recurs && name == "DTSTART") && local_to_utc(local, zone)? != value;
     Ok(if zone == "UTC" || is_second {
         format!("{name}:{}", format_dav_utc(value))
     } else {
@@ -4639,9 +4682,26 @@ mod tests {
             ..Default::default()
         };
         let patched = patch_ics(&ics, &title).unwrap();
-        let note = |patch| own_copy_note(&event_lines(&unfold_ical_lines(&patched)), patch);
-        assert!(note(&title).unwrap().contains("alice@example.org"));
-        assert_eq!(note(&moved("alice@example.org")), None);
+        assert_eq!(own_copy_note(&ics, &patched, &title), None);
+        // Unchanged values may be sent along.
+        let same = EventPatch {
+            start: Some("2026-09-01T09:00:00+08:00".to_owned()),
+            location: None,
+            ..title
+        };
+        patch_ics(&ics, &same).unwrap();
+        // Somebody the event does not know is told.
+        let unknown = EventPatch {
+            user: None,
+            ..moved("")
+        };
+        let patched = patch_ics(&ics, &unknown).unwrap();
+        let note = own_copy_note(&ics, &patched, &unknown).unwrap();
+        assert!(note.contains("alice@example.org"), "{note}");
+        assert_eq!(
+            own_copy_note(&ics, &patched, &moved("alice@example.org")),
+            None
+        );
         // Other spellings of the same addresses.
         let plain = "ORGANIZER:mailto:alice@example.org";
         for own in [
@@ -4669,10 +4729,28 @@ mod tests {
             ics.contains("DTEND;TZID=America/New_York:20271107T023000\r\n"),
             "{ics}"
         );
+        // The end still names the zone.
+        let patch = EventPatch {
+            start: Some("2027-11-09T09:00:00".to_owned()),
+            ..Default::default()
+        };
+        let moved = patch_ics(&ics, &patch).unwrap();
+        assert!(
+            moved.contains("DTSTART;TZID=America/New_York:20271109T090000\r\n"),
+            "{moved}"
+        );
+        // A series keeps its length.
+        event.start = "2027-11-07T00:30:00".to_owned();
+        event.end = "2027-11-07T01:30:00-05:00".to_owned();
+        event.recurrence_rule = Some("FREQ=WEEKLY;COUNT=3".to_owned());
+        let ics = build_new_ics("uid-11", &event).unwrap();
+        assert!(ics.contains("DTSTART;TZID=America/New_York:20271107T003000\r\n"));
+        assert!(ics.contains("DTEND:20271107T063000Z\r\n"), "{ics}");
     }
 
     #[test]
     fn plain_utc_is_kept_when_it_is_not_the_default() {
+        assert_eq!(written_zone("UTC", "Europe/Berlin", true, true), "Etc/UTC");
         assert_eq!(
             written_zone("UTC", "Europe/Berlin", false, false),
             "Etc/UTC"
@@ -4709,6 +4787,10 @@ mod tests {
             "RRULE:FREQ=WEEKLY\r\nRDATE;TZID=Asia/Shanghai:20260808T090000\r\n",
         );
         assert_eq!(count(&added, "20260802"), 1);
+        let period = added.replace("RDATE;", "RDATE;VALUE=PERIOD;");
+        let period = period.replace("0808T090000\r\nEND", "0808T090000/PT2H\r\nEND");
+        assert!(period.contains("/PT2H"));
+        assert_eq!(count(&period, "20260802"), 1);
         // A day written as its midnight.
         let days = concat!(
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:d\r\nDTSTART;VALUE=DATE:20270301\r\n",
@@ -4718,6 +4800,11 @@ mod tests {
         );
         assert_eq!(count(days, "20270315"), 0);
         assert_eq!(count(days, "20270329"), 1);
+        let added = days.replace(
+            "RRULE:FREQ=WEEKLY\r\n",
+            "RRULE:FREQ=WEEKLY\r\nRDATE;VALUE=DATE:20270329\r\n",
+        );
+        assert_eq!(count(&added, "20270315"), 1);
     }
 
     #[test]
@@ -4937,7 +5024,7 @@ mod tests {
     fn changed_occurrence(ics: &str, recurrence_id: &str, patch: &EventPatch) -> String {
         let lines = unfold_ical_lines(ics);
         let occurrence = find_occurrence(&lines, recurrence_id).unwrap();
-        patch_occurrence(lines, occurrence, patch).unwrap().0
+        patch_occurrence(lines, &occurrence, patch).unwrap().0
     }
 
     /// Moving one meeting writes an override of its own; the series and the
