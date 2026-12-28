@@ -739,7 +739,7 @@ impl CaldavClient {
             .buffered(FREE_BUSY_CONCURRENCY);
         while let Some((name, events)) = queries.next().await {
             for event in events?.into_iter().filter(&keep) {
-                bytes += event.description.as_ref().map_or(0, String::len);
+                bytes += text_bytes(&event);
                 found.push(Event {
                     calendar: Some(name.clone()),
                     ..event
@@ -977,6 +977,7 @@ impl CaldavClient {
     ) -> Result<Event, CaldavError> {
         let (ics, current_etag, _) = self.get_event_raw(token, event_href).await?;
         let lines = unfold_ical_lines(&ics);
+        refuse_nested_events(&lines)?;
         let occurrence = find_occurrence(&lines, recurrence_id)?;
         if let Some(range) = properties(&occurrence.component, "RECURRENCE-ID")
             .iter()
@@ -1172,6 +1173,7 @@ impl CaldavClient {
         }
 
         let mut busy = Vec::new();
+        let mut bytes = 0;
         let mut queries = futures::stream::iter(unique_hrefs.into_iter().cloned())
             // Owned: with a borrowed href the tool future is not provably `Send`.
             .map(|href: String| async move {
@@ -1193,6 +1195,7 @@ impl CaldavClient {
                 let Some(end) = event.end.or_else(|| unreadable().then(|| start.clone())) else {
                     continue;
                 };
+                bytes += event.href.len() + event.summary.as_ref().map_or(0, String::len);
                 busy.push(BusyInterval {
                     start,
                     end,
@@ -1202,7 +1205,11 @@ impl CaldavClient {
                 });
             }
             // Checked per calendar so a refusal stops reading the rest.
-            ensure_within_result_cap(busy.len(), "narrow the time window or the calendars")?;
+            let remedy = "narrow the time window or the calendars";
+            ensure_within_result_cap(busy.len(), remedy)?;
+            if bytes > MAX_RESPONSE_BYTES {
+                return Err(CaldavError::ResultCapExceeded(remedy));
+            }
         }
         busy.sort_by(|left, right| {
             left.start
@@ -1529,6 +1536,23 @@ pub fn window(
     Ok((start, end))
 }
 
+/// About how much memory the texts of `event` take.
+fn text_bytes(event: &Event) -> usize {
+    [
+        &event.summary,
+        &event.description,
+        &event.location,
+        &event.organizer,
+        &event.uid,
+        &event.recurrence_rule,
+    ]
+    .into_iter()
+    .flatten()
+    .chain(&event.attendees)
+    .map(|text| size_of::<String>() + text.len())
+    .sum()
+}
+
 const fn ensure_within_result_cap(count: usize, remedy: &'static str) -> Result<(), CaldavError> {
     if count > MAX_RESULT_EVENTS {
         return Err(CaldavError::ResultCapExceeded(remedy));
@@ -1682,6 +1706,7 @@ fn exclude_occurrence(
     allow_scheduling: bool,
 ) -> Result<Exclusion, CaldavError> {
     let mut lines = unfold_ical_lines(ics);
+    refuse_nested_events(&lines)?;
     let mut exdate = series_occurrence(&lines, recurrence_id)?;
     if !allow_scheduling {
         refuse_scheduling(&lines)?;
@@ -2580,6 +2605,7 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
 
 /// `ics` with the changes of `patch`, unless they are the organizer's to make.
 fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
+    refuse_nested_events(&unfold_ical_lines(ics))?;
     let patched = apply_patch(ics, patch);
     let Some(refusal) = guest_refusal(ics, patch) else {
         return patched;
@@ -2935,6 +2961,26 @@ fn master_event_start(lines: &[String]) -> Option<usize> {
 
 fn event_lines(lines: &[String]) -> Vec<String> {
     master_event_start(lines).map_or_else(Vec::new, |start| component_lines(lines, start))
+}
+
+/// An event cannot hold another one. A file that has thousands of them so
+/// would take seconds to edit.
+fn refuse_nested_events(lines: &[String]) -> Result<(), CaldavError> {
+    let mut inside = false;
+    for line in lines {
+        if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            if inside {
+                return Err(CaldavError::InvalidInput(
+                    "this calendar object is damaged: an event begins inside another one"
+                        .to_owned(),
+                ));
+            }
+            inside = true;
+        } else if line.eq_ignore_ascii_case("END:VEVENT") {
+            inside = false;
+        }
+    }
+    Ok(())
 }
 
 /// The lines of the `VEVENT` that begins at `start`. An event cannot hold
@@ -6216,6 +6262,8 @@ mod tests {
         assert_eq!(components.len(), 20_000);
         assert_eq!(components.iter().map(Vec::len).sum::<usize>(), 1);
         assert_eq!(event_lines(&lines[19_999..]), ["SUMMARY:x"]);
+        let error = patch_ics(&lines.join("\r\n"), &EventPatch::default()).unwrap_err();
+        assert!(error.to_string().contains("damaged"), "{error}");
     }
 
     /// Calendars of 6 MB of text each: a list refuses them before the last was
@@ -6243,8 +6291,8 @@ mod tests {
              </d:prop></d:propstat></d:response>";
         let event = format!(
             "<d:response><d:href>/dav/cal/u/x/1.ics</d:href><d:propstat><d:prop>\
-             <c:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nDESCRIPTION:{}\r\n\
-             DTSTART:20260803T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n</c:calendar-data>\
+             <c:calendar-data>BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nSUMMARY:{}\r\n\
+             DTSTART:20260803T100000Z\r\nDTEND:20260803T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n</c:calendar-data>\
              </d:prop></d:propstat></d:response>",
             "x".repeat(6 * 1024 * 1024)
         );
@@ -6272,9 +6320,18 @@ mod tests {
             "{:?}",
             listed.map(|events| events.len())
         );
+        let hrefs: Vec<String> = (0..12).map(|n| format!("/dav/cal/u/{n}/")).collect();
+        let busy = client
+            .free_busy("token", &hrefs, "2026-08-01", "2026-08-08")
+            .await;
+        assert!(
+            matches!(busy, Err(CaldavError::ResultCapExceeded(_))),
+            "{:?}",
+            busy.map(|busy| busy.len())
+        );
         let reports = server.received_requests().await.unwrap();
         let reports = reports.iter().filter(|r| r.method.as_str() == "REPORT");
-        assert!(reports.count() < 12);
+        assert!(reports.count() < 24);
 
         let found = client
             .search_events("token", None, "2026-08-01", "2026-08-08", "lunch")

@@ -16,7 +16,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Fixed
 
-- **Security:** a search or list over all calendars keeps only what it answers with. Many calendars with large descriptions could end the server for everybody, and an event file with thousands of nested beginnings took seconds to edit.
+- **Security:** a search, list or free/busy question over several calendars keeps only what it answers with. Many calendars with large descriptions could end the server for everybody, and an event file with thousands of events inside each other took seconds to edit; it is refused as damaged now.
 - A web page instead of an answer, such as the login or maintenance page of a proxy, is an error. Before, the calendar looked empty and a new event was reported as created.
 - When the answer to a change or deletion gets lost, the error says that the change may have been made.
 - An event that is larger than the server allows is refused with the limit. Before, the error said that somebody else had changed it.
