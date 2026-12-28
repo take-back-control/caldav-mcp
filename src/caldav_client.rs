@@ -3097,8 +3097,14 @@ fn temporal_property(
     };
     let local = value.with_timezone(&parse_timezone(zone)?).naive_local();
     // When clocks go back, a local time comes twice and would mean the first.
-    // The start of a series needs its zone even so.
-    let is_second = !(recurs && name == "DTSTART") && local_to_utc(local, zone)? != value;
+    let is_second = local_to_utc(local, zone)? != value;
+    if is_second && recurs && name == "DTSTART" {
+        return Err(CaldavError::InvalidInput(format!(
+            "a series cannot begin at {}: clocks in {zone} go back then and the hour comes twice. \
+             Begin it on another day or in another hour",
+            local.format("%Y-%m-%d %H:%M")
+        )));
+    }
     Ok(if zone == "UTC" || is_second {
         format!("{name}:{}", format_dav_utc(value))
     } else {
@@ -4746,6 +4752,9 @@ mod tests {
         let ics = build_new_ics("uid-11", &event).unwrap();
         assert!(ics.contains("DTSTART;TZID=America/New_York:20271107T003000\r\n"));
         assert!(ics.contains("DTEND:20271107T063000Z\r\n"), "{ics}");
+        event.start = "2027-11-07T01:15:00-05:00".to_owned();
+        let error = build_new_ics("uid-12", &event).unwrap_err();
+        assert!(error.to_string().contains("2027-11-07 01:15"), "{error}");
     }
 
     #[test]

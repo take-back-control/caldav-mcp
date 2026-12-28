@@ -16,6 +16,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 - `update_event` can invite people to an event that was created without guests.
 - When the calendar server refuses a change by a guest, the error says so instead of "the event has changed since it was read".
 - An occurrence that was removed from a series is named as removed. A guest given twice is invited once.
+- A series cannot begin in the hour that comes twice when clocks go back, if the second one is meant. Before, it was stored an hour early.
 - `mailto:` addresses are recognized in every spelling, such as `Mailto:` or `alice%40example.org`.
 
 ## [0.7.0] - 2026-12-28
