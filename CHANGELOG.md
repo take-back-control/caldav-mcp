@@ -14,6 +14,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Fixed
 
+- An event that is larger than the server allows is refused with the limit. Before, the error said that somebody else had changed it.
 - A series that ends earlier with `UNTIL` loses the edited occurrences after its new end. With any other change of the rule they stay and are listed in `edited_occurrences`.
 - `update_event` can invite people to an event that was created without guests.
 - When the calendar server refuses a change by a guest, the error says so instead of "the event has changed since it was read".

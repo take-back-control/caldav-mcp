@@ -51,6 +51,23 @@ const FREE_BUSY_CONCURRENCY: usize = 4;
 /// than truncates, because a truncated `free_busy` reads as free time.
 const MAX_RESULT_EVENTS: usize = 5000;
 
+/// The limit in a `max-resource-size` error. Stalwart sends it with 412, like
+/// an outdated etag.
+fn size_limit(body: &str) -> Option<u64> {
+    let (_, rest) = body.split_once("max-resource-size>")?;
+    rest.split_once('<')?.0.trim().parse().ok()
+}
+
+fn refused_write(body: &str) -> CaldavError {
+    size_limit(body).map_or(CaldavError::Conflict, |limit| {
+        CaldavError::InvalidInput(format!(
+            "with this change the event is larger than the {} KB the calendar server allows, \
+             so nothing was saved",
+            limit / 1024
+        ))
+    })
+}
+
 #[derive(Debug, Error)]
 pub enum CaldavError {
     #[error("not authenticated to Stalwart (bearer rejected or expired)")]
@@ -788,7 +805,7 @@ impl CaldavClient {
             })?;
         match response.status {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {}
-            StatusCode::PRECONDITION_FAILED => return Err(CaldavError::Conflict),
+            StatusCode::PRECONDITION_FAILED => return Err(refused_write(&response.body)),
             // RFC 4918 §9.7.1: 409 when the collection does not exist.
             StatusCode::NOT_FOUND | StatusCode::CONFLICT => return Err(CaldavError::NotFound),
             StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => {
@@ -1023,7 +1040,7 @@ impl CaldavClient {
                         .to_owned(),
                 ))
             }
-            StatusCode::PRECONDITION_FAILED => Err(CaldavError::Conflict),
+            StatusCode::PRECONDITION_FAILED => Err(refused_write(&response.body)),
             _ => Self::require_success(&response).map(|()| response),
         }
     }
@@ -6374,7 +6391,13 @@ mod tests {
                 .unwrap_err();
             assert!(error.to_string().contains("list_calendars"), "{error}");
         }
-        let conflict = CaldavError::Conflict.to_string();
+        let too_large = r#"<?xml version="1.0"?><D:error xmlns:D="DAV:" xmlns:A="urn:ietf:params:xml:ns:caldav"><A:max-resource-size>524288</A:max-resource-size></D:error>"#;
+        let error = refused_write(too_large).to_string();
+        assert!(
+            error.contains("512 KB") && !error.contains("etag"),
+            "{error}"
+        );
+        let conflict = refused_write("").to_string();
         assert!(
             conflict.contains("get_event_raw") && conflict.contains("etag"),
             "{conflict}"
