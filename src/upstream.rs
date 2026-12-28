@@ -4,6 +4,10 @@ use std::error::Error as _;
 
 const SERVER: &str = "the calendar server";
 
+/// What to do after a read that failed. Taken out where a change may have
+/// been made all the same.
+pub const AGAIN: &str = "; try again in a few minutes";
+
 /// What a status code means, and what to do next.
 pub fn status(code: u16) -> String {
     match code {
@@ -11,7 +15,7 @@ pub fn status(code: u16) -> String {
         429 => format!("{SERVER} gets too many requests (HTTP 429); try again in a minute"),
         507 => format!("{SERVER} has no space left for this account (HTTP 507)"),
         502..=504 => {
-            format!("{SERVER} is not available right now (HTTP {code}); try again in a few minutes")
+            format!("{SERVER} is not available right now (HTTP {code}){AGAIN}")
         }
         500..=599 => {
             format!("{SERVER} had an internal error (HTTP {code}); if it stays, its logs say more")
@@ -33,11 +37,11 @@ pub fn transport(error: &reqwest::Error) -> String {
             Some(text) => format!(" ({text})"),
             None => String::new(),
         };
-        format!("{SERVER} cannot be reached{cause}; try again in a few minutes")
+        format!("{SERVER} cannot be reached{cause}{AGAIN}")
     } else if error.is_timeout() {
-        format!("{SERVER} did not answer in time")
+        format!("{SERVER} did not answer in time{AGAIN}")
     } else {
-        format!("the connection to {SERVER} broke off")
+        format!("the connection to {SERVER} broke off{AGAIN}")
     }
 }
 

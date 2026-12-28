@@ -7,6 +7,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Changed
 
+- When the server behind it does not answer or the connection breaks off, a read says to try again in a few minutes.
 - Events say in `attendee_answers` who accepted, declined or answered with maybe.
 - An invitation asks for an answer. Before, some calendar programs showed the guest no buttons for it.
 - `delete_event` says that deleting a meeting you were invited to declines it.
