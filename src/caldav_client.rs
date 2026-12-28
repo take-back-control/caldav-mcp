@@ -1916,18 +1916,33 @@ fn series_occurrence(lines: &[String], recurrence_id: &str) -> Result<Recurrence
     })
 }
 
+/// Whether a rule makes occurrences at other times of day than `DTSTART`.
+fn varies_in_a_day(rule: &str) -> bool {
+    let rule = rule.to_ascii_uppercase();
+    [
+        "BYHOUR", "BYMINUTE", "BYSECOND", "HOURLY", "MINUTELY", "SECONDLY",
+    ]
+    .iter()
+    .any(|part| rule.contains(part))
+}
+
 /// Whether every occurrence starts at the time of day of `DTSTART`.
 fn has_one_time_of_day(lines: &[String]) -> bool {
     let master = direct_event_properties(&event_lines(lines));
-    let varies = |rule: &String| {
-        let rule = rule.to_ascii_uppercase();
-        [
-            "BYHOUR", "BYMINUTE", "BYSECOND", "HOURLY", "MINUTELY", "SECONDLY",
-        ]
-        .iter()
-        .any(|part| rule.contains(part))
-    };
+    let varies = |rule: &String| varies_in_a_day(rule);
     properties(&master, "RDATE").is_empty() && !properties(&master, "RRULE").iter().any(varies)
+}
+
+/// Whether two rules have the same parts, in any order.
+fn is_same_rule(one: &str, other: &str) -> bool {
+    let parts = |rule: &str| {
+        let rule = rule.trim().to_ascii_uppercase();
+        let rule = rule.strip_prefix("RRULE:").unwrap_or(&rule);
+        let mut parts: Vec<String> = rule.split(';').map(str::to_owned).collect();
+        parts.sort_unstable();
+        parts
+    };
+    parts(one) == parts(other)
 }
 
 fn no_such_occurrence(start: &str) -> CaldavError {
@@ -2087,29 +2102,53 @@ fn local_time(line: &str) -> Option<(&str, NaiveDateTime)> {
     Some((zone, time))
 }
 
-/// `line` with another local time and all its parameters.
+/// `line` with another local time and all its parameters. `None` for a time
+/// that the clocks skip on that day.
 fn with_local_time(line: &str, time: NaiveDateTime) -> Option<String> {
     let (head, value) = split_property(line)?;
     let utc = if value.ends_with('Z') { "Z" } else { "" };
-    Some(format!("{head}:{}{utc}", time.format("%Y%m%dT%H%M%S")))
+    let value = format!("{}{utc}", time.format("%Y%m%dT%H%M%S"));
+    parse_ical_temporal(head, &value)?;
+    Some(format!("{head}:{value}"))
+}
+
+/// An `EXDATE` or `RDATE` whose dates at the time `old` get the time `new`.
+fn move_dates(line: &str, zone: &str, old: NaiveTime, new: NaiveTime) -> Option<String> {
+    let (head, values) = split_property(line)?;
+    let is_added = property_name(head).eq_ignore_ascii_case("RDATE");
+    let mut moved = Vec::new();
+    for value in values.split(',') {
+        let line = format!("{head}:{value}");
+        let (its_zone, time) = local_time(&line)?;
+        // An added date at the new time could fall on an occurrence.
+        if its_zone != zone || (time.time() != old && (!is_added || time.time() == new)) {
+            return None;
+        }
+        if time.time() == old {
+            let line = with_local_time(&line, time.date().and_time(new))?;
+            moved.push(split_property(&line)?.1.to_owned());
+        } else {
+            moved.push(value.to_owned());
+        }
+    }
+    Some(format!("{head}:{}", moved.join(",")))
 }
 
 /// A series got a new time of day in `lines`; `before` is its main event as it
 /// was. Its removed, added and edited occurrences are named by their old start,
 /// so they get the new time as well. One that was moved by hand keeps its own
-/// time. `None` when that is not certain to work: `lines` is not to be used
-/// then.
-fn move_named_occurrences(lines: &mut [String], before: &[String]) -> Option<()> {
+/// time. `rule` is the one the series gets. `None` when that is not certain to
+/// work: `lines` is not to be used then.
+fn move_named_occurrences(lines: &mut [String], before: &[String], rule: &str) -> Option<()> {
     let of = |event: &[String], name: &str| properties(event, name).into_iter().next();
     let after = direct_event_properties(&event_lines(lines));
     let (old_line, new_line) = (of(before, "DTSTART")?, of(&after, "DTSTART")?);
     let ((zone, old), (new_zone, new)) = (local_time(&old_line)?, local_time(&new_line)?);
-    let rule = of(&after, "RRULE").unwrap_or_default().to_uppercase();
     if zone != new_zone
         || old.date() != new.date()
-        || ["BYHOUR", "BYMINUTE", "BYSECOND"]
-            .iter()
-            .any(|part| rule.contains(part))
+        || varies_in_a_day(rule)
+        || properties(before, "RRULE").len() > 1
+        || !properties(before, "EXRULE").is_empty()
     {
         return None;
     }
@@ -2143,23 +2182,7 @@ fn move_named_occurrences(lines: &mut [String], before: &[String]) -> Option<()>
             if name != "EXDATE" && name != "RDATE" {
                 continue;
             }
-            let (head, values) = split_property(&lines[*at])?;
-            let mut moved = Vec::new();
-            for value in values.split(',') {
-                let line = format!("{head}:{value}");
-                let (its_zone, time) = local_time(&line)?;
-                if its_zone != zone || (name == "EXDATE" && time.time() != old.time()) {
-                    return None;
-                }
-                let time = if time.time() == old.time() {
-                    time.date().and_time(new.time())
-                } else {
-                    time
-                };
-                let line = with_local_time(&line, time)?;
-                moved.push(split_property(&line)?.1.to_owned());
-            }
-            lines[*at] = format!("{head}:{}", moved.join(","));
+            lines[*at] = move_dates(&lines[*at], zone, old.time(), new.time())?;
         }
 
         let Some(id_at) = place("RECURRENCE-ID") else {
@@ -2878,7 +2901,19 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         let end = parse_input_temporal(&end, "UTC")?;
         validate_temporal_pair(&start, &end)?;
     }
-    if patch.recurrence_rule.as_deref() != Some("") {
+    let old_rule = stored("RRULE").map(|(_, rule)| rule);
+    // The stored rule, sent again with a new start: its end moves along.
+    let is_old_rule = |rule: &str| {
+        let ends_at_a_time = |old: &str| {
+            old.split(';')
+                .any(|part| is_until(part) && part.contains('T'))
+        };
+        patch.start.is_some()
+            && old_rule.is_some_and(|old| ends_at_a_time(old) && is_same_rule(old, rule))
+    };
+    let new_rule = patch.recurrence_rule.as_deref();
+    let new_rule = new_rule.filter(|rule| !is_old_rule(rule));
+    if new_rule != Some("") {
         let before = event_from_lines(&master, String::new());
         let after = event_from_lines(&event_lines(&lines), String::new());
         // These name occurrences by their old start and would match none.
@@ -2890,7 +2925,12 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
                     .any(|event| event.is_override));
         if tied
             && (&before.start, &before.timezone) != (&after.start, &after.timezone)
-            && move_named_occurrences(&mut lines, &master).is_none()
+            && move_named_occurrences(
+                &mut lines,
+                &master,
+                new_rule.or(old_rule).unwrap_or_default(),
+            )
+            .is_none()
         {
             return Err(CaldavError::InvalidInput(
                 "cannot change the start of this series like this: it has removed, added or \
@@ -2991,7 +3031,7 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         .and_then(|(head, _)| parameter_value(head, "TZID"))
         .filter(|zone| crate::timezone::named_zone(zone).is_some())
         .unwrap_or(timezone);
-    if let Some(rule) = &patch.recurrence_rule {
+    if let Some(rule) = new_rule {
         if rule.is_empty() {
             for name in ["RRULE", "RDATE", "EXDATE"] {
                 replace_event_property(&mut lines, name, Vec::new());
@@ -3043,15 +3083,22 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         } else if let Some(Temporal::Instant(before)) = before
             && let Temporal::Instant(after) = after
             && let Some(until) = rule.split(';').find(|part| is_until(part))
+            && until.contains('T')
+            && !varies_in_a_day(rule)
+            && properties(&master, "RRULE").len() == 1
         {
             // Another time of day: an end between the old and the new time
             // would drop the last occurrence or let one more in.
-            let old_zone = stored_zone.unwrap_or(default_tz);
+            let old_zone = if first.ends_with('Z') {
+                "UTC"
+            } else {
+                stored_zone.unwrap_or(default_tz)
+            };
             let old = before
                 .with_timezone(&parse_timezone(old_zone)?)
                 .naive_local();
             let new = after.with_timezone(&parse_timezone(zone)?).naive_local();
-            if old != new
+            if (old != new || before != *after)
                 && old.date() == new.date()
                 && let Some(day) = last_day(&until[6..], &Temporal::Instant(before), old_zone)
             {
@@ -3275,6 +3322,10 @@ fn patch_overrides(lines: &mut Vec<String>, before: &[String], patch: &EventPatc
     } else {
         Vec::new()
     };
+    // Then they were moved along with it.
+    let moved = patch.start.is_some()
+        && properties(before, "DTSTART") != properties(&after, "DTSTART")
+        && !properties(before, "RRULE").is_empty();
     let old_attendees = properties(before, "ATTENDEE");
     let new_attendees = properties(&after, "ATTENDEE");
     // Backwards, so that an edit does not move the components still to come.
@@ -3283,7 +3334,7 @@ fn patch_overrides(lines: &mut Vec<String>, before: &[String], patch: &EventPatc
             continue;
         }
         let own = direct_event_properties(&component_lines(lines, start));
-        let mut changed = false;
+        let mut changed = moved;
         for (name, patched) in [
             ("SUMMARY", patch.summary.is_some()),
             ("DESCRIPTION", patch.description.is_some()),
@@ -4055,6 +4106,107 @@ mod tests {
             let error = retimed(more, overrides, start, None);
             assert!(error.contains("cannot change the start"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_new_time_of_day_never_makes_a_time_the_clocks_skip() {
+        // 02:30 does not exist on 28 March 2027 in Berlin.
+        for (more, fits) in [
+            (
+                "RRULE:FREQ=DAILY\r\nEXDATE;TZID=Europe/Berlin:20270328T183000",
+                false,
+            ),
+            (
+                "RRULE:FREQ=DAILY\r\nEXDATE;TZID=Europe/Berlin:20270329T183000",
+                true,
+            ),
+        ] {
+            let ics = retimed(more, "", "2027-01-05T02:30", None);
+            assert_eq!(ics.contains("BEGIN:VCALENDAR"), fits, "{ics}");
+        }
+    }
+
+    #[test]
+    fn a_rule_sent_with_a_new_start_decides_what_moves() {
+        let last = "BEGIN:VEVENT\r\nUID:u\r\nSEQUENCE:3\r\nSUMMARY:Cake\r\n\
+                    RECURRENCE-ID;TZID=Europe/Berlin:20270209T183000\r\n\
+                    DTSTART;TZID=Europe/Berlin:20270209T183000\r\nEND:VEVENT\r\n";
+        let patched = |rule: &str, more: &str, new_rule: &str| {
+            let ics = format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART;TZID=Europe/Berlin:20270105T183000\r\n\
+                 DTEND;TZID=Europe/Berlin:20270105T193000\r\nRRULE:{rule}\r\n{more}END:VCALENDAR\r\n"
+            );
+            let patch = EventPatch {
+                start: Some("2027-01-05T19:00".to_owned()),
+                recurrence_rule: Some(new_rule.to_owned()),
+                ..EventPatch::default()
+            };
+            patch_ics(&ics, &patch).unwrap_or_else(|error| error.to_string())
+        };
+        let weekly = "FREQ=WEEKLY;UNTIL=20270209T173000Z";
+        let ics = patched(
+            weekly,
+            &format!("END:VEVENT\r\n{last}"),
+            "UNTIL=20270209T173000Z;FREQ=WEEKLY",
+        );
+        for line in [
+            "SUMMARY:Cake",
+            // An override that moved is a newer version of itself.
+            "SEQUENCE:4",
+            "RECURRENCE-ID;TZID=Europe/Berlin:20270209T190000",
+            "RRULE:FREQ=WEEKLY;UNTIL=20270209T225959Z",
+        ] {
+            assert!(ics.contains(&format!("{line}\r\n")), "{line}\n{ics}");
+        }
+        let removed = "EXDATE;TZID=Europe/Berlin:20270119T183000\r\nEND:VEVENT\r\n";
+        let error = patched("FREQ=DAILY", removed, "FREQ=DAILY;BYHOUR=9,17");
+        assert!(error.contains("cannot change the start"), "{error}");
+    }
+
+    #[test]
+    fn a_new_time_of_day_leaves_the_end_of_other_rules() {
+        for rule in [
+            "RRULE:FREQ=HOURLY;UNTIL=20270105T193000Z",
+            "RRULE:FREQ=DAILY;BYHOUR=18,21;UNTIL=20270209T173000Z",
+            "RRULE:FREQ=WEEKLY;UNTIL=20270209T173000Z\r\nRRULE:FREQ=MONTHLY;BYMONTHDAY=20",
+        ] {
+            let ics = retimed(rule, "", "2027-01-05T19:00", None);
+            assert!(ics.contains(rule), "{ics}");
+        }
+    }
+
+    #[test]
+    fn a_series_in_utc_keeps_its_last_occurrence_across_a_clock_change() {
+        crate::timezone::TEST_TZ.set(Some("Europe/Berlin"));
+        for (first, until, start, expected) in [
+            (
+                "20270706T173000Z",
+                "20271207T173000Z",
+                "2027-07-06T19:15",
+                "20271207T225959Z",
+            ),
+            (
+                "20270105T173000Z",
+                "20270706T172959Z",
+                "2027-01-05T19:00",
+                "20270705T215959Z",
+            ),
+        ] {
+            let ics = format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART:{first}\r\nDURATION:PT1H\r\n\
+                 RRULE:FREQ=WEEKLY;UNTIL={until}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            let patch = EventPatch {
+                start: Some(start.to_owned()),
+                ..EventPatch::default()
+            };
+            let changed = patch_ics(&ics, &patch).unwrap();
+            assert!(
+                changed.contains(&format!("UNTIL={expected}\r\n")),
+                "{changed}"
+            );
+        }
+        crate::timezone::TEST_TZ.set(None);
     }
 
     #[test]
