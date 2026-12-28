@@ -61,6 +61,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Added
 
+- The calendar view marks events that are `suspicious`, as the mail view does.
 - Events whose text tries to give the assistant instructions, or hides a name with characters that turn it around, are marked `suspicious`. Anybody can send an invitation.
 - `update_occurrence` changes one occurrence of a repeating event, for example moves a single meeting, and leaves the others as they are.
 - Events and free/busy times appear as a list or a calendar in clients that support MCP Apps. Other clients get the same text as before.

@@ -76,6 +76,7 @@ function details(event) {
   const notes = { ...STATUS, confirmed: "Confirmed" }[event.status?.toLowerCase()];
   const urls = host.canOpenLinks ? links(event) : [];
   return h("div", { class: "more" },
+    event.suspicious && h("p", { class: "warn" }, "This event contains text that tries to give an AI assistant orders."),
     h("dl", {}, row("Calendar", event.calendar), row("Place", event.location), row("Organizer", event.organizer && mailbox(event.organizer)),
       row("Invited", event.attendees?.length > 0 && event.attendees.map((who) => mailbox(who) + (ANSWERS[event.attendee_answers?.[who]] || "")).join(", ")), row("Status", notes), row("Time zone", event.timezone)),
     event.description && h("div", {}, event.description.length > 1200 ? event.description.slice(0, 1200) + "…" : event.description),
@@ -85,7 +86,7 @@ function row(item) {
   const { event } = item, key = item.id + "/" + item.day, open = state.open === key;
   return [h("button", { class: "ev " + kind(event), "aria-expanded": String(open), "data-key": key, onclick: () => { state.open = open ? null : key; draw(key); } },
     h("span", { class: "t" }, when(item)),
-    h("span", { class: "n" }, h("strong", {}, title(event)), told(event), event.location && h("small", {}, webLink(event.location)?.hostname || event.location))),
+    h("span", { class: "n" }, h("strong", {}, title(event)), told(event), event.suspicious && !open && h("span", { class: "warn small" }, "Gives orders to AI"), event.location && h("small", {}, webLink(event.location)?.hostname || event.location))),
     open && details(event)];
 }
 const unclear = (items) => items.length > 0 && h("section", { class: "day" }, h("div", { class: "date" }, h("span", {}, "Time unclear")), h("div", {}, items.map(row)));
