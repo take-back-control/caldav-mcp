@@ -41,7 +41,7 @@ pub fn transport(error: &reqwest::Error) -> String {
     }
 }
 
-/// Sends `request`. Stalwart answers only a few requests per person at a time
+/// Sends `request`. Stalwart answers only a few requests or uploads per person at a time
 /// and refuses the others before it does anything, so those are repeated for a
 /// few seconds. Whatever is still refused then reads as "too many requests".
 pub async fn send(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
@@ -59,7 +59,7 @@ pub async fn send(request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::
         let mut answer = axum::http::Response::new(body);
         *answer.status_mut() = reqwest::StatusCode::BAD_REQUEST;
         *answer.headers_mut() = headers;
-        if !String::from_utf8_lossy(answer.body()).contains("maxConcurrentRequests") {
+        if !String::from_utf8_lossy(answer.body()).contains("maxConcurrent") {
             return Ok(answer.into());
         }
         *answer.status_mut() = reqwest::StatusCode::TOO_MANY_REQUESTS;

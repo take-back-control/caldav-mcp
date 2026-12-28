@@ -12,6 +12,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use axum::body::Bytes;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, TimeZone as _, Utc};
 use chrono_tz::{GapInfo, Tz};
 use futures::StreamExt as _;
@@ -35,6 +36,8 @@ const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// the response, so without this one user could use up the memory of all.
 const LARGE_RESPONSE_BYTES: usize = 1024 * 1024;
 const LARGE_RESPONSES: usize = 1;
+/// How long a response may keep its slot while nothing arrives.
+const STALLED: Duration = Duration::from_secs(1);
 const MAX_WINDOW_DAYS: i64 = 366;
 const MAX_SUMMARY_BYTES: usize = 1024;
 const MAX_DESCRIPTION_BYTES: usize = 256 * 1024;
@@ -1294,15 +1297,23 @@ impl CaldavClient {
             let mut bytes = Vec::new();
             let mut slot = None;
             let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
-                if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            loop {
+                // While nothing arrives, the slot is free for others.
+                let chunk = if let Ok(chunk) = tokio::time::timeout(STALLED, stream.next()).await {
+                    chunk.transpose()?
+                } else {
+                    slot = None;
+                    stream.next().await.transpose()?
+                };
+                let len = bytes.len() + chunk.as_ref().map_or(0, Bytes::len);
+                if len > MAX_RESPONSE_BYTES {
                     return Err(CaldavError::ResponseTooLarge);
                 }
-                if slot.is_none() && bytes.len() + chunk.len() > LARGE_RESPONSE_BYTES {
+                if slot.is_none() && len > LARGE_RESPONSE_BYTES {
                     // Never closed, so this cannot fail.
                     slot = Arc::clone(&self.large_responses).acquire_owned().await.ok();
                 }
+                let Some(chunk) = chunk else { break };
                 bytes.extend_from_slice(&chunk);
             }
             let body = String::from_utf8(bytes).map_err(|_| CaldavError::InvalidEncoding)?;
