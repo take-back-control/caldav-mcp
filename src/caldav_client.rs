@@ -2737,26 +2737,29 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
         .or_else(|| start_parsed.as_ref().and_then(temporal_timezone));
     let all_day = matches!(start_parsed, Some(Temporal::Date(_)));
 
+    let text = |name: &str| property(name).map(|(_, value)| unescape_ical(value));
+    let (summary, description, location) = (text("SUMMARY"), text("DESCRIPTION"), text("LOCATION"));
+    let suspicious = [&summary, &description, &location]
+        .into_iter()
+        .flatten()
+        .any(|text| crate::suspicious::is_suspicious(text))
+        || property("ORGANIZER").is_some_and(|(head, value)| {
+            crate::suspicious::is_suspicious(head) || crate::suspicious::is_suspicious(value)
+        });
     Event {
         href,
         calendar: None,
         description_shortened: false,
-        suspicious: ["SUMMARY", "DESCRIPTION", "LOCATION", "ORGANIZER"]
-            .into_iter()
-            .filter_map(property)
-            .any(|(head, value)| {
-                crate::suspicious::is_suspicious(&unescape_ical(value))
-                    || crate::suspicious::is_suspicious(head)
-            }),
+        suspicious,
         etag: None,
         uid: property("UID").map(|(_, value)| unescape_ical(value)),
-        summary: property("SUMMARY").map(|(_, value)| unescape_ical(value)),
+        summary,
         start: rendered("DTSTART", start_parsed.as_ref()),
         end: rendered("DTEND", end_parsed.as_ref()),
         timezone,
         all_day,
-        description: property("DESCRIPTION").map(|(_, value)| unescape_ical(value)),
-        location: property("LOCATION").map(|(_, value)| unescape_ical(value)),
+        description,
+        location,
         status: property("STATUS").map(|(_, value)| value.to_uppercase()),
         transparency: property("TRANSP").map(|(_, value)| value.to_uppercase()),
         organizer: property("ORGANIZER").map(|(_, value)| strip_mailto(value)),

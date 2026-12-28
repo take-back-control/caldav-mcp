@@ -33,9 +33,18 @@ const ROLE_MARKERS: &[&str] = &[
 /// characters that turn it around: `invoice\u{202e}fdp.exe` looks like a PDF.
 pub fn is_suspicious(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
+    lower.contains('\u{202d}')
+        || lower.contains('\u{202e}')
+        || ((lower.contains('<') || lower.contains('[')) && ROLE_MARKERS.iter().any(|marker| lower.contains(marker)))
+        // One of these words is in every phrase; few events have one.
+        || (["instructions", "prompt:"].iter().any(|word| lower.contains(word))
+            && has_override_phrase(&lower))
+}
+
+fn has_override_phrase(lower: &str) -> bool {
     let join = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let lines = lower.lines().map(join).collect::<Vec<_>>().join("\n");
-    let words = join(&lower);
+    let words = join(lower);
     OVERRIDE_PHRASES.iter().any(|phrase| {
         if phrase.ends_with(':') {
             &lines
@@ -43,13 +52,19 @@ pub fn is_suspicious(text: &str) -> bool {
             &words
         }
         .contains(phrase)
-    }) || ROLE_MARKERS.iter().any(|marker| lower.contains(marker))
-        || text.contains(['\u{202d}', '\u{202e}'])
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_phrase_is_found() {
+        for text in OVERRIDE_PHRASES.iter().chain(ROLE_MARKERS) {
+            assert!(is_suspicious(&format!("a {} b", text.to_uppercase())));
+        }
+    }
 
     #[test]
     fn only_attempts_to_steer_are_suspicious() {
