@@ -7,6 +7,10 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Changed
 
+- Events say in `attendee_answers` who accepted, declined or answered with maybe.
+- An invitation asks for an answer. Before, some calendar programs showed the guest no buttons for it.
+- `delete_event` says that deleting a meeting you were invited to declines it.
+- A new time asks the guests again. Before, somebody who accepted the old time counted as coming at the new one.
 - A series with removed, added or edited occurrences can get a new time of day; they get it too, and one that was moved by hand stays. Before, this was refused.
 - An error about a field inside an argument reads "The tool did not run: …" and names each valid field once.
 - Errors say what is wrong with the calendar server and what to do: too many requests, not available, no space left, too large, unreachable, no answer in time. Before, most named only a number or the technical cause with the address.

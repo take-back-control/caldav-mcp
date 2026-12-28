@@ -1063,7 +1063,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Delete an event by href, optionally guarded by its ETag. For a recurring event this deletes the entire series; use delete_occurrence to remove one occurrence. Attendees may be mailed.",
+        description = "Delete an event by href, optionally guarded by its ETag. For a recurring event this deletes the entire series; use delete_occurrence to remove one occurrence. Attendees may be mailed: a meeting of your own is cancelled for them, and one you were invited to is declined.",
         annotations(
             title = "Delete event",
             read_only_hint = false,

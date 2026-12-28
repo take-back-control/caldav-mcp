@@ -7,7 +7,7 @@
 use crate::fold::fold;
 use crate::upstream;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -190,6 +190,10 @@ pub struct Event {
     pub organizer: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attendees: Vec<String>,
+    /// What attendees answered: `accepted`, `declined`, `tentative` or
+    /// `delegated`. One without an entry has not answered yet.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub attendee_answers: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recurrence_rule: Option<String>,
     /// `RECURRENCE-ID` in RFC 3339 form, for display. `update_occurrence` and
@@ -2536,6 +2540,61 @@ fn other_organizer(event: &[String], patch: &EventPatch) -> Option<String> {
     addresses.into_iter().next()
 }
 
+/// Without `RSVP` some calendar programs show the guest no way to answer.
+fn invitation(attendee: &str) -> String {
+    ask_again(&format!("ATTENDEE:mailto:{}", escape_ical(attendee)))
+}
+
+/// An `ATTENDEE` whose answer is open.
+fn ask_again(attendee: &str) -> String {
+    let Some((head, value)) = split_property(attendee) else {
+        return attendee.to_owned();
+    };
+    let mut quoted = false;
+    let kept: Vec<&str> = head
+        .split(|character| {
+            quoted ^= character == '"';
+            character == ';' && !quoted
+        })
+        .filter(|parameter| {
+            let name = parameter.split('=').next().unwrap_or_default();
+            !name.eq_ignore_ascii_case("PARTSTAT") && !name.eq_ignore_ascii_case("RSVP")
+        })
+        .collect();
+    format!("{};PARTSTAT=NEEDS-ACTION;RSVP=TRUE:{value}", kept.join(";"))
+}
+
+/// The event that begins at `start` has another time, so what its guests
+/// answered counts no more (RFC 5546, 3.2.2.1).
+fn ask_guests_again(lines: &mut Vec<String>, start: usize, patch: &EventPatch) {
+    let event = direct_event_properties(&component_lines(lines, start));
+    let guests = properties(&event, "ATTENDEE");
+    if guests.is_empty() || other_organizer(&event, patch).is_some() {
+        return;
+    }
+    let organizer = properties(&event, "ORGANIZER")
+        .first()
+        .map_or_else(Vec::new, |line| calendar_addresses(line));
+    let is_organizer = |line: &String| {
+        calendar_addresses(line).iter().any(|one| {
+            organizer
+                .iter()
+                .any(|other| other.eq_ignore_ascii_case(one))
+        })
+    };
+    let asked = guests
+        .iter()
+        .map(|line| {
+            if is_organizer(line) {
+                line.clone()
+            } else {
+                ask_again(line)
+            }
+        })
+        .collect();
+    replace_property_at(lines, start, "ATTENDEE", asked);
+}
+
 /// What only the organizer of a meeting can change for everybody.
 fn meeting(ics: &str) -> impl PartialEq + use<> {
     let event = event_from_lines(&event_lines(&unfold_ical_lines(ics)), String::new());
@@ -2677,6 +2736,19 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
             .into_iter()
             .map(|value| strip_mailto(&value))
             .collect(),
+        attendee_answers: lines
+            .iter()
+            .filter_map(|line| {
+                let (head, value) = split_property(line)?;
+                let answer = parameter_value(head, "PARTSTAT")?.to_ascii_lowercase();
+                (property_name(head).eq_ignore_ascii_case("ATTENDEE")
+                    && matches!(
+                        answer.as_str(),
+                        "accepted" | "declined" | "tentative" | "delegated"
+                    ))
+                .then(|| (strip_mailto(&unescape_ical(value)), answer))
+            })
+            .collect(),
         recurrence_rule: property("RRULE").map(|(_, value)| value.to_owned()),
         recurrence_id: rendered("RECURRENCE-ID", parsed("RECURRENCE-ID").as_ref()),
         recurrence_id_value: property("RECURRENCE-ID").map(|(_, value)| value.to_owned()),
@@ -2754,7 +2826,7 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
         lines.push(format!("ORGANIZER:mailto:{}", escape_ical(organizer)));
     }
     for attendee in distinct_attendees(&event.attendees)? {
-        lines.push(format!("ATTENDEE:mailto:{}", escape_ical(attendee)));
+        lines.push(invitation(attendee));
     }
     if let Some(rule) = &event.recurrence_rule {
         lines.push(recurrence_property(rule, Some(&start), &event.timezone)?);
@@ -2987,11 +3059,7 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
                     )
                 })?);
             }
-            values.push(
-                known
-                    .cloned()
-                    .unwrap_or_else(|| format!("ATTENDEE:mailto:{}", escape_ical(attendee))),
-            );
+            values.push(known.cloned().unwrap_or_else(|| invitation(attendee)));
         }
         replace_event_property(&mut lines, "ATTENDEE", values);
         if let Some(organizer) = organizer {
@@ -3113,6 +3181,14 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         patch_overrides(&mut lines, &master, patch);
     }
     if let Some(start) = master_event_start(&lines) {
+        let before = event_from_lines(&master, String::new());
+        let after = event_from_lines(&event_lines(&lines), String::new());
+        let rule = |event: &Event| event.recurrence_rule.clone().unwrap_or_default();
+        if (&before.start, &before.end) != (&after.start, &after.end)
+            || !is_same_rule(&rule(&before), &rule(&after))
+        {
+            ask_guests_again(&mut lines, start, patch);
+        }
         touch_component(&mut lines, start);
     }
     Ok(format!("{}\r\n", lines.join("\r\n")))
@@ -3334,6 +3410,12 @@ fn patch_overrides(lines: &mut Vec<String>, before: &[String], patch: &EventPatc
             continue;
         }
         let own = direct_event_properties(&component_lines(lines, start));
+        let named = |name: &str| {
+            let line = properties(&own, name).into_iter().next()?;
+            Some(split_property(&line)?.1.to_owned())
+        };
+        // One that was moved by hand stays where it is.
+        let mut has_new_time = moved && named("DTSTART") == named("RECURRENCE-ID");
         let mut changed = moved;
         for (name, patched) in [
             ("SUMMARY", patch.summary.is_some()),
@@ -3365,6 +3447,7 @@ fn patch_overrides(lines: &mut Vec<String>, before: &[String], patch: &EventPatc
             replace_property_at(lines, start, "DTEND", vec![end]);
             replace_property_at(lines, start, "DURATION", Vec::new());
             changed = true;
+            has_new_time = true;
         }
         if patch.attendees.is_some() {
             let listed = |list: &[String], line: &String| {
@@ -3390,6 +3473,9 @@ fn patch_overrides(lines: &mut Vec<String>, before: &[String], patch: &EventPatc
                 replace_property_at(lines, start, "ATTENDEE", attendees);
                 changed = true;
             }
+        }
+        if has_new_time {
+            ask_guests_again(lines, start, patch);
         }
         if changed {
             touch_component(lines, start);
@@ -4106,6 +4192,55 @@ mod tests {
             let error = retimed(more, overrides, start, None);
             assert!(error.contains("cannot change the start"), "{error}");
         }
+    }
+
+    #[test]
+    fn a_new_time_asks_the_guests_again() {
+        let people = "ORGANIZER:mailto:alice@kanjo.sg\r\n\
+                      ATTENDEE;PARTSTAT=ACCEPTED:mailto:alice@kanjo.sg\r\n\
+                      ATTENDEE;RSVP=TRUE;CN=\"Tan; Bob\";PARTSTAT=ACCEPTED:mailto:bob@kanjo.sg\r\n";
+        let edited = |day: &str, start: &str| {
+            format!(
+                "BEGIN:VEVENT\r\nUID:u\r\nRECURRENCE-ID;TZID=Europe/Berlin:{day}T183000\r\n\
+                 DTSTART;TZID=Europe/Berlin:{day}T{start}\r\n{people}END:VEVENT\r\n"
+            )
+        };
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART;TZID=Europe/Berlin:20270105T183000\r\n\
+             DTEND;TZID=Europe/Berlin:20270105T193000\r\nRRULE:FREQ=WEEKLY\r\n{people}END:VEVENT\r\n{}{}END:VCALENDAR\r\n",
+            edited("20270112", "183000"),
+            edited("20270119", "200000")
+        );
+        let patched = |patch: EventPatch| {
+            let patch = EventPatch {
+                user: Some("alice@kanjo.sg".to_owned()),
+                ..patch
+            };
+            let changed = patch_ics(&ics, &patch).unwrap();
+            let answers: Vec<_> = event_components(&unfold_ical_lines(&changed))
+                .iter()
+                .map(|event| {
+                    let event = event_from_lines(event, String::new());
+                    assert!(event.attendee_answers.contains_key("alice@kanjo.sg"));
+                    event.attendee_answers.contains_key("bob@kanjo.sg")
+                })
+                .collect();
+            (answers, changed)
+        };
+        let (answers, changed) = patched(EventPatch {
+            start: Some("2027-01-05T19:00".to_owned()),
+            ..EventPatch::default()
+        });
+        // The one moved by hand has the time that the guest accepted.
+        assert_eq!(answers, [false, false, true]);
+        let asked = "ATTENDEE;CN=\"Tan; Bob\";PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@kanjo.sg";
+        assert_eq!(changed.matches(asked).count(), 2, "{changed}");
+        let (answers, _) = patched(EventPatch {
+            start: Some("2027-01-05T18:30".to_owned()),
+            location: Some("Room 2".to_owned()),
+            ..EventPatch::default()
+        });
+        assert_eq!(answers, [true, true, true]);
     }
 
     #[test]
@@ -5279,7 +5414,9 @@ mod tests {
         Mock::given(method("PUT"))
             .and(path_regex(r"^/dav/cal/u/default/.*\.ics$"))
             .and(body_string_contains("ORGANIZER:mailto:alice@example.org"))
-            .and(body_string_contains("ATTENDEE:mailto:bob@example.org"))
+            .and(body_string_contains(
+                "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.org",
+            ))
             .respond_with(ResponseTemplate::new(201).insert_header("etag", "\"v1\""))
             .expect(1)
             .mount(&server)
@@ -5318,7 +5455,7 @@ mod tests {
         let unscheduled = concat!(
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:old\r\nSUMMARY:Legacy\r\n",
             "DTSTART:20260901T010000Z\r\nDTEND:20260901T020000Z\r\n",
-            "ATTENDEE:mailto:bob@example.org\r\n",
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.org\r\n",
             "END:VEVENT\r\nEND:VCALENDAR\r\n"
         );
         let patched = patch_ics(unscheduled, &patch).unwrap();
@@ -5333,7 +5470,10 @@ mod tests {
         let accepted = "ATTENDEE;CN=Bob;PARTSTAT=ACCEPTED:mailto:bob@example.org\r\n";
         let ics = build_new_ics("uid-5", &invited_event(Some("alice@example.org")))
             .unwrap()
-            .replace("ATTENDEE:mailto:bob@example.org\r\n", accepted);
+            .replace(
+                "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.org\r\n",
+                accepted,
+            );
         let patch = EventPatch {
             attendees: Some(vec![
                 "Bob@example.org".to_owned(),
@@ -5344,7 +5484,8 @@ mod tests {
         let patched = patch_ics(&ics, &patch).unwrap();
         assert!(patched.contains(accepted), "{patched}");
         assert!(
-            patched.contains("ATTENDEE:mailto:carol@example.org\r\n"),
+            patched
+                .contains("ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:carol@example.org\r\n"),
             "{patched}"
         );
         assert_eq!(patched.matches("ATTENDEE").count(), 2, "{patched}");
@@ -5434,7 +5575,7 @@ mod tests {
             let ics = ics.replace(plain, &listed);
             patch_ics(&ics, &moved("alice@example.org")).unwrap();
         }
-        let ics = ics.replace("ATTENDEE:mailto:bob@", "ATTENDEE:Mailto:bob%40");
+        let ics = ics.replace("RSVP=TRUE:mailto:bob@", "RSVP=TRUE:Mailto:bob%40");
         assert!(patch_ics(&ics, &moved("bob@example.org")).is_err());
     }
 
@@ -6573,7 +6714,7 @@ mod tests {
             "{ics}"
         );
         assert!(
-            ics.contains("\r\nATTENDEE:mailto:bob@example.org\r\n"),
+            ics.contains("\r\nATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@example.org\r\n"),
             "{ics}"
         );
 
@@ -6583,7 +6724,9 @@ mod tests {
         };
         let ics = patch_ics(&ics, &patch).unwrap();
         assert!(
-            ics.contains("\r\nATTENDEE:mailto:carol@example.org\r\n"),
+            ics.contains(
+                "\r\nATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:carol@example.org\r\n"
+            ),
             "{ics}"
         );
     }

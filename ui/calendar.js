@@ -49,6 +49,7 @@ const STATUS = { cancelled: "Cancelled", tentative: "Tentative", declined: "Decl
 const kind = (e) => [Object.hasOwn(STATUS, e.status?.toLowerCase()) && e.status.toLowerCase(), e.transparency?.toUpperCase() === "TRANSPARENT" && "free"].filter(Boolean).join(" ");
 const told = (e) => { const text = [STATUS[e.status?.toLowerCase()], e.transparency?.toUpperCase() === "TRANSPARENT" && "Free"].filter(Boolean).join(", "); return text && spoken(", " + text); };
 const title = (e) => e.summary || "No title";
+const ANSWERS = { accepted: " (accepted)", declined: " (declined)", tentative: " (maybe)", delegated: " (sends somebody else)" };
 const mailbox = (text) => String(text).replace(/^mailto:/i, "");
 function when(item) {
   if (item.day === null) {
@@ -76,7 +77,7 @@ function details(event) {
   const urls = host.canOpenLinks ? links(event) : [];
   return h("div", { class: "more" },
     h("dl", {}, row("Calendar", event.calendar), row("Place", event.location), row("Organizer", event.organizer && mailbox(event.organizer)),
-      row("Invited", event.attendees?.length > 0 && event.attendees.map(mailbox).join(", ")), row("Status", notes), row("Time zone", event.timezone)),
+      row("Invited", event.attendees?.length > 0 && event.attendees.map((who) => mailbox(who) + (ANSWERS[event.attendee_answers?.[who]] || "")).join(", ")), row("Status", notes), row("Time zone", event.timezone)),
     event.description && h("div", {}, event.description.length > 1200 ? event.description.slice(0, 1200) + "…" : event.description),
     urls.length > 0 && h("p", { class: "nav", style: { "flex-wrap": "wrap", margin: "10px 0 0" } }, urls.map((url) => h("button", { class: "btn", onclick: () => openLink(url) }, "Open " + url.hostname))));
 }
