@@ -2138,6 +2138,14 @@ fn refuse_unclear_override(
     start: Option<&Temporal>,
 ) -> Result<(), CaldavError> {
     let day = leading_day(&date.value);
+    let master = direct_event_properties(&event_lines(lines));
+    let in_utc = properties(&master, "DTSTART").iter().any(|line| {
+        split_property(line).is_some_and(|(head, value)| {
+            value.trim().ends_with('Z')
+                || parameter_value(head, "TZID")
+                    .is_some_and(|zone| matches!(zone, "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT"))
+        })
+    });
     let unclear = event_components(lines)
         .iter()
         .flat_map(|component| properties(component, "RECURRENCE-ID"))
@@ -2160,7 +2168,7 @@ fn refuse_unclear_override(
             let reach = if date.is_date || value.contains('T') {
                 2
             } else {
-                i64::from(date.value.ends_with('Z'))
+                i64::from(in_utc)
             };
             let near = leading_day(value)
                 .zip(day)
@@ -5424,6 +5432,10 @@ mod tests {
                 ":20260809T230000Z",
             );
         assert!(utc.contains("DTSTART:2026"), "{utc}");
+        let named = utc.replace(":20260809T230000Z", ";TZID=Etc/UTC:20260809T230000");
+        assert!(exclude_occurrence(&named, "20260813T230000Z", false).is_err());
+        let floating = utc.replace(":20260809T230000Z", ":20260810T090000");
+        assert!(find_occurrence(&unfold_ical_lines(&floating), "20260815T090000").is_ok());
         assert!(exclude_occurrence(&utc, "20260813T230000Z", false).is_err());
         // An edited day written as a time could be this day or the next one.
         let days = daily
