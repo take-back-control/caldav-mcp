@@ -25,6 +25,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 - An occurrence that was removed from a series is named as removed. A guest given twice is invited once.
 - A series cannot begin in the hour that comes twice when clocks go back, if the second one is meant. Before, it was stored an hour early.
 - `mailto:` addresses are recognized in every spelling, such as `Mailto:` or `alice%40example.org`.
+- `delete_occurrence` and `update_occurrence` refuse when an edited occurrence near the date is written in a form that cannot be compared, such as an unknown time zone. Before, it could stay beside the change.
 - `delete_occurrence` refuses a start that the series does not have. Before, it reported success and nothing was removed.
 - `delete_occurrence` also finds an edited occurrence whose original start another program wrote in another form, such as UTC. Before, the edited one stayed.
 

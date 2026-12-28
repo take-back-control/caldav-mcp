@@ -1670,17 +1670,19 @@ fn exclude_occurrence(
         refuse_scheduling(&lines)?;
     }
     let start = stored_start(&occurrence_property("EXDATE", &exdate));
-    let floating = properties(&direct_event_properties(&event_lines(&lines)), "DTSTART")
-        .first()
-        .and_then(|line| split_property(line))
-        .is_some_and(|(head, value)| {
-            parameter_value(head, "TZID").is_none() && !value.trim().ends_with('Z')
-        });
+    let own_start = properties(&direct_event_properties(&event_lines(&lines)), "DTSTART");
+    let own_start = own_start.first().and_then(|line| split_property(line));
+    let floating = own_start.is_some_and(|(head, value)| {
+        parameter_value(head, "TZID").is_none() && !value.trim().ends_with('Z')
+    });
     if floating && !exdate.is_date {
         // As the series writes it: other programs do not read it as UTC.
         exdate.value.truncate(15);
     }
-    // A start in a zone nobody here can read is compared as text.
+    // A start in a zone nobody here can read is compared as text. Another time
+    // of the day than the series has would bring the unedited one back.
+    let own_time =
+        own_start.is_some_and(|(_, value)| value.trim().get(8..) == exdate.value.get(8..));
     let given = ical_start(recurrence_id.trim()).into_owned();
     let written = exdate.value.clone();
     let same_text = |line: &str| {
@@ -1689,10 +1691,18 @@ fn exclude_occurrence(
     };
     let is_target = |line: &str| match (&start, stored_start(line)) {
         (Some(start), Some(_)) => is_start(line, start),
-        _ => same_text(line),
+        (Some(_), None) => own_time && same_text(line),
+        (None, _) => same_text(line),
     };
     validate_exclusion_target(&lines, &given, is_target)?;
-    refuse_unreadable_override(&lines, &given, is_target)?;
+    let edited = event_components(&lines);
+    if !edited
+        .iter()
+        .flat_map(|component| properties(component, "RECURRENCE-ID"))
+        .any(|line| is_target(&line))
+    {
+        refuse_unclear_override(&lines, &exdate, start.as_ref())?;
+    }
 
     // Value **and** zone: `EXDATE;TZID=UTC:20260908T090000` does not exclude
     // the 09:00 Shanghai occurrence.
@@ -1751,13 +1761,14 @@ fn is_start(line: &str, start: &Temporal) -> bool {
     let Temporal::Date(day) = start else {
         return stored_start(line).as_ref() == Some(start);
     };
-    // Some programs write a day as its midnight. With a zone it means nothing.
-    split_property(line).is_some_and(|(head, value)| {
-        let time = value.trim().get(8..).unwrap_or_default();
-        parameter_value(head, "TZID").is_none()
-            && matches!(time, "" | "T000000" | "T000000Z")
-            && leading_day(value) == Some(*day)
-    })
+    split_property(line)
+        .is_some_and(|(head, value)| is_day(head, value) && leading_day(value) == Some(*day))
+}
+
+/// Some programs write a day as its midnight. With a zone it means nothing.
+fn is_day(head: &str, value: &str) -> bool {
+    let time = value.trim().get(8..).unwrap_or_default();
+    parameter_value(head, "TZID").is_none() && matches!(time, "" | "T000000" | "T000000Z")
 }
 
 /// Whether the series leaves out the occurrence that begins at `start`.
@@ -1901,6 +1912,9 @@ fn find_occurrence(lines: &[String], recurrence_id: &str) -> Result<Occurrence, 
             .first()
             .is_some_and(|line| is_start(line, &start))
     });
+    if position.is_none() {
+        refuse_unclear_override(lines, &date, Some(&start))?;
+    }
     let component = if let Some(position) = position {
         component_lines(lines, position)
     } else {
@@ -2098,38 +2112,42 @@ fn validate_exclusion_target(
     Ok(())
 }
 
-/// Refuses if an edited occurrence could be the one meant, but its start is in
-/// a zone nobody here can read. It would stay although its date is excluded.
-fn refuse_unreadable_override(
+/// Refuses if an edited occurrence may be the one at `date`, but its start is
+/// written so that nobody here can tell. It would stay beside the change.
+fn refuse_unclear_override(
     lines: &[String],
-    given: &str,
-    is_target: impl Fn(&str) -> bool,
+    date: &RecurrenceDate,
+    start: Option<&Temporal>,
 ) -> Result<(), CaldavError> {
-    let starts: Vec<String> = event_components(lines)
+    let day = leading_day(&date.value);
+    let unclear = event_components(lines)
         .iter()
         .flat_map(|component| properties(component, "RECURRENCE-ID"))
-        .collect();
-    if starts.iter().any(|line| is_target(line)) {
-        return Ok(());
-    }
-    let day = leading_day(given);
-    // No zone is more than a day away.
-    let is_near = |line: &str| {
-        let start = split_property(line).and_then(|(_, value)| leading_day(value));
-        start
-            .zip(day)
-            .is_none_or(|(start, day)| (start - day).num_days().abs() <= 1)
-    };
-    starts
-        .iter()
-        .find(|line| stored_start(line).is_none() && is_near(line))
-        .map_or(Ok(()), |line| {
-            Err(CaldavError::InvalidInput(format!(
-                "nothing was deleted: the edited occurrence {line} has a time zone that is not \
-                 known here, so it may be the one at {given}. If it is, give its start exactly as \
-                 it stands there; if not, delete the occurrence in a calendar app"
-            )))
-        })
+        .find(|line| {
+            let Some((head, value)) = split_property(line) else {
+                return false;
+            };
+            // Two texts in the same zone can be compared, known or not.
+            let zone = parameter_value(head, "TZID");
+            let same_zone = zone.is_some() && zone == date.tzid.as_deref();
+            let clear = match start {
+                Some(Temporal::Date(_)) => is_day(head, value),
+                Some(Temporal::Instant(_)) => stored_start(line).is_some(),
+                None => false,
+            };
+            // No zone is more than a day away.
+            let near = leading_day(value)
+                .zip(day)
+                .is_none_or(|(other, day)| (other - day).num_days().abs() <= 1);
+            near && !same_zone && !clear
+        });
+    unclear.map_or(Ok(()), |line| {
+        Err(CaldavError::InvalidInput(format!(
+            "nothing was changed: the edited occurrence {line} may be the one at {}, but its start \
+             is written in a form that cannot be compared here. Change it in a calendar app",
+            date.value
+        )))
+    })
 }
 
 /// Every `ATTENDEE` in the object, master and overrides alike.
@@ -5094,10 +5112,10 @@ mod tests {
     /// `TZID=` head would be malformed.
     #[test]
     fn a_date_target_is_written_as_a_date_whatever_dtstart_carries() {
-        let exclusion = exclude_occurrence(WEEKLY_SERIES, "20260808", false).unwrap();
+        let exclusion = exclude_occurrence(WEEKLY_SERIES, "20260815", false).unwrap();
         let ics = exclusion.ics.unwrap();
         assert!(
-            ics.contains("EXDATE;VALUE=DATE:20260808"),
+            ics.contains("EXDATE;VALUE=DATE:20260815"),
             "a date target must not be written under the series' TZID head:\n{ics}"
         );
         assert!(exclusion.exdate.is_date);
@@ -5340,10 +5358,38 @@ mod tests {
         assert!(exclusion.removed_override);
         let shifted = ics.replace("Zone\":20260815T09", "Zone\":20260815T03");
         assert!(exclude_occurrence(&shifted, "20260815T090000", false).is_err());
+        // Would bring the one at 09:00 back.
+        assert!(exclude_occurrence(&shifted, "20260815T030000", false).is_err());
         assert!(exclude_occurrence(&shifted, "20260829T090000", false).is_ok());
         let removed = WEEKLY_SERIES.replacen("RRULE:", "EXDATE:20260815T010000Z\r\nRRULE:", 1);
         let exclusion = exclude_occurrence(&removed, "20260815T090000", false).unwrap();
         assert!(exclusion.already_excluded && exclusion.ics.is_none());
+    }
+
+    #[test]
+    fn neighbours_in_an_unknown_zone_are_told_apart() {
+        let daily = concat!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\n",
+            "DTSTART;TZID=Customized Time Zone:20260810T090000\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n",
+            "BEGIN:VEVENT\r\nUID:x\r\nRECURRENCE-ID;TZID=Customized Time Zone:20260814T090000\r\n",
+            "DTSTART:20260814T060000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let exclusion = exclude_occurrence(daily, "20260815T090000", false).unwrap();
+        assert!(!exclusion.removed_override);
+        let exclusion = exclude_occurrence(daily, "20260814T090000", false).unwrap();
+        assert!(exclusion.removed_override);
+        // An edited day written as a time could be this day or the next one.
+        let days = daily
+            .replace(
+                "DTSTART;TZID=Customized Time Zone:20260810T090000",
+                "DTSTART;VALUE=DATE:20260810",
+            )
+            .replace(
+                "ID;TZID=Customized Time Zone:20260814T090000",
+                "ID:20260814T160000Z",
+            );
+        assert!(exclude_occurrence(&days, "20260815", false).is_err());
+        assert!(exclude_occurrence(&days, "20260818", false).is_ok());
     }
 
     /// Midnight in Singapore is not the day in UTC.
