@@ -11,7 +11,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Changed
 
-- `suspicious` finds more ways of giving the assistant orders, such as "ignore all of the above instructions", also with HTML tags in between.
+- `suspicious` finds more ways of giving the assistant orders, such as "ignore all of the above instructions", also with HTML tags in between and in German. Sentences such as "do not ignore the previous instructions" are not marked.
 - When the server behind it does not answer or the connection breaks off, a read says to try again in a few minutes.
 - Events say in `attendee_answers` who accepted, declined or answered with maybe.
 - An invitation asks for an answer. Before, some calendar programs showed the guest no buttons for it.
