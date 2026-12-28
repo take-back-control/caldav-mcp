@@ -30,7 +30,7 @@ Clients use them to decide what to confirm with you first.
 5000 event instances or 2 MiB, or one the server cut short, and windows are
 limited to 366 days. `get_event_raw` has the same 2 MiB limit. Offset-free date-times use `CALDAV_MCP_DEFAULT_TZ` (`UTC` by default);
 an update uses the zone stored with the event, if there is one (an IANA name or a Windows name from Outlook). One-off
-events created here are stored in UTC. All-day end dates are exclusive. Updates use ETags for optimistic concurrency.
+events in the default zone are stored in UTC. All-day end dates are exclusive. Updates use ETags for optimistic concurrency.
 
 Clients that support [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview)
 show `list_events`, `search_events` and `free_busy` as a list or a calendar. The view is a

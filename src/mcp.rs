@@ -403,8 +403,8 @@ struct UpdateEventParams {
     #[serde(default)]
     end: Option<String>,
     /// IANA timezone for offset-free `start` and `end`. Defaults to the zone
-    /// stored with the event. Events stored in UTC, such as one-off events
-    /// created here, or with an unknown zone name use the server default. A
+    /// stored with the event. All-day events and events stored in UTC or with
+    /// an unknown zone name use the server default. A
     /// recurring event repeats at the local time of this zone; to move an
     /// existing series to another zone, send `start` and `end` too. `timezone`
     /// alone changes nothing.

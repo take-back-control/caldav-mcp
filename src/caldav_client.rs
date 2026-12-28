@@ -203,6 +203,9 @@ pub struct Event {
     /// the new rule does not have; `delete_occurrence` removes one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub edited_occurrences: Vec<String>,
+    /// After a change: that it may have reached only the user's own copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// One `EXDATE` or `RDATE` entry, kept in the form the server wrote it.
@@ -880,6 +883,7 @@ impl CaldavClient {
                  too. That is not supported"
             )));
         }
+        refuse_change_by_guest(&direct_event_properties(&occurrence.component), patch)?;
         if !allow_scheduling {
             refuse_scheduling(&lines)?;
         }
@@ -923,6 +927,10 @@ impl CaldavClient {
             let removed = recurrence_dates(&event_lines(&lines), "EXDATE")
                 .iter()
                 .any(|date| {
+                    if let Temporal::Date(day) = &occurrence.start {
+                        // Some programs write a day as its midnight.
+                        return leading_day(&date.value) == Some(*day);
+                    }
                     let line = occurrence_property("EXDATE", date);
                     split_property(&line).and_then(|(head, value)| parse_ical_temporal(head, value))
                         == Some(occurrence.start.clone())
@@ -943,6 +951,7 @@ impl CaldavClient {
         let (updated, changed) = patch_occurrence(lines, occurrence, patch)?;
         // Before the PUT, so that nothing can fail once the write is done.
         let mut event = parse_ical_event(&changed, event_href)?;
+        event.note = own_copy_note(&event_lines(&unfold_ical_lines(&changed)), patch);
         let response = self
             .conditional_write(
                 token,
@@ -1016,6 +1025,7 @@ impl CaldavClient {
         let updated_ics = patch_ics(&ics, patch)?;
         // Before the PUT, so that nothing can fail once the write is done.
         let mut event = parse_ical_event(&updated_ics, event_href)?;
+        event.note = own_copy_note(&event_lines(&unfold_ical_lines(&updated_ics)), patch);
         if patch.recurrence_rule.is_some() {
             event.edited_occurrences = parse_ical_events(&updated_ics, "")
                 .into_iter()
@@ -1990,29 +2000,43 @@ fn remove_overrides(lines: &mut Vec<String>, is_target: impl Fn(&str) -> bool) -
 
 /// Removes the edited occurrences that `rule` ends before. Calendars would
 /// go on showing them.
-fn remove_overrides_after_end(lines: &mut Vec<String>, rule: &str) {
+fn remove_overrides_after_end(lines: &mut Vec<String>, rule: &str, zone: &str) {
     let Some(until) = rule
         .trim_start_matches("RRULE:")
         .split(';')
         .find(|part| is_until(part))
-        .and_then(|part| parse_ical_temporal("UNTIL", &part[6..]))
+        .and_then(|part| parse_ical_temporal(&format!("UNTIL;TZID={zone}"), &part[6..]))
     else {
         return;
     };
+    // Dates added to the series do not end with the rule.
+    let added: Vec<Temporal> = recurrence_dates(&event_lines(lines), "RDATE")
+        .iter()
+        .filter_map(|date| {
+            let line = occurrence_property("RDATE", date);
+            split_property(&line).and_then(|(head, value)| parse_ical_temporal(head, value))
+        })
+        .collect();
     let late: Vec<String> = event_components(lines)
         .iter()
         .flat_map(|component| properties(component, "RECURRENCE-ID"))
         .filter_map(|line| {
             let (head, value) = split_property(&line)?;
-            let after = match (parse_ical_temporal(head, value)?, &until) {
-                (Temporal::Date(day), Temporal::Date(until)) => day > *until,
-                (Temporal::Instant(at), Temporal::Instant(until)) => at > *until,
-                _ => false,
+            let start = parse_ical_temporal(head, value)?;
+            let after = match (&start, &until) {
+                (_, Temporal::Date(until)) => leading_day(value)? > *until,
+                (Temporal::Instant(at), Temporal::Instant(until)) => at > until,
+                (Temporal::Date(_), Temporal::Instant(_)) => false,
             };
-            after.then(|| value.trim().to_owned())
+            (after && !added.contains(&start)).then(|| value.trim().to_owned())
         })
         .collect();
     remove_overrides(lines, |value| late.iter().any(|late| late == value));
+}
+
+/// The day that an iCalendar date or time begins with.
+fn leading_day(value: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(value.trim().get(..8)?, "%Y%m%d").ok()
 }
 
 /// The direct properties of every `VEVENT`.
@@ -2023,22 +2047,41 @@ fn event_components(lines: &[String]) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// The addresses of an `ORGANIZER` or `ATTENDEE`: its value, and `EMAIL`,
+/// which some servers add to a value that is no address.
+fn calendar_addresses(line: &str) -> Vec<String> {
+    let Some((head, value)) = split_property(line) else {
+        return Vec::new();
+    };
+    parameter_value(head, "EMAIL")
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .chain([strip_mailto(&unescape_ical(value))])
+        .collect()
+}
+
+/// Who organizes `event`, unless that is the signed-in user.
+fn other_organizer(event: &[String], patch: &EventPatch) -> Option<String> {
+    let addresses = calendar_addresses(properties(event, "ORGANIZER").first()?);
+    let user = patch.user.as_deref().unwrap_or_default().trim();
+    if addresses.iter().any(|one| one.eq_ignore_ascii_case(user)) {
+        return None;
+    }
+    addresses.into_iter().next()
+}
+
 /// Refuses a change that only the organizer of a meeting can make: a guest
 /// would change nothing but the own copy.
 fn refuse_change_by_guest(event: &[String], patch: &EventPatch) -> Result<(), CaldavError> {
-    let addresses = |name: &str| -> Vec<String> {
-        properties(event, name)
-            .iter()
-            .filter_map(|line| Some(strip_mailto(&unescape_ical(split_property(line)?.1))))
-            .collect()
-    };
-    let organizer = addresses("ORGANIZER").into_iter().next();
-    let (Some(organizer), Some(user)) = (organizer, patch.user.as_deref()) else {
+    let (Some(organizer), Some(user)) = (other_organizer(event, patch), patch.user.as_deref())
+    else {
         return Ok(());
     };
-    let is_user = |address: &String| address.eq_ignore_ascii_case(user.trim());
     // Someone who is not listed may be the organizer under another address.
-    let is_guest = !is_user(&organizer) && addresses("ATTENDEE").iter().any(is_user);
+    let is_guest = properties(event, "ATTENDEE")
+        .iter()
+        .flat_map(|line| calendar_addresses(line))
+        .any(|address| address.eq_ignore_ascii_case(user.trim()));
     let changes = patch.start.is_some()
         || patch.end.is_some()
         || patch.location.is_some()
@@ -2049,10 +2092,18 @@ fn refuse_change_by_guest(event: &[String], patch: &EventPatch) -> Result<(), Ca
         return Err(CaldavError::InvalidInput(format!(
             "{organizer} organizes this meeting, and only the organizer can change its time, \
              place, guests, status or recurrence. A change here would not reach anybody else, so \
-             nothing was changed; ask the organizer"
+             nothing was changed; ask the organizer. If {organizer} is another address of the \
+             user, the change has to be made in their calendar app"
         )));
     }
     Ok(())
+}
+
+fn own_copy_note(event: &[String], patch: &EventPatch) -> Option<String> {
+    let organizer = other_organizer(&direct_event_properties(event), patch)?;
+    Some(format!(
+        "{organizer} organizes this meeting. Unless that is the user, only their own copy changed"
+    ))
 }
 
 /// `EXDATE`/`RDATE` entries, one per value: both properties may repeat and
@@ -2169,6 +2220,7 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
         exdates: recurrence_dates(lines, "EXDATE"),
         rdates: recurrence_dates(lines, "RDATE"),
         edited_occurrences: Vec::new(),
+        note: None,
     }
 }
 
@@ -2183,15 +2235,9 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
     let start = parse_input_temporal(&event.start, &event.timezone)?;
     let end = parse_input_temporal(&event.end, &event.timezone)?;
     validate_temporal_pair(&start, &end)?;
-    // A zone other than the default is kept, so that a later change without a
-    // zone means the same one.
-    let written_zone = if event.recurrence_rule.is_some()
-        || event.timezone != crate::timezone::default_timezone()
-    {
-        event.timezone.as_str()
-    } else {
-        "UTC"
-    };
+    let recurs = event.recurrence_rule.is_some();
+    let default_tz = crate::timezone::default_timezone();
+    let written_zone = written_zone(&event.timezone, default_tz, recurs, false);
     let mut lines = vec![
         "BEGIN:VCALENDAR".to_owned(),
         "VERSION:2.0".to_owned(),
@@ -2200,8 +2246,8 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
         "BEGIN:VEVENT".to_owned(),
         format!("UID:{}", escape_ical(uid)),
         format!("DTSTAMP:{}", format_dav_utc(Utc::now())),
-        temporal_property("DTSTART", &start, written_zone)?,
-        temporal_property("DTEND", &end, written_zone)?,
+        temporal_property("DTSTART", &start, written_zone, recurs)?,
+        temporal_property("DTEND", &end, written_zone, recurs)?,
         format!("SUMMARY:{}", escape_ical(&event.summary)),
     ];
     if let Some(description) = &event.description {
@@ -2275,11 +2321,7 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         .recurrence_rule
         .as_ref()
         .map_or(was_series, |rule| !rule.is_empty());
-    let written_zone = if recurs || stored_zone.is_some() || timezone != default_tz {
-        timezone
-    } else {
-        "UTC"
-    };
+    let written_zone = written_zone(timezone, default_tz, recurs, stored_zone.is_some());
     refuse_change_by_guest(&master, patch)?;
     if let Some(summary) = &patch.summary
         && summary.len() > MAX_SUMMARY_BYTES
@@ -2352,7 +2394,7 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         replace_event_property(
             &mut lines,
             name,
-            vec![temporal_property(name, &temporal, written_zone)?],
+            vec![temporal_property(name, &temporal, written_zone, recurs)?],
         );
         if name == "DTEND" {
             // RFC 5545 forbids both in one event.
@@ -2443,6 +2485,22 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         }
         replace_event_property(&mut lines, "ATTENDEE", values);
         if let Some(organizer) = organizer {
+            let is_other = |line: &String| {
+                !calendar_addresses(line)
+                    .iter()
+                    .any(|one| one.eq_ignore_ascii_case(organizer))
+            };
+            if event_components(&lines)
+                .iter()
+                .flat_map(|component| properties(component, "ORGANIZER"))
+                .any(|line| is_other(&line))
+            {
+                return Err(CaldavError::InvalidInput(
+                    "cannot invite attendees to this event: somebody else organizes one of its \
+                     edited occurrences"
+                        .to_owned(),
+                ));
+            }
             let line = format!("ORGANIZER:mailto:{}", escape_ical(organizer));
             replace_event_property(&mut lines, "ORGANIZER", vec![line]);
         }
@@ -2474,7 +2532,7 @@ fn patch_ics(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         } else {
             let rule = recurrence_property(rule, start.as_ref(), zone)?;
             if stored("RECURRENCE-ID").is_none() {
-                remove_overrides_after_end(&mut lines, &rule);
+                remove_overrides_after_end(&mut lines, &rule, zone);
             }
             replace_event_property(&mut lines, "RRULE", vec![rule]);
         }
@@ -2965,19 +3023,43 @@ fn unknown_timezone(timezone: &str) -> CaldavError {
     ))
 }
 
+/// The zone an event is written in. One other than the default is kept, so that
+/// a later change without a zone means the same one; plain UTC would read as
+/// "no zone given".
+fn written_zone<'a>(zone: &'a str, default_tz: &str, recurs: bool, has_zone: bool) -> &'a str {
+    if recurs || has_zone {
+        zone
+    } else if zone == default_tz {
+        "UTC"
+    } else if zone == "UTC" {
+        "Etc/UTC"
+    } else {
+        zone
+    }
+}
+
 /// A series must be written in its own zone: repeated in UTC, it moves by an
 /// hour at every DST change and `BYDAY` can name the wrong day. Stalwart
 /// resolves the IANA name without a `VTIMEZONE`.
-fn temporal_property(name: &str, value: &Temporal, zone: &str) -> Result<String, CaldavError> {
-    Ok(match value {
-        Temporal::Date(value) => format!("{name};VALUE=DATE:{}", value.format("%Y%m%d")),
-        Temporal::Instant(value) if zone == "UTC" => format!("{name}:{}", format_dav_utc(*value)),
-        Temporal::Instant(value) => format!(
-            "{name};TZID={zone}:{}",
-            value
-                .with_timezone(&parse_timezone(zone)?)
-                .format("%Y%m%dT%H%M%S")
-        ),
+fn temporal_property(
+    name: &str,
+    value: &Temporal,
+    zone: &str,
+    recurs: bool,
+) -> Result<String, CaldavError> {
+    let value = match value {
+        Temporal::Date(value) => {
+            return Ok(format!("{name};VALUE=DATE:{}", value.format("%Y%m%d")));
+        }
+        Temporal::Instant(value) => *value,
+    };
+    let local = value.with_timezone(&parse_timezone(zone)?).naive_local();
+    // When clocks go back, a local time comes twice and would mean the first.
+    let is_second = !recurs && local_to_utc(local, zone)? != value;
+    Ok(if zone == "UTC" || is_second {
+        format!("{name}:{}", format_dav_utc(value))
+    } else {
+        format!("{name};TZID={zone}:{}", local.format("%Y%m%dT%H%M%S"))
     })
 }
 
@@ -3026,11 +3108,27 @@ fn unescape_ical(value: &str) -> String {
 }
 
 fn strip_mailto(value: &str) -> String {
-    value
-        .strip_prefix("mailto:")
-        .or_else(|| value.strip_prefix("MAILTO:"))
-        .unwrap_or(value)
-        .to_owned()
+    match value.split_at_checked("mailto:".len()) {
+        Some((scheme, address)) if scheme.eq_ignore_ascii_case("mailto:") => {
+            percent_decoded(address)
+        }
+        _ => value.to_owned(),
+    }
+}
+
+/// `alice%40example.org` is a valid spelling in a `mailto:` address.
+fn percent_decoded(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let code = tail
+            .get(..2)
+            .filter(|hex| *first == b'%' && hex.iter().all(u8::is_ascii_hexdigit))
+            .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+        bytes.push(code.unwrap_or(*first));
+        rest = if code.is_some() { &tail[2..] } else { tail };
+    }
+    String::from_utf8(bytes).unwrap_or_else(|_| text.to_owned())
 }
 
 /// Each address once, without surrounding white space.
@@ -4513,6 +4611,11 @@ mod tests {
         let patched = patch_ics(WEEKLY_SERIES, &patch).unwrap();
         assert_eq!(patched.matches("ORGANIZER").count(), 2, "{patched}");
         assert_eq!(patched.matches("ATTENDEE").count(), 2, "{patched}");
+        let other = WEEKLY_SERIES.replace(
+            "SUMMARY:Moved",
+            "ORGANIZER:mailto:carol@kanjo.sg\r\nSUMMARY:Moved",
+        );
+        assert!(patch_ics(&other, &patch).is_err());
     }
 
     #[test]
@@ -4535,7 +4638,86 @@ mod tests {
             user: Some("bob@example.org".to_owned()),
             ..Default::default()
         };
-        patch_ics(&ics, &title).unwrap();
+        let patched = patch_ics(&ics, &title).unwrap();
+        let note = |patch| own_copy_note(&event_lines(&unfold_ical_lines(&patched)), patch);
+        assert!(note(&title).unwrap().contains("alice@example.org"));
+        assert_eq!(note(&moved("alice@example.org")), None);
+        // Other spellings of the same addresses.
+        let plain = "ORGANIZER:mailto:alice@example.org";
+        for own in [
+            "ORGANIZER:Mailto:alice@example.org",
+            "ORGANIZER:mailto:alice%40example.org",
+            "ORGANIZER;EMAIL=alice@example.org:/aMTA/principal/",
+        ] {
+            let listed = format!("{own}\r\nATTENDEE:mailto:alice@example.org");
+            let ics = ics.replace(plain, &listed);
+            patch_ics(&ics, &moved("alice@example.org")).unwrap();
+        }
+        let ics = ics.replace("ATTENDEE:mailto:bob@", "ATTENDEE:Mailto:bob%40");
+        assert!(patch_ics(&ics, &moved("bob@example.org")).is_err());
+    }
+
+    #[test]
+    fn a_time_that_comes_twice_is_stored_as_the_moment_it_means() {
+        let mut event = invited_event(Some("alice@example.org"));
+        event.timezone = "America/New_York".to_owned();
+        event.start = "2027-11-07T01:30:00-05:00".to_owned();
+        event.end = "2027-11-07T02:30:00-05:00".to_owned();
+        let ics = build_new_ics("uid-10", &event).unwrap();
+        assert!(ics.contains("DTSTART:20271107T063000Z\r\n"), "{ics}");
+        assert!(
+            ics.contains("DTEND;TZID=America/New_York:20271107T023000\r\n"),
+            "{ics}"
+        );
+    }
+
+    #[test]
+    fn plain_utc_is_kept_when_it_is_not_the_default() {
+        assert_eq!(
+            written_zone("UTC", "Europe/Berlin", false, false),
+            "Etc/UTC"
+        );
+        assert_eq!(
+            written_zone("Asia/Tokyo", "Europe/Berlin", false, false),
+            "Asia/Tokyo"
+        );
+        assert_eq!(
+            written_zone("Europe/Berlin", "Europe/Berlin", false, false),
+            "UTC"
+        );
+        assert_eq!(
+            written_zone("Europe/Berlin", "Europe/Berlin", true, false),
+            "Europe/Berlin"
+        );
+    }
+
+    #[test]
+    fn an_edited_occurrence_that_the_series_still_has_stays() {
+        let rule = |rule: &str| EventPatch {
+            recurrence_rule: Some(rule.to_owned()),
+            ..Default::default()
+        };
+        let count = |ics: &str, end: &str| {
+            let patched = patch_ics(ics, &rule(&format!("FREQ=WEEKLY;UNTIL={end}"))).unwrap();
+            patched.matches("RECURRENCE-ID").count()
+        };
+        // The end is a local time in the zone of the series.
+        assert_eq!(count(WEEKLY_SERIES, "20260808T090000"), 1);
+        assert_eq!(count(WEEKLY_SERIES, "20260808T085959"), 0);
+        let added = WEEKLY_SERIES.replace(
+            "RRULE:FREQ=WEEKLY\r\n",
+            "RRULE:FREQ=WEEKLY\r\nRDATE;TZID=Asia/Shanghai:20260808T090000\r\n",
+        );
+        assert_eq!(count(&added, "20260802"), 1);
+        // A day written as its midnight.
+        let days = concat!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:d\r\nDTSTART;VALUE=DATE:20270301\r\n",
+            "RRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:d\r\n",
+            "RECURRENCE-ID:20270329T000000Z\r\nDTSTART;VALUE=DATE:20270330\r\n",
+            "END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        assert_eq!(count(days, "20270315"), 0);
+        assert_eq!(count(days, "20270329"), 1);
     }
 
     #[test]
