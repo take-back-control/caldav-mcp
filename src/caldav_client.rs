@@ -5,6 +5,7 @@
 //! stored by this service.
 
 use crate::fold::fold;
+use crate::upstream;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -76,10 +77,14 @@ pub enum CaldavError {
         "the calendar server refused this (HTTP 403): your account probably has no permission for this calendar or event"
     )]
     Forbidden,
-    #[error("CalDAV transport error: {0}")]
+    #[error("{}", upstream::transport(.0))]
     Http(#[from] reqwest::Error),
-    #[error("CalDAV endpoint returned HTTP {status}")]
+    #[error("{}", upstream::status(*status))]
     Upstream { status: u16 },
+    #[error(
+        "the calendar server answered with a web page instead of data. It may be in maintenance, or `CALDAV_MCP_STALWART_DAV_BASE_URL` is not its address"
+    )]
+    WebPage,
     #[error("event or calendar not found; take the href from list_events or list_calendars")]
     NotFound,
     #[error(
@@ -92,6 +97,11 @@ pub enum CaldavError {
          have been sent. Check {0} with get_event_raw before you create it again"
     )]
     CreateUnconfirmed(String),
+    #[error(
+        "the calendar server did not confirm the change, so it may have been made. Read the event \
+         with get_event_raw before you repeat it"
+    )]
+    ChangeUnconfirmed,
     #[error("unsafe or cross-origin DAV href")]
     InvalidHref,
     #[error("invalid CalDAV input: {0}")]
@@ -1025,9 +1035,16 @@ impl CaldavClient {
                 "text/calendar; charset=utf-8",
                 &headers,
             )
-            .await?;
+            .await
+            .map_err(|error| match error {
+                CaldavError::Http(error) if !error.is_connect() => CaldavError::ChangeUnconfirmed,
+                error => error,
+            })?;
         match response.status {
             StatusCode::NOT_FOUND => Err(CaldavError::NotFound),
+            StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => {
+                Err(CaldavError::ChangeUnconfirmed)
+            }
             // RFC 6638: the server lets a guest change only some properties.
             StatusCode::PRECONDITION_FAILED
                 if response
@@ -1222,6 +1239,9 @@ impl CaldavClient {
                 continue;
             }
             let headers = response.headers().clone();
+            if status.is_success() && upstream::is_web_page(&headers) {
+                return Err(CaldavError::WebPage);
+            }
             if response
                 .content_length()
                 .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
@@ -1243,6 +1263,13 @@ impl CaldavClient {
                 bytes.extend_from_slice(&chunk);
             }
             let body = String::from_utf8(bytes).map_err(|_| CaldavError::InvalidEncoding)?;
+            // Without this, a wrong answer to a query reads as an empty calendar.
+            if status.is_success()
+                && (method == propfind_method() || method == report_method())
+                && !body.contains("multistatus")
+            {
+                return Err(CaldavError::MissingProperty("multistatus"));
+            }
             return Ok(DavResponse {
                 status,
                 headers,
@@ -6372,6 +6399,47 @@ mod tests {
             let ics = build_new_ics("uid", &event).unwrap();
             assert!(ics.contains("UNTIL=20310608\r\n"), "{ics}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_wrong_answer_is_neither_an_empty_calendar_nor_a_saved_event() {
+        let mut event = invited_event(None);
+        event.attendees.clear();
+        for (body, kind) in [
+            ("<html>Back soon</html>", "text/html"),
+            ("ok", "text/plain"),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(wiremock::matchers::any())
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, kind))
+                .mount(&server)
+                .await;
+            let client = CaldavClient::new(&server.uri(), None).unwrap();
+            let list = client
+                .list_events("t", Some("/dav/cal/u/a/"), "2027-01-01", "2027-02-01")
+                .await;
+            assert!(list.is_err(), "{list:?}");
+            if kind == "text/html" {
+                let error = client.create_event("t", "/dav/cal/u/a/", &event).await;
+                assert!(matches!(error, Err(CaldavError::WebPage)), "{error:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_change_without_an_answer_may_have_been_made() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(504))
+            .mount(&server)
+            .await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let url = "/dav/cal/u/a/b.ics";
+        let error = client
+            .conditional_write("t", Method::DELETE, url, None, None)
+            .await
+            .err();
+        assert!(matches!(error, Some(CaldavError::ChangeUnconfirmed)));
     }
 
     #[tokio::test]

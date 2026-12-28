@@ -27,6 +27,7 @@ mod telemetry;
 mod timezone;
 mod token_introspect;
 mod tool_access;
+mod upstream;
 mod views;
 
 use std::sync::Arc;

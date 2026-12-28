@@ -7,6 +7,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Changed
 
+- Errors say what is wrong with the calendar server and what to do: too many requests, not available, no space left, too large, unreachable, no answer in time. Before, most named only a number or the technical cause with the address.
 - The start page and the README name the current menus of Claude and ChatGPT.
 - `--check-config` names the variables that still hold the value from `.env.example`. Before, it called them valid.
 - A meeting that somebody else organizes can no longer be moved, given other guests or cancelled with `update_event` and `update_occurrence` when the sign-in names the invited address. In other cases `note` says who organizes it. Before, only one's own copy changed, and the call reported success.
@@ -14,6 +15,8 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Fixed
 
+- A web page instead of an answer, such as the login or maintenance page of a proxy, is an error. Before, the calendar looked empty and a new event was reported as created.
+- When the answer to a change or deletion gets lost, the error says that the change may have been made.
 - An event that is larger than the server allows is refused with the limit. Before, the error said that somebody else had changed it.
 - A series that ends earlier with `UNTIL` loses the edited occurrences after its new end. With any other change of the rule they stay and are listed in `edited_occurrences`.
 - `update_event` can invite people to an event that was created without guests.
