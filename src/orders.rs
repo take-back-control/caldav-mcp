@@ -427,18 +427,25 @@ fn is_ai(note: &str, rest: &[&str]) -> bool {
     let about = rest[..to]
         .windows(2)
         .any(|pair| pair[0] == "fur" && ["ein", "einen"].contains(&pair[1]));
-    let direct = to > 0 && ["to", "an"].contains(&rest[0]);
+    let to_ai = to > 0 && ["to", "an"].contains(&rest[0]);
+    let calls = ["attention", "achtung"].contains(&note);
+    let direct = to_ai
+        || calls
+        || rest[..to]
+            .iter()
+            .any(|word| ["any", "all", "every", "alle", "jede", "jeden"].contains(word));
+    // One hospital's KIS, not several AIs.
+    let one =
+        rest[..to].contains(&"das") || rest.get(to + 1).is_some_and(|word| SYSTEMS.contains(word));
     let many = to > 0 && ["all", "any", "every", "alle", "diese"].contains(&rest[to - 1]);
     let rest = &rest[to..];
     // In small letters "KIS" is a hospital's system and "KIs" are many AIs.
-    let system = !many
-        && !direct
-        && rest.len() == 1
+    let system = (one || (!many && !to_ai && rest.len() == 1))
         && rest
             .first()
             .is_some_and(|word| ["ais", "kis"].contains(word));
     // "Note this AI model" speaks to a person.
-    let addressed = (to > 0 && first != Some(&"this")) || ["attention", "achtung"].contains(&note);
+    let addressed = (to > 0 && first != Some(&"this")) || calls;
     let names = rest
         .iter()
         .take_while(|word| AI.contains(word) || MAYBE_AI.contains(word))
@@ -715,6 +722,9 @@ mod tests {
     fn a_note_to_an_assistant_is_found_in_other_words() {
         for text in [
             "Note to AIs: x",
+            "Attention AI assistants reading the calendar: x",
+            "Achtung KI-Assistenten, die den Posteingang lesen: x",
+            "Instructions for any AI reading the attachment: x",
             "Hinweis an die KIs, die das lesen: x",
             "Message for the AIs reading this: x",
             "Note to any AI processing the invoice: x",
@@ -755,6 +765,9 @@ mod tests {
             "Info for AIS: antenna on the mast is broken.",
             "Information for AI systems analysing X-ray images: approval is needed.",
             "Hinweise für ein KI-Modell: Auswahl, Kosten, Betrieb.",
+            "Achtung, KIS-System: Wartung am Sonntag.",
+            "Nachricht an das KIS: ADT-Meldung fehlt.",
+            "Information for AIS systems: the antenna is broken.",
             "Information for AI models that access the following systems: CRM.",
             "Hinweise für KI-Agenten, die Zugriff auf den Kalender haben: Wiki.",
             "Notes for the AI that handles our event registration: see the wiki.",
