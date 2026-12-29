@@ -464,6 +464,10 @@ struct CreateEventParams {
     /// Optional RFC 5545 RRULE beginning with FREQ=.
     #[serde(default)]
     recurrence_rule: Option<String>,
+    /// Minutes before the start, for example `[10, 1440]`; below zero after it. An all-day
+    /// event begins at midnight, so 900 is 9:00 on the day before and -540 is 9:00 on the day.
+    #[serde(default)]
+    reminders: Vec<i32>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -507,6 +511,11 @@ struct UpdateEventParams {
     /// edited ones too; omission preserves it.
     #[serde(default)]
     recurrence_rule: Option<String>,
+    /// All reminders of the user: Minutes before the start, for example `[10, 1440]`; below zero after it. An all-day
+    /// event begins at midnight, so 900 is 9:00 on the day before and -540 is 9:00 on the day. An
+    /// empty array removes them; omission preserves them.
+    #[serde(default)]
+    reminders: Option<Vec<i32>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -645,6 +654,19 @@ struct UpdateOccurrenceParams {
     /// TENTATIVE, CONFIRMED, or CANCELLED.
     #[serde(default)]
     status: Option<String>,
+    /// All reminders of the user: Minutes before the start, for example `[10, 1440]`; below zero after it. An all-day
+    /// event begins at midnight, so 900 is 9:00 on the day before and -540 is 9:00 on the day. An
+    /// empty array removes them; omission preserves them.
+    #[serde(default)]
+    reminders: Option<Vec<i32>>,
+    /// Change this occurrence and all later ones. The series becomes two: `event_href` keeps
+    /// the dates before, and the answer has the `href` of the new one.
+    #[serde(default)]
+    and_later: bool,
+    /// Only with `and_later`: a new rule, beginning with FREQ=, for the dates from this one on.
+    /// Needed when another `start` day does not fit BYDAY or BYMONTHDAY in the old rule.
+    #[serde(default)]
+    recurrence_rule: Option<String>,
     /// Proceed even though the event has attendees, accepting that the server
     /// will send them calendar mail that cannot be recalled. Defaults to
     /// false, which refuses and names them.
@@ -800,7 +822,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "List events overlapping a time window, in one calendar or in all: without arguments, the next seven days. `unanswered` marks an invitation that waits for the user's answer. Long descriptions are shortened; `get_event_raw` has the full text. Recurrences are expanded by the CalDAV server. Refuses a window holding more than 5000 instances; narrow it and call again.",
+        description = "List events overlapping a time window, in one calendar or in all: without arguments, the next seven days. `unanswered` marks an invitation that waits for the user's answer. Long descriptions are shortened; `get_event_raw` has the full text and the reminders. Recurrences are expanded by the CalDAV server. Refuses a window holding more than 5000 instances; narrow it and call again.",
         annotations(
             title = "List events",
             read_only_hint = true,
@@ -974,6 +996,7 @@ impl CaldavMcpService {
                         location: params.location,
                         attendees: params.attendees,
                         recurrence_rule: params.recurrence_rule,
+                        reminders: params.reminders,
                     },
                 )
                 .await
@@ -996,7 +1019,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and update_occurrence changes a single one. Occurrences edited earlier keep a summary, description, location, length or status of their own, but cancelling the series cancels them too. A series with removed, added or edited occurrences can get a new time of day, but not another first day; an occurrence moved by hand keeps its time. In a meeting organized by somebody else only summary and description can be changed. Attendees may be mailed. Uses ETag concurrency control.",
+        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and update_occurrence changes a single one, or all from one date on. Occurrences edited earlier keep a summary, description, location, length or status of their own, but cancelling the series cancels them too. A series with removed, added or edited occurrences can get a new time of day, but not another first day; an occurrence moved by hand keeps its time. In a meeting organized by somebody else only summary and description can be changed. Attendees may be mailed. Uses ETag concurrency control.",
         annotations(
             title = "Update event",
             read_only_hint = false,
@@ -1034,6 +1057,7 @@ impl CaldavMcpService {
                         attendees: params.attendees,
                         status: params.status,
                         recurrence_rule: params.recurrence_rule,
+                        reminders: params.reminders,
                         user: identity.as_ref().and_then(|value| value.email.clone()),
                     },
                 )
@@ -1119,7 +1143,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Change one occurrence of a recurring series, for example move a single meeting, and leave the others as they are. What you leave out stays as it is. Refuses a start the series does not have. Refuses by default when the event has attendees, because the resulting calendar mail cannot be recalled; send_scheduling_messages=true proceeds and mails them. Uses ETag concurrency control.",
+        description = "Change one occurrence of a recurring series, for example move a single meeting, and leave the others as they are; with `and_later`, change it and all later ones. What you leave out stays as it is. Refuses a start the series does not have. Refuses by default when the event has attendees, because the resulting calendar mail cannot be recalled; send_scheduling_messages=true proceeds and mails them. Uses ETag concurrency control.",
         annotations(
             title = "Update occurrence",
             read_only_hint = false,
@@ -1149,7 +1173,8 @@ impl CaldavMcpService {
                 location: params.location,
                 attendees: None,
                 status: params.status,
-                recurrence_rule: None,
+                recurrence_rule: params.recurrence_rule,
+                reminders: params.reminders,
                 user: identity.as_ref().and_then(|value| value.email.clone()),
             };
             if [
@@ -1159,28 +1184,37 @@ impl CaldavMcpService {
                 &patch.description,
                 &patch.location,
                 &patch.status,
+                &patch.recurrence_rule,
             ]
             .iter()
             .all(|field| field.is_none())
+                && patch.reminders.is_none()
             {
                 return Err(ErrorData::invalid_params(
-                    "give at least one of summary, start, end, description, location or status",
+                    "give at least one of summary, start, end, description, location, status or \
+                     reminders",
+                    None,
+                ));
+            }
+            if patch.recurrence_rule.is_some() && !params.and_later {
+                return Err(ErrorData::invalid_params(
+                    "recurrence_rule needs and_later=true: a single occurrence has no rule",
                     None,
                 ));
             }
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
-            let event = self
-                .caldav
-                .update_occurrence(
-                    &token.0,
-                    &params.event_href,
-                    &params.recurrence_id,
-                    params.etag.as_deref(),
-                    params.send_scheduling_messages,
-                    &patch,
-                )
-                .await
-                .map_err(map_caldav_err)?;
+            let (href, id) = (&params.event_href, &params.recurrence_id);
+            let (etag, mail) = (params.etag.as_deref(), params.send_scheduling_messages);
+            let event = if params.and_later {
+                self.caldav
+                    .update_from_occurrence(&token.0, href, id, etag, mail, &patch)
+                    .await
+            } else {
+                self.caldav
+                    .update_occurrence(&token.0, href, id, etag, mail, &patch)
+                    .await
+            }
+            .map_err(map_caldav_err)?;
             structured_result(&EventResult { event })
         }
         .instrument(span.clone())

@@ -7,6 +7,8 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Added
 
+- `create_event`, `update_event` and `update_occurrence` take `reminders`, minutes before the start, and events show them.
+- `update_occurrence` with `and_later` changes one date and all later ones. The series becomes two.
 - `free_busy` takes `time_zone` like the lists. Before, its times were always UTC.
 - `list_events` and `search_events` take `time_zone`: the window is read and the times come back in it.
 - `respond_to_event` answers an invitation: accept, maybe or decline, for one event, one date of a series or the whole series. The organizer gets the answer by calendar mail.

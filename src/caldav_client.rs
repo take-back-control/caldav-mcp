@@ -4,7 +4,9 @@
 //! No Basic credentials, app passwords, refresh tokens, or calendar data are
 //! stored by this service.
 
+mod alarms;
 mod invitation;
+mod split;
 
 use crate::fold::fold;
 use crate::upstream;
@@ -109,6 +111,12 @@ pub enum CaldavError {
          with get_event_raw before you repeat it"
     )]
     ChangeUnconfirmed,
+    #[error(
+        "the later dates are now in {later}, but the calendar server did not confirm that \
+         {earlier} ends before them, so they may be there twice. Read both with get_event_raw, \
+         then end {earlier} with UNTIL in its recurrence_rule, or delete {later}"
+    )]
+    SplitUnfinished { earlier: String, later: String },
     #[error("unsafe or cross-origin DAV href")]
     InvalidHref,
     #[error("invalid CalDAV input: {0}")]
@@ -209,6 +217,9 @@ pub struct Event {
     pub unanswered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recurrence_rule: Option<String>,
+    /// Minutes before the start; below zero after it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reminders: Vec<i64>,
     /// `RECURRENCE-ID` in RFC 3339 form, for display. `update_occurrence` and
     /// `delete_occurrence` take `recurrence_id_value`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -305,6 +316,7 @@ pub struct NewEvent {
     pub location: Option<String>,
     pub attendees: Vec<String>,
     pub recurrence_rule: Option<String>,
+    pub reminders: Vec<i32>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -318,6 +330,8 @@ pub struct EventPatch {
     pub attendees: Option<Vec<String>>,
     pub status: Option<String>,
     pub recurrence_rule: Option<String>,
+    /// Minutes before the start, all of them.
+    pub reminders: Option<Vec<i32>>,
     /// The address of the signed-in user.
     pub user: Option<String>,
 }
@@ -331,6 +345,12 @@ impl EventPatch {
             || self.attendees.is_some()
             || self.status.is_some()
             || self.recurrence_rule.is_some()
+    }
+
+    /// Reminders are nobody else's business: they make no new version of a
+    /// meeting.
+    const fn is_private(&self) -> bool {
+        !self.changes_meeting() && self.summary.is_none() && self.description.is_none()
     }
 }
 
@@ -839,12 +859,23 @@ impl CaldavClient {
         validate_timezone(&event.timezone)?;
         let uid = generate_uid();
         let ics = build_new_ics(&uid, event)?;
+        self.create_object(token, calendar_href, &uid, &ics).await
+    }
+
+    /// Writes a new calendar object with this `uid` into a calendar.
+    async fn create_object(
+        &self,
+        token: &str,
+        calendar_href: &str,
+        uid: &str,
+        ics: &str,
+    ) -> Result<Event, CaldavError> {
         let mut calendar_url = self.resolve_href(calendar_href)?;
         if !calendar_url.path().ends_with('/') {
             let path = format!("{}/", calendar_url.path());
             calendar_url.set_path(&path);
         }
-        let event_file_id = uid.strip_prefix("urn:uuid:").unwrap_or(&uid);
+        let event_file_id = uid.strip_prefix("urn:uuid:").unwrap_or(uid);
         let event_url = calendar_url
             .join(&format!("{event_file_id}.ics"))
             .map_err(|_| CaldavError::InvalidHref)?;
@@ -855,7 +886,7 @@ impl CaldavClient {
                 token,
                 Method::PUT,
                 event_url,
-                Some(&ics),
+                Some(ics),
                 "text/calendar; charset=utf-8",
                 &[("If-None-Match", "*")],
             )
@@ -876,7 +907,7 @@ impl CaldavClient {
             }
             _ => Self::require_success(&response)?,
         }
-        let mut parsed = parse_ical_event(&ics, &href)?;
+        let mut parsed = parse_ical_event(ics, &href)?;
         parsed.etag = response
             .headers
             .get(ETAG)
@@ -2020,14 +2051,7 @@ struct Occurrence {
 fn find_occurrence(lines: &[String], recurrence_id: &str) -> Result<Occurrence, CaldavError> {
     let date = series_occurrence(lines, recurrence_id)?;
     let line = occurrence_property("RECURRENCE-ID", &date);
-    let unreadable = || {
-        CaldavError::InvalidInput(
-            "cannot read the start of this series; its time zone may be unknown. Give the series a \
-             known one first: update_event with its `start`, `end` and `timezone`"
-                .to_owned(),
-        )
-    };
-    let start = stored_start(&line).ok_or_else(unreadable)?;
+    let start = stored_start(&line).ok_or_else(unreadable_start)?;
     let master = event_lines(lines);
     let series = event_from_lines(&master, String::new());
     if series.all_day != date.is_date {
@@ -2057,18 +2081,7 @@ fn find_occurrence(lines: &[String], recurrence_id: &str) -> Result<Occurrence, 
         for name in ["RRULE", "RDATE", "EXDATE", "EXRULE"] {
             replace_property_at(&mut own, 0, name, Vec::new());
         }
-        if !properties(&direct_event_properties(&master), "DTEND").is_empty() {
-            let end = moved_end(&master, &start).ok_or_else(unreadable)?;
-            let end = date_like(&date, &end)?;
-            replace_property_at(
-                &mut own,
-                0,
-                "DTEND",
-                vec![occurrence_property("DTEND", &end)],
-            );
-        }
-        let own_start = occurrence_property("DTSTART", &date);
-        replace_property_at(&mut own, 0, "DTSTART", vec![own_start]);
+        master_at(&mut own, &date, &start)?;
         replace_property_at(&mut own, 0, "RECURRENCE-ID", vec![line]);
         component_lines(&own, 0)
     };
@@ -2078,6 +2091,32 @@ fn find_occurrence(lines: &[String], recurrence_id: &str) -> Result<Occurrence, 
         component,
         position,
     })
+}
+
+/// Moves the series in `lines` to `start`, which `date` writes like the series,
+/// and keeps its length.
+fn master_at(
+    lines: &mut Vec<String>,
+    date: &RecurrenceDate,
+    start: &Temporal,
+) -> Result<(), CaldavError> {
+    let master = event_lines(lines);
+    if !properties(&direct_event_properties(&master), "DTEND").is_empty() {
+        let end = moved_end(&master, start).ok_or_else(unreadable_start)?;
+        let end = occurrence_property("DTEND", &date_like(date, &end)?);
+        replace_event_property(lines, "DTEND", vec![end]);
+    }
+    let start = occurrence_property("DTSTART", date);
+    replace_event_property(lines, "DTSTART", vec![start]);
+    Ok(())
+}
+
+fn unreadable_start() -> CaldavError {
+    CaldavError::InvalidInput(
+        "cannot read the start of this series; its time zone may be unknown. Give the series a \
+         known one first: update_event with its `start`, `end` and `timezone`"
+            .to_owned(),
+    )
 }
 
 /// Whether an override with a `RANGE` starts at or before `start`. One whose
@@ -2786,6 +2825,7 @@ fn attendee_answers(lines: &[String]) -> BTreeMap<String, String> {
 }
 
 fn event_from_lines(lines: &[String], href: String) -> Event {
+    let all_lines = lines;
     let direct_lines = direct_event_properties(lines);
     let lines = direct_lines.as_slice();
     let property = |name: &str| -> Option<(&str, &str)> {
@@ -2871,6 +2911,12 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
         is_override: property("RECURRENCE-ID").is_some(),
         exdates: recurrence_dates(lines, "EXDATE"),
         rdates: recurrence_dates(lines, "RDATE"),
+        reminders: alarms::read(
+            all_lines,
+            start_parsed.as_ref(),
+            end_parsed.as_ref(),
+            property("RRULE").is_some() || property("RECURRENCE-ID").is_some(),
+        ),
         edited_occurrences: Vec::new(),
         note: None,
     }
@@ -2884,6 +2930,7 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
         &event.attendees,
         event.recurrence_rule.as_deref(),
     )?;
+    alarms::validate(&event.reminders)?;
     let start = parse_input_temporal(&event.start, &event.timezone)?;
     let end = parse_input_temporal(&event.end, &event.timezone)?;
     validate_temporal_pair(&start, &end)?;
@@ -2941,6 +2988,7 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
     if let Some(rule) = &event.recurrence_rule {
         lines.push(recurrence_property(rule, Some(&start), &event.timezone)?);
     }
+    lines.extend(alarms::written(&event.reminders));
     lines.push("END:VEVENT".to_owned());
     lines.push("END:VCALENDAR".to_owned());
     Ok(format!("{}\r\n", lines.join("\r\n")))
@@ -3021,6 +3069,10 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         )));
     }
 
+    if let Some(reminders) = &patch.reminders {
+        alarms::validate(reminders)?;
+        alarms::replace(&mut lines, reminders);
+    }
     if let Some(summary) = &patch.summary {
         replace_event_property(
             &mut lines,
@@ -3306,7 +3358,9 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         {
             ask_guests_again(&mut lines, start, patch);
         }
-        touch_component(&mut lines, start);
+        if !patch.is_private() {
+            touch_component(&mut lines, start);
+        }
     }
     Ok(format!("{}\r\n", lines.join("\r\n")))
 }
@@ -4189,6 +4243,7 @@ mod tests {
             location: None,
             attendees: Vec::new(),
             recurrence_rule: None,
+            reminders: Vec::new(),
         };
         let ics = build_new_ics("test@local", &event).unwrap();
         assert!(ics.contains("DTSTART;VALUE=DATE:20260809"));
@@ -4207,6 +4262,7 @@ mod tests {
             location: None,
             attendees: Vec::new(),
             recurrence_rule: Some("FREQ=WEEKLY;BYDAY=MO".to_owned()),
+            reminders: Vec::new(),
         };
         let ics = build_new_ics("test@local", &event).unwrap();
         assert!(
@@ -4790,6 +4846,7 @@ mod tests {
                     location: None,
                     attendees: Vec::new(),
                     recurrence_rule: None,
+                    reminders: Vec::new(),
                 },
             )
             .await
@@ -5589,6 +5646,7 @@ mod tests {
             location: None,
             attendees: vec!["bob@example.org".to_owned()],
             recurrence_rule: None,
+            reminders: Vec::new(),
         }
     }
 
