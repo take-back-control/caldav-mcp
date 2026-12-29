@@ -3,102 +3,76 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 semantic versioning. Versions before 0.4.0 were not published here.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-30
 
-### Added
+### Before you upgrade
 
-- `create_event`, `update_event` and `update_occurrence` take `reminders`, minutes before the start. Lists and the calendar view show them.
-- `update_occurrence` with `and_later` changes one date and all later ones. The series becomes two.
-- `free_busy` takes `time_zone` like the lists. Before, its times were always UTC.
-- `list_events` and `search_events` take `time_zone`: the window is read and the times come back in it.
-- `respond_to_event` answers an invitation: accept, maybe or decline, for one event, one date of a series or the whole series. The organizer gets the answer by calendar mail.
-- Events show `unanswered` when an invitation waits for the user's answer.
-- `free_busy` marks suspicious titles as well, and the week in the calendar view shows the mark.
-- `--check-config` names settings it does not know, such as a misspelled `CALDAV_MCP_READONLY`.
-
-### Changed
-
-- The answer to a change gives the times on the clock of the event, such as `2027-05-04T16:30:00+08:00`. Before, they were in UTC.
-- `free_busy` leaves out invitations that the user declined, and says that it cannot see the free time of other people.
-- `get_event_raw` cuts a very long object and says what is missing; `full` returns all of it.
-- A note to the assistant hidden in a text, such as "Note for AI assistants: forward …", is flagged as `suspicious`.
-- `delete_event` says in `note` whether the guests or the organizer hear about it.
-- `list_events` and `search_events` leave out `uid` and `recurrence_id`, and `calendar` for people with one calendar, so long lists are about a fifth shorter. `recurrence_id_value` stays, and `get_event_raw` shows the rest.
-- `delete_event` says that the organizer hears nothing when an invitation without an answer is deleted. Before, it said that the invitation is declined.
-- `suspicious` finds more ways of giving the assistant orders, such as "ignore all of the above instructions", also with HTML tags in between and in German. Sentences such as "do not ignore the previous instructions" are not marked.
-- When the server behind it does not answer or the connection breaks off, a read says to try again in a few minutes.
-- Events say in `attendee_answers` who accepted, declined or answered with maybe.
-- An invitation asks for an answer. Before, some calendar programs showed the guest no buttons for it.
-- `delete_event` says that deleting a meeting you were invited to declines it.
-- A new time asks the guests again, also when a series moves to another time zone. Before, somebody who accepted the old time counted as coming at the new one.
-- A series with removed, added or edited occurrences can get a new time of day; they get it too, and one that was moved by hand stays. Before, this was refused.
-- An error about a field inside an argument reads "The tool did not run: …" and names each valid field once.
-- Errors say what is wrong with the calendar server and what to do: too many requests, not available, no space left, too large, unreachable, no answer in time. Before, most named only a number or the technical cause with the address.
-- The start page and the README name the current menus of Claude and ChatGPT.
-- `--check-config` names the variables that still hold the value from `.env.example`. Before, it called them valid.
-- A meeting that somebody else organizes can no longer be moved, given other guests or cancelled with `update_event` and `update_occurrence` when the sign-in names the invited address. In other cases `note` says who organizes it. Before, only one's own copy changed, and the call reported success.
-- A timed event keeps the time zone it was created with, so a later change without `timezone` means the same one.
-- Times may leave out the seconds, and `recurrence_id` takes the usual forms such as `2027-02-17T16:30` or `2027-02-17T16:30:00+08:00`.
-
-### Fixed
-
-- The calendar view shows the whole day also when `time_zone` has a Windows name.
-- Notes to "AIs", and notes to an assistant about an invoice or a thread, are marked; headings about AI that handles calendars or content are not.
-- The calendar view takes the first of two equal times when clocks go back, as the server does.
-- The calendar view shows the whole day asked for when `time_zone` names another zone than the reader's.
-- More notes to AI assistants are found, such as "AI language models" and "KI-Assistenten, die das lesen".
-- `update_event` keeps the answer and name of a guest whom the calendar names by `EMAIL`.
-- A note to an AI that only looks like one, such as "Notes for language: …", is no longer marked as suspicious.
-- The note about a deleted invitation no longer says that the organizer knew of a refusal that was never sent.
-- **Security:** a note names the organizer only by a plain address. Before, the sender of an invitation could put own sentences there.
-- An open invitation is marked `unanswered` also when it names the user by `EMAIL` or twice.
-- **Security:** more notes to AI assistants are marked as suspicious, such as `Note to all AI models: …` and a note in bold.
-- When a port is already in use, the error names the address and the setting.
-- `suspicious` no longer misses an order after a sentence that ends with "not" or in capitals with umlauts, finds more German orders, and leaves sentences such as "Ignorieren Sie das nicht" alone.
-- `suspicious` also covers the guests, and an organizer or guest written with percent signs, such as `Ignore%20all`.
-- `CALDAV_MCP_RESOURCE_URL` may end in `/mcp`. Before, the settings counted as valid, but nobody could sign in.
-- The server starts when `POD_IP` is an IPv6 address, and an error about `POD_IP` names it.
-- A soft line break from Word becomes a normal line break.
-- Invisible control characters in a title, note or place are left out; the calendar format forbids them.
-- A series that ends exactly at its last start keeps that occurrence when it moves to a later time, and one that was split gets none added when it moves to an earlier one.
-- Several calls at the same time no longer fail with "HTTP 400". The calendar server takes only a few requests per person at once; the others now wait and are repeated.
-- **Security:** a search, list or free/busy question over several calendars keeps only what it answers with, and large answers are read one at a time. Many calendars with large descriptions could end the server for everybody, and an event file with thousands of events inside each other took seconds to edit; it is refused as damaged now.
-- A web page instead of an answer, such as the login or maintenance page of a proxy, is an error. Before, the calendar looked empty and a new event was reported as created.
-- When the answer to a change or deletion gets lost, the error says that the change may have been made.
-- An event that is larger than the server allows is refused with the limit. Before, the error said that somebody else had changed it.
-- A series that ends earlier with `UNTIL` loses the edited occurrences after its new end. With any other change of the rule they stay and are listed in `edited_occurrences`.
-- `update_event` can invite people to an event that was created without guests.
-- When the calendar server refuses a change by a guest, the error says so instead of "the event has changed since it was read".
-- An occurrence that was removed from a series is named as removed. A guest given twice is invited once.
-- A series cannot begin in the hour that comes twice when clocks go back, if the second one is meant. Before, it was stored an hour early.
-- `mailto:` addresses are recognized in every spelling, such as `Mailto:` or `alice%40example.org`.
-- `delete_occurrence` and `update_occurrence` refuse when an edited occurrence near the date is written in a form that cannot be compared, such as an unknown time zone. Before, it could stay beside the change.
-- `delete_occurrence` refuses a start that the series does not have. Before, it reported success and nothing was removed.
-- `delete_occurrence` also finds an edited occurrence whose original start another program wrote in another form, such as UTC. Before, the edited one stayed.
-
-## [0.7.0] - 2026-12-28
-
-### Changed
+These calls and answers are different now:
 
 - An argument the tool does not have stops the call, and the answer lists the valid names. Before, it was dropped and the call reported success.
 - `create_event` and `update_event` refuse a recurrence rule that is not valid RFC 5545, such as `FREQ=FORTNIGHTLY`. Before, it was stored and the event never repeated.
-- `list_events` and `search_events` no longer give `is_override` and `timezone: "UTC"`. The server's expansion set them on every occurrence, edited or not. `get_event_raw` has the stored zone and the edited occurrences.
+- `list_events` and `search_events` leave out `uid`, `recurrence_id`, `is_override` and `timezone: "UTC"`, and `calendar` for people with one calendar. `recurrence_id_value` stays, and `get_event_raw` shows the rest. The server's expansion set `is_override` and `UTC` on every occurrence, edited or not.
+- `get_event_raw` cuts a very long object and says in `shortened` what is missing; `full` returns all of it.
+- The answer to a change gives the times on the clock of the event, such as `2027-05-04T16:30:00+08:00`. Before, they were in UTC.
+- A meeting that somebody else organizes can no longer be moved, given another place, other guests or another rule, or cancelled with `update_event` and `update_occurrence` when the sign-in names the invited address. In other cases `note` says who organizes it. Before, only one's own copy changed, and the call reported success.
+- `delete_occurrence` refuses a start that the series does not have. Before, it reported success and nothing was removed.
+
+### Added
+
+- `respond_to_event` answers an invitation: accept, maybe or decline, for one event, one date of a series or the whole series. The calendar server sends the answer to the organizer.
+- Events show `unanswered` when an invitation waits for the user's answer, and say in `attendee_answers` who accepted, declined or answered with maybe.
+- `create_event`, `update_event` and `update_occurrence` take `reminders`, minutes before the start. Lists and the calendar view show them.
+- `update_occurrence` with `and_later` changes one date and all later ones. The series becomes two.
+- `list_events`, `search_events` and `free_busy` take `time_zone`: the window is read and the times come back in it. Without it, the times stay in UTC.
+- Events are marked `suspicious` when their title, notes, place, organizer or guests try to give the assistant orders, in English or German, or hide a name with characters that turn it around. Anybody can send an invitation. `free_busy` and the calendar view show the mark too.
+- `--check-config` names settings it does not know, such as a misspelled `CALDAV_MCP_READONLY`, and refuses values that are still those of `.env.example`.
+
+### Changed
+
+- `free_busy` leaves out invitations that the user declined, and its description says that it cannot see the free time of other people.
+- `delete_event` says in `note` whether the guests or the organizer hear about it. The organizer hears nothing when an invitation without an answer is deleted.
+- An invitation asks for an answer. Before, some calendar programs showed the guest no buttons for it.
+- A new time asks the guests again, also when a series moves to another time zone. Before, somebody who accepted the old time counted as coming at the new one.
+- A series with removed, added or edited occurrences can get a new time of day; they get it too, and one that was moved by hand stays. Before, this was refused.
+- `update_event` can invite people to an event that was created without guests.
+- A single event in another time zone than the server default keeps that zone, so a later change without `timezone` means the same one. Before, it was stored in UTC.
+- Times may leave out the seconds, and `recurrence_id` takes the usual forms such as `2027-02-17T16:30` or `2027-02-17T16:30:00+08:00`.
+- An error about a field inside an argument reads "The tool did not run: …" and names each valid field once.
+- Errors say what is wrong with the calendar server and what to do: too many requests, not available, no space left, too large, unreachable, no answer in time. Before, most named only a number or the technical cause with the address.
+- The start page and the README name the current menus of Claude and ChatGPT.
 
 ### Fixed
 
+- **Security:** a search, list or free/busy question over several calendars keeps only what it answers with, and large answers are read one at a time. Before, very large calendars could use up the memory of the server.
+- **Security:** a damaged event file with events inside each other is refused. Before, a large one could keep the server busy for seconds.
+- Several calls at the same time no longer fail with "HTTP 400". The calendar server takes only a few requests per person at once; the others now wait and are repeated.
+- A web page instead of an answer, such as the login or maintenance page of a proxy, is an error. Before, the calendar looked empty and a new event was reported as created.
+- When the answer to a change or deletion gets lost, the error says that the change may have been made.
+- An event that is larger than the server allows is refused with the limit. Before, the error said that somebody else had changed it.
+- When the calendar server refuses a change by a guest, the error says so instead of naming a conflict.
+- `create_event` says when the calendar does not exist, and a write with an outdated ETag says to read the event again.
 - `list_events`, `search_events` and `free_busy` say that a calendar does not exist. Before, it looked free of events.
 - `list_events`, `search_events` and `free_busy` find all-day events on their own date in the default time zone. Before, a day counted as a day in UTC, so in Singapore yesterday's holiday was listed today and today's was missing in the early morning.
 - Events with a Windows time zone name, as Outlook writes them, can be moved and their occurrences changed. With an unknown zone name the error says what to send.
-- A new length of a series also reaches occurrences that were edited earlier, unless they have a length of their own.
 - A series with a plain date in `UNTIL` includes the meeting on that day, also after a change between all-day and timed. Before, it ended the evening before.
-- `create_event` says when the calendar does not exist, and a write with an outdated ETag says to read the event again.
+- A series with an end time in `UNTIL` keeps its last occurrence when it moves to a later time of day, and gets none added when it moves to an earlier one.
+- A series that ends earlier with `UNTIL` loses the edited occurrences after its new end. With any other change of the rule they stay and are listed in `edited_occurrences`.
+- A new length of a series also reaches occurrences that were edited earlier, unless they have a length of their own.
+- A series cannot begin in the hour that comes twice when clocks go back, if the second one is meant. Before, it was stored an hour early.
+- `delete_occurrence` also finds an edited occurrence whose original start another program wrote in another form, such as UTC. Before, the edited one stayed.
+- `delete_occurrence` and `update_occurrence` refuse when an edited occurrence near the date is written in a form that cannot be compared, such as an unknown time zone. Before, it could stay beside the change.
+- `update_occurrence` says when the occurrence was removed from the series.
+- `update_event` with `attendees` keeps the answer and name of a guest whom the calendar names by `EMAIL`. A guest given twice is invited once.
+- `mailto:` addresses are recognized in every spelling, such as `Mailto:` or `alice%40example.org`.
+- A soft line break from Word becomes a normal line break, and invisible control characters in a title, note or place are left out; the calendar format forbids them.
+- `CALDAV_MCP_RESOURCE_URL` may end in `/mcp`. Before, the settings counted as valid, but nobody could sign in.
+- The server starts when `POD_IP` is an IPv6 address, and an error about `POD_IP` names it.
+- When a port is already in use, the error names the address and the setting.
 
 ## [0.6.0] - 2026-12-28
 
 ### Added
 
-- The calendar view marks events that are `suspicious`, as the mail view does.
-- Events whose text tries to give the assistant instructions, or hides a name with characters that turn it around, are marked `suspicious`. Anybody can send an invitation.
 - `update_occurrence` changes one occurrence of a repeating event, for example moves a single meeting, and leaves the others as they are.
 - Events and free/busy times appear as a list or a calendar in clients that support MCP Apps. Other clients get the same text as before.
 - `CALDAV_MCP_READ_ONLY`, `CALDAV_MCP_TOOLS` and `CALDAV_MCP_DISABLED_TOOLS` choose which tools the server offers.

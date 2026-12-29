@@ -186,15 +186,60 @@ fn shortened(text: &str) -> Option<String> {
     if text.len() <= LONGEST_ERROR {
         return None;
     }
+    // An error may be JSON that a program reads: only its texts are cut.
+    if text.starts_with('{')
+        && let Ok(mut parsed) = serde_json::from_str(text)
+    {
+        return shorten_texts(&mut parsed).then(|| parsed.to_string());
+    }
     let start = text.floor_char_boundary(LONGEST_ERROR / 2);
     let end = text.ceil_char_boundary(text.len() - LONGEST_ERROR / 2);
     Some(format!("{} … {}", &text[..start], &text[end..]))
+}
+
+/// Cuts every long text in this JSON and says whether there was one.
+fn shorten_texts(value: &mut Value) -> bool {
+    match value {
+        Value::String(text) => shortened(text).is_some_and(|short| {
+            *text = short;
+            true
+        }),
+        Value::Array(items) => {
+            items
+                .iter_mut()
+                .map(shorten_texts)
+                .filter(|cut| *cut)
+                .count()
+                > 0
+        }
+        Value::Object(fields) => {
+            fields
+                .values_mut()
+                .map(shorten_texts)
+                .filter(|cut| *cut)
+                .count()
+                > 0
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_long_error_in_json_stays_json() {
+        let many = json!({"diagnostics": vec!["unknown variable"; 1000]}).to_string();
+        assert_eq!(shortened(&many), None);
+        let long =
+            json!({"code": "x", "list": ["y".repeat(100_000), "z".repeat(100_000)]}).to_string();
+        let short = shortened(&long).unwrap_or_default();
+        let read: Value = serde_json::from_str(&short).unwrap_or_default();
+        assert_eq!(read["code"], "x");
+        assert!(short.len() < 10_000 && short.contains(" … "));
+    }
 
     fn answer(arguments: &Value) -> Option<String> {
         let schema = json!({
