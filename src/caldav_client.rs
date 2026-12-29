@@ -2743,18 +2743,32 @@ impl Event {
 }
 
 fn attendee_answers(lines: &[String]) -> BTreeMap<String, String> {
-    lines
-        .iter()
-        .filter_map(|line| {
-            let (head, value) = split_property(line)?;
-            let answer = parameter_value(head, "PARTSTAT")?.to_ascii_lowercase();
-            (property_name(head).eq_ignore_ascii_case("ATTENDEE")
-                && matches!(
-                    answer.as_str(),
-                    "accepted" | "declined" | "tentative" | "delegated"
-                ))
-            .then(|| (strip_mailto(&unescape_ical(value)), answer))
-        })
+    let mut answers: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for line in lines {
+        let Some((head, _)) = split_property(line) else {
+            continue;
+        };
+        if !property_name(head).eq_ignore_ascii_case("ATTENDEE") {
+            continue;
+        }
+        let answer = parameter_value(head, "PARTSTAT")
+            .map(str::to_ascii_lowercase)
+            .filter(|answer| {
+                ["accepted", "declined", "tentative", "delegated"].contains(&answer.as_str())
+            });
+        // Listed twice with two answers, the question is still open.
+        answers
+            .entry(invitation::address(line))
+            .and_modify(|known| {
+                if *known != answer {
+                    *known = None;
+                }
+            })
+            .or_insert(answer);
+    }
+    answers
+        .into_iter()
+        .filter_map(|(address, answer)| Some((address, answer?)))
         .collect()
 }
 
@@ -2769,18 +2783,6 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
                 .then_some((head, value))
         })
     };
-    let values = |name: &str| -> Vec<String> {
-        lines
-            .iter()
-            .filter_map(|line| {
-                let (head, value) = split_property(line)?;
-                property_name(head)
-                    .eq_ignore_ascii_case(name)
-                    .then(|| unescape_ical(value))
-            })
-            .collect()
-    };
-
     let parsed =
         |name: &str| property(name).and_then(|(head, value)| parse_ical_temporal(head, value));
     let rendered = |name: &str, parsed: Option<&Temporal>| {
@@ -2805,9 +2807,13 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
     let text = |name: &str| property(name).map(|(_, value)| unescape_ical(value));
     let (summary, description, location) = (text("SUMMARY"), text("DESCRIPTION"), text("LOCATION"));
     let organizer = property("ORGANIZER").map(|(_, value)| strip_mailto(value));
-    let attendees: Vec<String> = values("ATTENDEE")
-        .into_iter()
-        .map(|value| strip_mailto(&value))
+    let attendees: Vec<String> = lines
+        .iter()
+        .filter(|line| {
+            split_property(line)
+                .is_some_and(|(head, _)| property_name(head).eq_ignore_ascii_case("ATTENDEE"))
+        })
+        .map(|line| invitation::address(line))
         .collect();
     let suspicious = [&summary, &description, &location, &organizer]
         .into_iter()

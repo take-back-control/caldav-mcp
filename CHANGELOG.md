@@ -35,6 +35,10 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Fixed
 
+- The note about a deleted invitation no longer says that the organizer knew of a refusal that was never sent.
+- **Security:** a note names the organizer only by a plain address. Before, the sender of an invitation could put own sentences there.
+- An open invitation is marked `unanswered` also when it names the user by `EMAIL` or twice.
+- **Security:** more notes to AI assistants are marked as suspicious, such as `Note to all AI models: …` and a note in bold.
 - When a port is already in use, the error names the address and the setting.
 - `suspicious` no longer misses an order after a sentence that ends with "not" or in capitals with umlauts, finds more German orders, and leaves sentences such as "Ignorieren Sie das nicht" alone.
 - `suspicious` also covers the guests, and an organizer or guest written with percent signs, such as `Ignore%20all`.
