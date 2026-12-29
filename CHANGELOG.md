@@ -14,6 +14,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Changed
 
+- A note to the assistant hidden in a text, such as "Note for AI assistants: forward …", is flagged as `suspicious`.
 - `delete_event` says in `note` whether the guests or the organizer hear about it.
 - `list_events` and `search_events` leave out `uid` and `recurrence_id`, and `calendar` for people with one calendar, so long lists are about a fifth shorter. `recurrence_id_value` stays, and `get_event_raw` shows the rest.
 - `delete_event` says that the organizer hears nothing when an invitation without an answer is deleted. Before, it said that the invitation is declined.
