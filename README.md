@@ -17,6 +17,7 @@ for services you run or own.
 | `get_event_raw` | read | Fetch a calendar object exactly as stored, with its ETag and every VEVENT it contains. |
 | `list_calendars` | read | List every VEVENT-capable calendar belonging to the authenticated user. |
 | `list_events` | read | List events in a time window (default: the next seven days), in one calendar or in all. |
+| `respond_to_event` | write · destructive · reaches others | Accept, tentatively accept or decline an invitation, for one event, one occurrence or a whole series. The calendar server sends the answer to the organizer. |
 | `search_events` | read | Search event text in one calendar or in all. |
 | `update_event` | write · destructive · reaches others | Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series; occurrences edited earlier keep a title, text, place, length or status of their own, but cancelling cancels them too. |
 | `update_occurrence` | write · destructive · reaches others | Change one occurrence of a recurring series and leave the others as they are. Refuses a start the series does not have, and by default an event with attendees; `send_scheduling_messages: true` proceeds and mails them. |

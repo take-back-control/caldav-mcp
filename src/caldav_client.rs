@@ -4,6 +4,8 @@
 //! No Basic credentials, app passwords, refresh tokens, or calendar data are
 //! stored by this service.
 
+mod invitation;
+
 use crate::fold::fold;
 use crate::upstream;
 use std::borrow::Cow;
@@ -42,6 +44,8 @@ const MAX_WINDOW_DAYS: i64 = 366;
 const MAX_SUMMARY_BYTES: usize = 1024;
 const MAX_DESCRIPTION_BYTES: usize = 256 * 1024;
 const MAX_LOCATION_BYTES: usize = 8 * 1024;
+pub use invitation::{Answer, Response};
+
 const MAX_ATTENDEES: usize = 200;
 const MAX_RECURRENCE_RULE_BYTES: usize = 2048;
 /// Events asked for in one `calendar-multiget`.
@@ -999,50 +1003,15 @@ impl CaldavClient {
         let lines = unfold_ical_lines(&ics);
         refuse_nested_events(&lines)?;
         let occurrence = find_occurrence(&lines, recurrence_id)?;
-        if let Some(range) = properties(&occurrence.component, "RECURRENCE-ID")
-            .iter()
-            .find_map(|line| parameter_value(split_property(line)?.0, "RANGE"))
-        {
-            return Err(CaldavError::InvalidInput(format!(
-                "this occurrence carries RANGE={range}, so a change would apply to every later one \
-                 too. That is not supported"
-            )));
-        }
+        refuse_range(&occurrence)?;
         let before = alone(&occurrence.component);
         // First, so that nobody confirms a change that is refused then.
         let (updated, changed) = patch_occurrence(lines.clone(), &occurrence, patch)?;
         if !allow_scheduling {
             refuse_scheduling(&lines)?;
         }
-        if occurrence.position.is_none() {
-            // It looks like that earlier change, not like the series.
-            if changed_from_earlier_on(&ics, &occurrence.start) {
-                return Err(CaldavError::InvalidInput(
-                    "an earlier occurrence carries RANGE=THISANDFUTURE, so this one follows that \
-                     change and not the series. Changing it alone is not supported"
-                        .to_owned(),
-                ));
-            }
-            let start = render_temporal(&occurrence.start);
-            let exists = self
-                .series_has(
-                    token,
-                    event_href,
-                    occurrence.uid.as_deref(),
-                    &occurrence.start,
-                )
-                .await?;
-            let removed = is_excluded(&lines, &occurrence.start);
-            if removed {
-                return Err(CaldavError::InvalidInput(format!(
-                    "the occurrence that starts at {start} was removed from the series and cannot \
-                     be brought back; create a separate event for it"
-                )));
-            }
-            if !exists {
-                return Err(no_such_occurrence(&start));
-            }
-        }
+        self.require_occurrence(token, event_href, &ics, &lines, &occurrence)
+            .await?;
         // Before the PUT, so that nothing can fail once the write is done.
         let mut event = parse_ical_event(&changed, event_href)?;
         event.note = own_copy_note(&before, &changed, patch);
@@ -1062,6 +1031,50 @@ impl CaldavClient {
             .map(ToOwned::to_owned);
         drop(response);
         Ok(event)
+    }
+
+    /// Refuses an occurrence that the series does not have, and one that a
+    /// change of itself would not describe.
+    async fn require_occurrence(
+        &self,
+        token: &str,
+        event_href: &str,
+        ics: &str,
+        lines: &[String],
+        occurrence: &Occurrence,
+    ) -> Result<(), CaldavError> {
+        refuse_range(occurrence)?;
+        if occurrence.position.is_some() {
+            return Ok(());
+        }
+        // It looks like that earlier change, not like the series.
+        if changed_from_earlier_on(ics, &occurrence.start) {
+            return Err(CaldavError::InvalidInput(
+                "an earlier occurrence carries RANGE=THISANDFUTURE, so this one follows that \
+                 change and not the series. Changing it alone is not supported"
+                    .to_owned(),
+            ));
+        }
+        let start = render_temporal(&occurrence.start);
+        let exists = self
+            .series_has(
+                token,
+                event_href,
+                occurrence.uid.as_deref(),
+                &occurrence.start,
+            )
+            .await?;
+        let removed = is_excluded(lines, &occurrence.start);
+        if removed {
+            return Err(CaldavError::InvalidInput(format!(
+                "the occurrence that starts at {start} was removed from the series and cannot \
+                 be brought back; create a separate event for it"
+            )));
+        }
+        if !exists {
+            return Err(no_such_occurrence(&start));
+        }
+        Ok(())
     }
 
     /// Write to an existing event, on condition that it still has `etag`.
@@ -2251,9 +2264,22 @@ fn alone(component: &[String]) -> String {
     lines.join("\r\n")
 }
 
+fn refuse_range(occurrence: &Occurrence) -> Result<(), CaldavError> {
+    let ids = properties(&occurrence.component, "RECURRENCE-ID");
+    let range = ids
+        .iter()
+        .find_map(|line| parameter_value(split_property(line)?.0, "RANGE"));
+    range.map_or(Ok(()), |range| {
+        Err(CaldavError::InvalidInput(format!(
+            "this occurrence carries RANGE={range}, so a change would apply to every later one \
+             too. That is not supported"
+        )))
+    })
+}
+
 /// Changes one occurrence and leaves the rest of the series as it is.
 fn patch_occurrence(
-    mut lines: Vec<String>,
+    lines: Vec<String>,
     occurrence: &Occurrence,
     patch: &EventPatch,
 ) -> Result<(String, String), CaldavError> {
@@ -2273,6 +2299,15 @@ fn patch_occurrence(
     };
     let changed = patch_ics(&alone(&occurrence.component), &patch)?;
     let component = event_lines(&unfold_ical_lines(&changed));
+    Ok((write_occurrence(lines, occurrence, component), changed))
+}
+
+/// The object with `component` in the place of `occurrence`.
+fn write_occurrence(
+    mut lines: Vec<String>,
+    occurrence: &Occurrence,
+    component: Vec<String>,
+) -> String {
     if let Some(position) = occurrence.position {
         let length = component_lines(&lines, position).len();
         lines.splice(position + 1..=position + length, component);
@@ -2288,7 +2323,7 @@ fn patch_occurrence(
                 .chain(std::iter::once("END:VEVENT".to_owned())),
         );
     }
-    Ok((format!("{}\r\n", lines.join("\r\n")), changed))
+    format!("{}\r\n", lines.join("\r\n"))
 }
 
 /// RFC 3339, with or without the seconds.
@@ -2570,6 +2605,11 @@ fn invitation(attendee: &str, user: Option<&str>) -> String {
 
 /// An `ATTENDEE` whose answer is open.
 fn ask_again(attendee: &str) -> String {
+    with_parameters(attendee, "PARTSTAT=NEEDS-ACTION;RSVP=TRUE")
+}
+
+/// An `ATTENDEE` with `answer` in place of its `PARTSTAT` and `RSVP`.
+fn with_parameters(attendee: &str, answer: &str) -> String {
     let Some((head, value)) = split_property(attendee) else {
         return attendee.to_owned();
     };
@@ -2584,7 +2624,7 @@ fn ask_again(attendee: &str) -> String {
             !name.eq_ignore_ascii_case("PARTSTAT") && !name.eq_ignore_ascii_case("RSVP")
         })
         .collect();
-    format!("{};PARTSTAT=NEEDS-ACTION;RSVP=TRUE:{value}", kept.join(";"))
+    format!("{};{answer}:{value}", kept.join(";"))
 }
 
 /// The event that begins at `start` has another time, so what its guests

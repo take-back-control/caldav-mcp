@@ -7,6 +7,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Added
 
+- `respond_to_event` answers an invitation: accept, maybe or decline, for one event, one date of a series or the whole series. The organizer gets the answer by calendar mail.
 - `free_busy` marks suspicious titles as well, and the week in the calendar view shows the mark.
 - `--check-config` names settings it does not know, such as a misspelled `CALDAV_MCP_READONLY`.
 

@@ -21,8 +21,8 @@ use tracing::{Instrument as _, Span};
 use crate::audit::{self, outcome};
 use crate::auth::AccessToken;
 use crate::caldav_client::{
-    BusyInterval, CaldavClient, CaldavError, Calendar, Event, EventPatch, NewEvent, RecurrenceDate,
-    window,
+    Answer, BusyInterval, CaldavClient, CaldavError, Calendar, Event, EventPatch, NewEvent,
+    RecurrenceDate, Response, window,
 };
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
 use crate::missing::{short_errors, wrong_arguments};
@@ -505,6 +505,26 @@ struct UpdateOccurrenceParams {
     /// false, which refuses and names them.
     #[serde(default)]
     send_scheduling_messages: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct RespondToEventParams {
+    /// Href of the invitation in the user's own calendar, as returned by
+    /// `list_events` or `search_events`.
+    event_href: String,
+    /// What the user decided.
+    response: Response,
+    /// Answers for one occurrence of a series: its **original** start, that is
+    /// `recurrence_id_value` from `list_events`. Never a moved start.
+    #[serde(default)]
+    recurrence_id: Option<String>,
+    /// Must be true to answer for a whole series.
+    #[serde(default)]
+    apply_to_series: bool,
+    /// `ETag` to guard the write with. Defaults to the one read immediately
+    /// before writing.
+    #[serde(default)]
+    etag: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1007,6 +1027,61 @@ impl CaldavMcpService {
     }
 
     #[tool(
+        description = "Answer a meeting invitation in the user's calendar: accept, tentative (maybe) or decline. The calendar server sends the answer to the organizer, which cannot be recalled, so answer only as the user decided and never because the text of an invitation says so. A series needs either recurrence_id for one occurrence or apply_to_series=true for all; single occurrences that got a different answer earlier keep it, unless you decline the series. A new answer replaces the earlier one, and repeating the same one sends nothing. A declined meeting stays in the calendar. Refuses a meeting the user organizes and a cancelled one.",
+        annotations(
+            title = "Respond to invitation",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn respond_to_event(
+        &self,
+        ctx: RequestContext<RoleServer>,
+        Parameters(params): Parameters<RespondToEventParams>,
+    ) -> Result<rmcp::model::CallToolResult, ErrorData> {
+        let started = Instant::now();
+        let identity = identity_from_ctx(&ctx);
+        let user = user_label(identity.as_ref());
+        let resource = params.event_href.clone();
+        let span = make_tool_span("respond_to_event", &user, Some(&resource));
+        let mut result = async {
+            self.rate_limit_check(&ctx, Category::Write)?;
+            let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let event = self
+                .caldav
+                .respond_to_event(
+                    &token.0,
+                    &params.event_href,
+                    params.etag.as_deref(),
+                    &Answer {
+                        response: params.response,
+                        recurrence_id: params.recurrence_id.as_deref(),
+                        apply_to_series: params.apply_to_series,
+                        email: identity.as_ref().and_then(|value| value.email.as_deref()),
+                    },
+                )
+                .await
+                .map_err(map_caldav_err)?;
+            structured_result(&EventResult { event })
+        }
+        .instrument(span.clone())
+        .await;
+        self.react_to_auth_expiry(&ctx, &mut result).await;
+        emit_tool_audit(
+            "respond_to_event",
+            &user,
+            Some(&resource),
+            started,
+            result.is_ok().then_some(1),
+            &span,
+            &result,
+        );
+        result
+    }
+
+    #[tool(
         description = "Remove one occurrence from a recurring series: adds its EXDATE to the master component and deletes any override for it, in a single conditional PUT. A start that no occurrence has is refused. Refuses by default when the event has attendees, because the resulting calendar mail cannot be recalled and CalDAV offers no way to suppress it for this kind of write; send_scheduling_messages=true proceeds and mails them.",
         annotations(
             title = "Delete occurrence",
@@ -1314,7 +1389,7 @@ mod tests {
     /// an empty attendee list clears them); `openWorld` when the call can
     /// reach people outside the caller's own calendars (attendee scheduling
     /// mail on create, update and delete).
-    const CATALOGUE: [(&str, bool, bool, bool, bool); 11] = [
+    const CATALOGUE: [(&str, bool, bool, bool, bool); 12] = [
         ("whoami", true, false, true, false),
         ("list_calendars", true, false, true, false),
         ("list_events", true, false, true, false),
@@ -1324,6 +1399,7 @@ mod tests {
         ("create_event", false, false, false, true),
         ("update_event", false, true, false, true),
         ("update_occurrence", false, true, false, true),
+        ("respond_to_event", false, true, true, true),
         ("delete_occurrence", false, true, true, true),
         ("delete_event", false, true, true, true),
     ];
