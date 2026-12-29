@@ -68,7 +68,8 @@ fn invalid<T>(message: impl Into<String>) -> Result<T, CaldavError> {
 pub fn address(line: &str) -> String {
     let (head, value) = split_property(line).unwrap_or_default();
     let value = strip_mailto(&unescape_ical(value));
-    if value.contains('@') {
+    // `/principals/bob@x.test/` is none.
+    if value.contains('@') && !value.starts_with('/') && !value.contains("://") {
         return value;
     }
     parameter_value(head, "EMAIL").map_or(value, ToOwned::to_owned)

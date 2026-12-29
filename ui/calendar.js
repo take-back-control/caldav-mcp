@@ -14,9 +14,19 @@ function minutes(date) {
   const get = (type) => Number(parts.find((p) => p.type === type).value);
   return get("hour") * 60 + get("minute");
 }
-/** The first and last day that were asked for, when the request names them. */
+/** The moment at which clocks in the zone show this time; the text itself for a zone the browser does not know. */
+function zoned(text, timeZone) {
+  try {
+    const wall = Date.parse(text.slice(0, 19) + "Z"), format = new Intl.DateTimeFormat("sv-SE", { timeZone, dateStyle: "short", timeStyle: "medium" });
+    const ahead = (at) => Date.parse(format.format(at).replace(" ", "T") + "Z") - at;
+    return new Date(wall - ahead(wall - ahead(wall))).toISOString();
+  } catch { return text; }
+}
+/** The first and last day that were asked for, when the request names them, in the zone of the reader. */
 function asked() {
   const at = (text, back) => {
+    const named = state.args.time_zone?.trim();
+    if (named && /^\d{4}-\d\d-\d\d(T\d\d:\d\d(:\d\d)?)?$/.test(text || "")) text = zoned((text + (isDay(text) ? "T00:00:00" : ":00")).slice(0, 19), named);
     if (isDay(text)) return addDays(text, -back);
     const date = new Date(text || NaN);
     return isNaN(date) ? null : keyOf(new Date(date - back));

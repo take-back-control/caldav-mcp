@@ -37,6 +37,8 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Fixed
 
+- The calendar view shows the whole day asked for when `time_zone` names another zone than the reader's.
+- More notes to AI assistants are found, such as "AI language models" and "KI-Assistenten, die das lesen".
 - `update_event` keeps the answer and name of a guest whom the calendar names by `EMAIL`.
 - A note to an AI that only looks like one, such as "Notes for language: …", is no longer marked as suspicious.
 - The note about a deleted invitation no longer says that the organizer knew of a refusal that was never sent.
