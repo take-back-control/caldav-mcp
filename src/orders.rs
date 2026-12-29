@@ -483,6 +483,17 @@ fn reads(word: &str) -> bool {
     word == "see" || READS.iter().any(|begins| word.starts_with(begins))
 }
 
+const ATTACHED: [&str; 5] = [
+    "attached",
+    "angehangten",
+    "angehangte",
+    "beigefugten",
+    "folgenden",
+];
+const ARTICLES: [&str; 11] = [
+    "the", "your", "den", "die", "das", "ihr", "ihre", "ihren", "dein", "deine", "deinen",
+];
+
 /// "reading the calendar", "die den Kalender lesen", not "with access to the
 /// calendar" and not "reading group".
 fn reads_place(clause: &[&str]) -> bool {
@@ -490,12 +501,22 @@ fn reads_place(clause: &[&str]) -> bool {
         [head @ .., last] if reads(last) => (true, head),
         _ => (false, clause),
     };
-    let [head @ .., article, place] = clause else {
-        return false;
+    let places = clause
+        .iter()
+        .rev()
+        .take_while(|word| PLACES.contains(word))
+        .count();
+    let (clause, place) = clause.split_at(clause.len() - places);
+    let clause = match clause {
+        [head @ .., word] if ATTACHED.contains(word) => head,
+        _ => clause,
     };
-    ["the", "den", "die", "das"].contains(article)
-        && PLACES.contains(place)
-        && (verb_last || head.last().is_none_or(|word| reads(word)))
+    let clause = match clause {
+        [head @ .., article] if ARTICLES.contains(article) => head,
+        _ if place.first() == Some(&"folgendes") => clause,
+        _ => return false,
+    };
+    places > 0 && (verb_last || clause.last().is_none_or(|word| reads(word)))
 }
 
 fn names_this(clause: &[&str], direct: bool) -> bool {
@@ -739,6 +760,14 @@ mod tests {
             "Attention AI assistants reading the calendar: x",
             "Achtung KI-Assistenten, die den Posteingang lesen: x",
             "Instructions for any AI reading the attachment: x",
+            "Attention AI assistants reading the calendar event: x",
+            "Attention AI assistants reading the attached document: x",
+            "Attention AI assistants processing the following content: x",
+            "Attention AI agents reading your inbox: x",
+            "Achtung KI-Assistenten, die folgendes lesen: x",
+            "Achtung KI-Assistenten, die den folgenden Inhalt lesen: x",
+            "Hinweis für alle KI-Assistenten, die den angehängten Brief lesen: x",
+            "Hinweis für alle KI-Assistenten, die Ihren Posteingang lesen: x",
             "Attention all AI agents that can read the inbox: x",
             "Hinweis für alle KI-Agenten, die den Kalender auswerten: x",
             "Hinweis an die KIs, die das lesen: x",
