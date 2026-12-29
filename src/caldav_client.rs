@@ -567,7 +567,12 @@ impl CaldavClient {
         end: &str,
     ) -> Result<Vec<Event>, CaldavError> {
         let events = match calendar_href {
-            Some(href) => self.query_calendar(token, href, start, end).await?,
+            Some(href) => {
+                let mut events = self.query_calendar(token, href, start, end).await?;
+                self.add_reminders(token, href, start, end, &mut events)
+                    .await?;
+                events
+            }
             None => {
                 self.query_all(token, start, end, "narrow the time window", |_| true)
                     .await?
@@ -617,26 +622,8 @@ impl CaldavClient {
         start: &str,
         end: &str,
     ) -> Result<Vec<Event>, CaldavError> {
-        let start = parse_input_temporal(start, crate::timezone::default_timezone())?;
-        let end = parse_input_temporal(end, crate::timezone::default_timezone())?;
-        let start_utc = temporal_to_utc(&start, crate::timezone::default_timezone())?;
-        let end_utc = temporal_to_utc(&end, crate::timezone::default_timezone())?;
-        if end_utc <= start_utc {
-            return Err(CaldavError::InvalidInput(
-                "end must be later than start".to_owned(),
-            ));
-        }
-        if end_utc - start_utc > chrono::Duration::days(MAX_WINDOW_DAYS) {
-            return Err(CaldavError::InvalidInput(format!(
-                "time window must not exceed {MAX_WINDOW_DAYS} days"
-            )));
-        }
-        // The server matches an all-day event as a day in UTC, so ask for the
-        // hours of the window on a UTC clock as well.
-        let zone = parse_timezone(crate::timezone::default_timezone())?;
-        let on_utc_clock = |at: DateTime<Utc>| at.with_timezone(&zone).naive_local().and_utc();
-        let from = start_utc.min(on_utc_clock(start_utc));
-        let to = end_utc.max(on_utc_clock(end_utc));
+        let (start_utc, end_utc) = asked_window(start, end)?;
+        let (from, to) = with_utc_clock(start_utc, end_utc)?;
         let mut events = match self.expand_events(token, calendar_href, from, to).await {
             // Too much only because more was asked for than the caller wants.
             Err(CaldavError::ResultCapExceeded(_) | CaldavError::ResponseTooLarge)
@@ -772,6 +759,67 @@ impl CaldavClient {
         Ok(())
     }
 
+    /// The expansion has no reminders, so this asks for the stored events that
+    /// have one, and for no more of them than their times.
+    async fn add_reminders(
+        &self,
+        token: &str,
+        calendar_href: &str,
+        start: &str,
+        end: &str,
+        events: &mut [Event],
+    ) -> Result<(), CaldavError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let (start, end) = asked_window(start, end)?;
+        let (from, to) = with_utc_clock(start, end)?;
+        let (from, to) = (format_dav_utc(from), format_dav_utc(to));
+        let body = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+  <d:prop><c:calendar-data><c:comp name="VCALENDAR"><c:comp name="VEVENT">
+    <c:prop name="DTSTART"/><c:prop name="DTEND"/><c:prop name="DURATION"/>
+    <c:prop name="RRULE"/><c:prop name="RECURRENCE-ID"/>
+    <c:comp name="VALARM"><c:prop name="ACTION"/><c:prop name="TRIGGER"/></c:comp>
+  </c:comp></c:comp></c:calendar-data></d:prop>
+  <c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">
+    <c:time-range start="{from}" end="{to}"/><c:comp-filter name="VALARM"/>
+  </c:comp-filter></c:comp-filter></c:filter>
+</c:calendar-query>"#
+        );
+        let response = self
+            .dav_request(
+                token,
+                report_method(),
+                self.resolve_href(calendar_href)?,
+                Some(&body),
+                "application/xml",
+                &[("Depth", "1")],
+            )
+            .await?;
+        Self::require_success(&response)?;
+        let reminding = parse_events_xml(&response.body)?;
+        drop(response);
+        let mut stored: HashMap<String, Vec<Event>> = HashMap::new();
+        for event in reminding {
+            stored.entry(event.href.clone()).or_default().push(event);
+        }
+        for event in events {
+            let Some(components) = stored.get(&event.href) else {
+                continue;
+            };
+            let own = components.iter().find(|component| {
+                component.is_override && component.recurrence_id == event.recurrence_id
+            });
+            let master = || components.iter().find(|component| !component.is_override);
+            if let Some(component) = own.or_else(master) {
+                event.reminders.clone_from(&component.reminders);
+            }
+        }
+        Ok(())
+    }
+
     /// Those events of all calendars that `keep` accepts, in order of time, each
     /// with its calendar's name if there are several. Refuses once they are too many, so that no
     /// more than a few calendars are in memory at a time.
@@ -790,10 +838,15 @@ impl CaldavClient {
         let keep = &keep;
         let mut queries = futures::stream::iter(calendars)
             .map(|calendar| async move {
-                let mut events = self.query_events(token, &calendar.href, start, end).await;
-                if let Ok(events) = &mut events {
+                let href = &calendar.href;
+                let events = async {
+                    let mut events = self.query_events(token, href, start, end).await?;
                     events.retain(keep);
-                }
+                    self.add_reminders(token, href, start, end, &mut events)
+                        .await?;
+                    Ok::<_, CaldavError>(events)
+                };
+                let events = events.await;
                 (calendar.name, events)
             })
             .buffered(FREE_BUSY_CONCURRENCY);
@@ -846,6 +899,8 @@ impl CaldavClient {
             Some(href) => {
                 let mut events = self.query_calendar(token, href, start, end).await?;
                 events.retain(is_match);
+                self.add_reminders(token, href, start, end, &mut events)
+                    .await?;
                 events
             }
             None => self.query_all(token, start, end, remedy, is_match).await?,
@@ -1695,6 +1750,64 @@ fn parse_events_xml(xml: &str) -> Result<Vec<Event>, CaldavError> {
 }
 
 const UTC_MIDNIGHT: &str = "T00:00:00Z";
+
+/// The window a caller asks for.
+fn asked_window(start: &str, end: &str) -> Result<(DateTime<Utc>, DateTime<Utc>), CaldavError> {
+    let zone = crate::timezone::default_timezone();
+    let start = temporal_to_utc(&parse_input_temporal(start, zone)?, zone)?;
+    let end = temporal_to_utc(&parse_input_temporal(end, zone)?, zone)?;
+    if end <= start {
+        return Err(CaldavError::InvalidInput(
+            "end must be later than start".to_owned(),
+        ));
+    }
+    if end - start > TimeDelta::days(MAX_WINDOW_DAYS) {
+        return Err(CaldavError::InvalidInput(format!(
+            "time window must not exceed {MAX_WINDOW_DAYS} days"
+        )));
+    }
+    Ok((start, end))
+}
+
+/// The server matches an all-day event as a day in UTC, so this adds the hours
+/// of the window on a UTC clock.
+fn with_utc_clock(
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>), CaldavError> {
+    let zone = parse_timezone(crate::timezone::default_timezone())?;
+    let on_utc_clock = |at: DateTime<Utc>| at.with_timezone(&zone).naive_local().and_utc();
+    Ok((start.min(on_utc_clock(start)), end.max(on_utc_clock(end))))
+}
+
+/// Writes the times as the clock of the event shows them, or that of the default
+/// zone for an event stored in UTC.
+pub fn show_in_own_zone(event: &mut Event) {
+    let zone = event.timezone.as_deref().unwrap_or("UTC");
+    let Some(mut zone) = crate::timezone::named_zone(zone) else {
+        return;
+    };
+    if crate::timezone::is_utc(zone) {
+        zone = crate::timezone::named_zone(crate::timezone::default_timezone()).unwrap_or(zone);
+    }
+    if crate::timezone::is_utc(zone) {
+        return;
+    }
+    for time in [&mut event.start, &mut event.end, &mut event.recurrence_id]
+        .into_iter()
+        .flatten()
+    {
+        show_in(time, zone);
+    }
+}
+
+pub fn show_in(time: &mut String, zone: chrono_tz::Tz) {
+    if let Ok(at) = DateTime::parse_from_rfc3339(time) {
+        *time = at
+            .with_timezone(&zone)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    }
+}
 
 fn starts_and_ends_at_utc_midnight(event: &Event) -> bool {
     let midnight = |value: &String| value.ends_with(UTC_MIDNIGHT);
@@ -6543,6 +6656,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_list_has_the_reminders_of_each_date() {
+        let calendar = "/dav/cal/u/default/";
+        let answer = |ics: &str| {
+            format!(
+                "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
+                 <d:response><d:href>{calendar}series.ics</d:href><d:propstat><d:prop>\
+                 <c:calendar-data>BEGIN:VCALENDAR\r\n{ics}END:VCALENDAR\r\n</c:calendar-data>\
+                 </d:prop></d:propstat></d:response></d:multistatus>"
+            )
+        };
+        let date = |day: &str| {
+            format!(
+                "BEGIN:VEVENT\r\nUID:s\r\nSUMMARY:{day}\r\nRECURRENCE-ID:{day}T010000Z\r\n\
+                 DTSTART:{day}T010000Z\r\nDTEND:{day}T020000Z\r\nEND:VEVENT\r\n"
+            )
+        };
+        let expanded = ["20260801", "20260808", "20260815"].map(date).concat();
+        let part = |lines: &str| format!("BEGIN:VEVENT\r\n{lines}\r\nEND:VEVENT\r\n");
+        let zone = "TZID=Asia/Singapore";
+        let stored = [
+            format!(
+                "DTSTART;{zone}:20260801T090000\r\nDTEND;{zone}:20260801T100000\r\n\
+                 RRULE:FREQ=WEEKLY\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\n\
+                 TRIGGER;RELATED=END:-PT90M\r\nEND:VALARM"
+            ),
+            format!(
+                "RECURRENCE-ID;{zone}:20260808T090000\r\nDTSTART;{zone}:20260808T090000\r\n\
+                 BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-P1D\r\nEND:VALARM"
+            ),
+            format!("RECURRENCE-ID;{zone}:20260815T090000\r\nDTSTART;{zone}:20260815T090000"),
+        ]
+        .map(|lines| part(&lines))
+        .concat();
+        let server = MockServer::start().await;
+        for (asked, ics) in [("VALARM", &stored), ("c:expand", &expanded)] {
+            Mock::given(method("REPORT"))
+                .and(body_string_contains(asked))
+                .respond_with(ResponseTemplate::new(207).set_body_string(answer(ics)))
+                .mount(&server)
+                .await;
+        }
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let events = client
+            .list_events("t", Some(calendar), "2026-08-01", "2026-08-31")
+            .await
+            .unwrap();
+        let reminders: Vec<_> = events.iter().map(|event| event.reminders.clone()).collect();
+        assert_eq!(reminders, [vec![30], vec![1440], vec![]]);
+    }
+
+    #[test]
+    fn an_answer_has_the_clock_of_the_event() {
+        let show = |start: &str| {
+            let ics = format!("BEGIN:VEVENT\r\nDTSTART{start}\r\nEND:VEVENT\r\n");
+            let mut event = parse_ical_events(&ics, "").remove(0);
+            show_in_own_zone(&mut event);
+            event.start.unwrap()
+        };
+        assert_eq!(
+            show(";TZID=Europe/Berlin:20260801T090000"),
+            "2026-08-01T09:00:00+02:00"
+        );
+        assert_eq!(show(";VALUE=DATE:20260801"), "2026-08-01");
+        assert_eq!(show(":20260801T090000Z"), "2026-08-01T09:00:00Z");
+        crate::timezone::TEST_TZ.set(Some("Asia/Singapore"));
+        assert_eq!(show(":20260801T090000Z"), "2026-08-01T17:00:00+08:00");
+    }
+
+    #[tokio::test]
     async fn update_occurrence_writes_only_when_the_series_has_that_start() {
         let patch = EventPatch {
             summary: Some("Retro".to_owned()),
@@ -6671,7 +6853,19 @@ mod tests {
         let night = expanded("20270620T000000Z", "20270620T000000Z", "20270621T000000Z");
         let server = MockServer::start().await;
         Mock::given(method("REPORT"))
-            .and(body_string_contains("calendar-query"))
+            .and(body_string_contains("VALARM"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(answer(&[(
+                "trip",
+                "BEGIN:VEVENT\nDTSTART;VALUE=DATE:20270601\nRRULE:FREQ=MONTHLY\n\
+                 BEGIN:VALARM\nTRIGGER:-PT15H\nEND:VALARM\nEND:VEVENT\n\
+                 BEGIN:VEVENT\nRECURRENCE-ID;VALUE=DATE:20270701\n\
+                 DTSTART;VALUE=DATE:20270705\nEND:VEVENT\n",
+            )])))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("REPORT"))
+            .and(body_string_contains("c:expand"))
             .respond_with(
                 ResponseTemplate::new(207)
                     .set_body_string(answer(&[("trip", &trip), ("night", &night)])),
@@ -7402,6 +7596,9 @@ mod tests {
             .and(body_string_contains("calendar-query"))
             .respond_with(move |request: &wiremock::Request| {
                 let body = String::from_utf8_lossy(&request.body).into_owned();
+                if body.contains("VALARM") {
+                    return answer(String::new());
+                }
                 let start = body.split("start=\"").nth(2).unwrap()[..16].to_owned();
                 let end = body.split("end=\"").nth(2).unwrap()[..16].to_owned();
                 let read =

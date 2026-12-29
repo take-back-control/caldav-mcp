@@ -6,6 +6,7 @@
 .ev .t{color:var(--fg2);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .ev .n{border-left:3px solid var(--accent);padding-left:9px;overflow-wrap:anywhere;min-width:0}
 .ev strong{font-weight:550;display:block}.ev small{font-size:13px;color:var(--fg2);display:block}
+.bell{width:13px;height:13px;margin-left:5px;vertical-align:-1px;fill:none;stroke:var(--fg2);stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}.block .bell{width:11px;height:11px;margin-left:3px}
 .free .n{border-left-style:dotted}.tentative .n{border-left-style:dashed}.unanswered .n{border-left-style:dashed}.declined strong,.cancelled strong{text-decoration:line-through;color:var(--fg2)}
 .more{margin:8px 0 8px 122px;padding-left:12px;white-space:pre-wrap;overflow-wrap:anywhere}
 .more dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 12px;margin:0 0 8px}.more dt{color:var(--fg2)}.more dd{margin:0}

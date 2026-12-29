@@ -14,8 +14,9 @@ use super::{
     normalize_etag, occurrence_property, other_organizer, parameter_value, parse_ical_events,
     parse_ical_temporal, parse_input_temporal, parse_timezone, patch_ics, properties,
     recurrence_dates, refuse_nested_events, refuse_scheduling, remove_overrides, render_temporal,
-    replace_event_property, replace_property_at, series_occurrence, split_property, stored_start,
-    temporal_to_utc, touch_component, unfold_ical_lines, varies_in_a_day,
+    replace_event_property, replace_property_at, series_occurrence, show_in_own_zone,
+    split_property, stored_start, temporal_to_utc, touch_component, unfold_ical_lines,
+    varies_in_a_day,
 };
 
 /// A series can hardly begin longer ago, and each year is one question to the
@@ -104,6 +105,7 @@ impl CaldavClient {
             .into_iter()
             .filter_map(|event| event.recurrence_id_value)
             .collect();
+        show_in_own_zone(&mut event);
         let mut note = format!(
             "The series is now two: this one from {} on, and {event_href} with the dates before.",
             event.start.as_deref().unwrap_or_default()
@@ -483,8 +485,9 @@ fn put_back(
     let Some(at) = occurrence.position else {
         return Ok(());
     };
-    let own = event_from_lines(&occurrence.component, String::new());
+    let mut own = event_from_lines(&occurrence.component, String::new());
     if patch.start.is_none() && own.start.as_ref() != Some(&render_temporal(&cut.start)) {
+        show_in_own_zone(&mut own);
         return Err(CaldavError::InvalidInput(format!(
             "this date was moved to {}, unlike the series. Send start as well, so that it is \
              clear when the later dates begin",

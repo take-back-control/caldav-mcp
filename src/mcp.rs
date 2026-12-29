@@ -171,6 +171,12 @@ fn read_result<T: Serialize>(
     structured_result(value)
 }
 
+/// The answer to a change, with the times on the clock of the event.
+fn written_result(mut event: Event) -> Result<rmcp::model::CallToolResult, ErrorData> {
+    crate::caldav_client::show_in_own_zone(&mut event);
+    structured_result(&EventResult { event })
+}
+
 fn missing_identity_err() -> ErrorData {
     ErrorData::internal_error("no authenticated identity in request context", None)
 }
@@ -395,15 +401,7 @@ fn show_in(events: &mut [Event], zone: chrono_tz::Tz) {
         .flat_map(|event| [&mut event.start, &mut event.end])
         .flatten()
     {
-        time_in(time, zone);
-    }
-}
-
-fn time_in(time: &mut String, zone: chrono_tz::Tz) {
-    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(time) {
-        *time = at
-            .with_timezone(&zone)
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        crate::caldav_client::show_in(time, zone);
     }
 }
 
@@ -822,7 +820,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "List events overlapping a time window, in one calendar or in all: without arguments, the next seven days. `unanswered` marks an invitation that waits for the user's answer. Long descriptions are shortened; `get_event_raw` has the full text and the reminders. Recurrences are expanded by the CalDAV server. Refuses a window holding more than 5000 instances; narrow it and call again.",
+        description = "List events overlapping a time window, in one calendar or in all: without arguments, the next seven days. `unanswered` marks an invitation that waits for the user's answer. Long descriptions are shortened; `get_event_raw` has the full text. Recurrences are expanded by the CalDAV server. Refuses a window holding more than 5000 instances; narrow it and call again.",
         annotations(
             title = "List events",
             read_only_hint = true,
@@ -880,7 +878,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Search event text in one calendar or in all, from 30 days ago to 11 months ahead unless a window is given. `unanswered` marks an invitation that waits for the user's answer. Long descriptions are shortened; `get_event_raw` has the full text and the reminders. Refuses more than 5000 matches; narrow the window or the query.",
+        description = "Search event text in one calendar or in all, from 30 days ago to 11 months ahead unless a window is given. `unanswered` marks an invitation that waits for the user's answer. Long descriptions are shortened; `get_event_raw` has the full text. Refuses more than 5000 matches; narrow the window or the query.",
         annotations(
             title = "Search events",
             read_only_hint = true,
@@ -1001,7 +999,7 @@ impl CaldavMcpService {
                 )
                 .await
                 .map_err(map_caldav_err)?;
-            structured_result(&EventResult { event })
+            written_result(event)
         }
         .instrument(span.clone())
         .await;
@@ -1064,7 +1062,7 @@ impl CaldavMcpService {
                 .await
                 .map_err(map_caldav_err)?;
             mark_unanswered(&mut event, email_of(identity.as_ref()));
-            structured_result(&EventResult { event })
+            written_result(event)
         }
         .instrument(span.clone())
         .await;
@@ -1217,7 +1215,7 @@ impl CaldavMcpService {
             }
             .map_err(map_caldav_err)?;
             mark_unanswered(&mut event, email_of(identity.as_ref()));
-            structured_result(&EventResult { event })
+            written_result(event)
         }
         .instrument(span.clone())
         .await;
@@ -1272,7 +1270,7 @@ impl CaldavMcpService {
                 )
                 .await
                 .map_err(map_caldav_err)?;
-            structured_result(&EventResult { event })
+            written_result(event)
         }
         .instrument(span.clone())
         .await;
@@ -1437,8 +1435,8 @@ impl CaldavMcpService {
                 .map_err(map_caldav_err)?;
             if named {
                 for busy in &mut intervals {
-                    time_in(&mut busy.start, zone);
-                    time_in(&mut busy.end, zone);
+                    crate::caldav_client::show_in(&mut busy.start, zone);
+                    crate::caldav_client::show_in(&mut busy.end, zone);
                 }
             }
             let count = intervals.len();

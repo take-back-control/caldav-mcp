@@ -90,6 +90,19 @@ function links(event) {
   }
   return [...found.values()].slice(0, 3);
 }
+/** "1 day and 2 hours before"; for a whole day the hour of the clock. */
+function reminder(minutes, allDay) {
+  const count = (n, unit) => `${n} ${unit}${n === 1 ? "" : "s"}`;
+  if (allDay) {
+    const days = Math.ceil(minutes / 1440), at = "at " + fmt({ timeZone: "UTC", hour: "numeric", minute: "2-digit" }).format(new Date(Date.UTC(2026, 0, 1, 0, days * 1440 - minutes)));
+    return `${at} ${days === 0 ? "on the day" : days === 1 ? "the day before" : days > 0 ? count(days, "day") + " before" : count(-days, "day") + " later"}`;
+  }
+  if (minutes === 0) return "at the start";
+  const all = Math.abs(minutes), parts = [[Math.floor(all / 1440), "day"], [Math.floor(all / 60) % 24, "hour"], [all % 60, "minute"]].filter(([n]) => n).map(([n, unit]) => count(n, unit));
+  return `${parts.length > 1 ? parts.slice(0, -1).join(", ") + " and " + parts.at(-1) : parts[0]} ${minutes > 0 ? "before" : "after the start"}`;
+}
+const reminders = (event) => (event.reminders || []).map((minutes) => reminder(minutes, event.all_day)).join("; ");
+const bell = (event) => event.reminders?.length > 0 && [h("svg:svg", { class: "bell", viewBox: "0 0 16 16", "aria-hidden": "true" }, h("svg:path", { d: "M8 1.8a4 4 0 0 0-4 4c0 3.2-1.4 4.4-1.4 5.6h10.8c0-1.2-1.4-2.4-1.4-5.6a4 4 0 0 0-4-4zM6.4 13.4a1.7 1.7 0 0 0 3.2 0" })), spoken(", with a reminder")];
 function details(event) {
   const row = (name, value) => value && [h("dt", {}, name), h("dd", {}, value)];
   const notes = { ...STATUS, confirmed: "Confirmed" }[event.status?.toLowerCase()];
@@ -97,7 +110,7 @@ function details(event) {
   return h("div", { class: "more" },
     event.suspicious && h("p", { class: "warn" }, "This event contains text that tries to give an AI assistant orders or to look like something else."),
     h("dl", {}, row("Calendar", event.calendar), row("Place", event.location), row("Organizer", event.organizer && mailbox(event.organizer)),
-      row("Invited", event.attendees?.length > 0 && event.attendees.map((who) => mailbox(who) + (ANSWERS[event.attendee_answers?.[who]] || "")).join(", ")), row("Status", notes), row("Time zone", event.timezone)),
+      row("Invited", event.attendees?.length > 0 && event.attendees.map((who) => mailbox(who) + (ANSWERS[event.attendee_answers?.[who]] || "")).join(", ")), row("Status", notes), row(event.reminders?.length > 1 ? "Reminders" : "Reminder", reminders(event)), row("Time zone", event.timezone)),
     event.description && h("div", {}, event.description.length > 1200 ? event.description.slice(0, 1200) + "…" : event.description),
     urls.length > 0 && h("p", { class: "nav", style: { "flex-wrap": "wrap", margin: "10px 0 0" } }, urls.map((url) => h("button", { class: "btn", onclick: () => openLink(url) }, "Open " + url.hostname))));
 }
@@ -105,7 +118,7 @@ function row(item) {
   const { event } = item, key = item.id + "/" + item.day, open = state.open === key;
   return [h("button", { class: "ev " + kind(event), "aria-expanded": String(open), "data-key": key, onclick: () => { state.open = open ? null : key; draw(key); } },
     h("span", { class: "t" }, when(item)),
-    h("span", { class: "n" }, h("strong", {}, title(event)), told(event), event.suspicious && !open && h("span", { class: "warn small" }, "Suspicious text"), event.location && h("small", {}, webLink(event.location)?.hostname || event.location))),
+    h("span", { class: "n" }, h("strong", {}, title(event), bell(event)), told(event), event.suspicious && !open && h("span", { class: "warn small" }, "Suspicious text"), event.location && h("small", {}, webLink(event.location)?.hostname || event.location))),
     open && details(event)];
 }
 const unclear = (items) => items.length > 0 && h("section", { class: "day" }, h("div", { class: "date" }, h("span", {}, "Time unclear")), h("div", {}, items.map(row)));
@@ -140,7 +153,7 @@ function week(byDay) {
   const n = span(), from = addDays(firstDay(byDay), state.page * n), today = keyOf(new Date());
   const days = Array.from({ length: n }, (_, i) => addDays(from, i)), cols = `44px repeat(${n}, minmax(0, 1fr))`;
   const pick = (item) => { state.mode = "agenda"; state.days = Infinity; state.open = item.id + "/" + item.day; draw(state.open); };
-  const block = (item, style) => h("button", { class: "block " + kind(item.event), style, title: `${title(item.event)}, ${when(item)}${item.event.suspicious ? ", suspicious text" : ""}`, onclick: () => pick(item) }, item.event.suspicious ? h("span", {}, h("span", { class: "warn small", "aria-hidden": "true" }, "!"), " " + title(item.event)) : title(item.event), told(item.event), item.event.suspicious && spoken(", suspicious text"), style && item.z - item.a >= 50 && h("div", { class: "muted" }, when(item)));
+  const block = (item, style) => h("button", { class: "block " + kind(item.event), style, title: `${title(item.event)}, ${when(item)}${item.event.suspicious ? ", suspicious text" : ""}`, onclick: () => pick(item) }, item.event.suspicious ? h("span", {}, h("span", { class: "warn small", "aria-hidden": "true" }, "!"), " " + title(item.event), bell(item.event)) : h("span", {}, title(item.event), bell(item.event)), told(item.event), item.event.suspicious && spoken(", suspicious text"), style && item.z - item.a >= 50 && h("div", { class: "muted" }, when(item)));
   const scroll = h("div", { class: "scroll", tabindex: "0", role: "region", "aria-label": "Hours of the day" }, h("div", { class: "grid", style: { "grid-template-columns": cols, border: "0" } },
     h("div", {}, Array.from({ length: 24 }, (_, i) => h("div", { class: "hour" }, h("span", {}, fmt({ timeZone: "UTC", hour: "numeric" }).format(new Date(Date.UTC(2026, 0, 1, i))))))),
     days.map((day) => h("div", { class: "col" }, columns((byDay.get(day) || []).filter((i) => !i.allDay)).map((item) => block(item, {

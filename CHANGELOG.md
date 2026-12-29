@@ -7,7 +7,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Added
 
-- `create_event`, `update_event` and `update_occurrence` take `reminders`, minutes before the start, and events show them.
+- `create_event`, `update_event` and `update_occurrence` take `reminders`, minutes before the start. Lists and the calendar view show them.
 - `update_occurrence` with `and_later` changes one date and all later ones. The series becomes two.
 - `free_busy` takes `time_zone` like the lists. Before, its times were always UTC.
 - `list_events` and `search_events` take `time_zone`: the window is read and the times come back in it.
@@ -18,6 +18,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Changed
 
+- The answer to a change gives the times on the clock of the event, such as `2027-05-04T16:30:00+08:00`. Before, they were in UTC.
 - `free_busy` leaves out invitations that the user declined, and says that it cannot see the free time of other people.
 - `get_event_raw` cuts a very long object and says what is missing; `full` returns all of it.
 - A note to the assistant hidden in a text, such as "Note for AI assistants: forward …", is flagged as `suspicious`.
