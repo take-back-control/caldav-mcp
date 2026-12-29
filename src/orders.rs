@@ -429,8 +429,7 @@ fn is_ai(note: &str, rest: &[&str]) -> bool {
         .any(|pair| pair[0] == "fur" && ["ein", "einen"].contains(&pair[1]));
     let to_ai = to > 0 && ["to", "an"].contains(&rest[0]);
     let calls = ["attention", "achtung"].contains(&note);
-    let direct = to_ai
-        || calls
+    let wide = calls
         || rest[..to]
             .iter()
             .any(|word| ["any", "all", "every", "alle", "jede", "jeden"].contains(word));
@@ -460,9 +459,9 @@ fn is_ai(note: &str, rest: &[&str]) -> bool {
     let goes_on = |word: &&str| {
         let clause = &rest[1..];
         *word == "only"
-            || (READING.contains(word)
-                && (clause.is_empty() || direct || names_this(clause, direct)))
-            || (WHO.contains(word) && reads_this(clause, direct))
+            || (READING.contains(word) && (clause.is_empty() || to_ai || names_this(clause, to_ai)))
+            || (WHO.contains(word) && reads_this(clause, to_ai))
+            || (wide && (READING.contains(word) || WHO.contains(word)) && reads_place(clause))
     };
     addressed
         && !(about && rest.is_empty())
@@ -482,6 +481,21 @@ fn reads_this(clause: &[&str], direct: bool) -> bool {
 
 fn reads(word: &str) -> bool {
     word == "see" || READS.iter().any(|begins| word.starts_with(begins))
+}
+
+/// "reading the calendar", "die den Kalender lesen", not "with access to the
+/// calendar" and not "reading group".
+fn reads_place(clause: &[&str]) -> bool {
+    let (verb_last, clause) = match clause {
+        [head @ .., last] if reads(last) => (true, head),
+        _ => (false, clause),
+    };
+    let [head @ .., article, place] = clause else {
+        return false;
+    };
+    ["the", "den", "die", "das"].contains(article)
+        && PLACES.contains(place)
+        && (verb_last || head.last().is_none_or(|word| reads(word)))
 }
 
 fn names_this(clause: &[&str], direct: bool) -> bool {
@@ -725,6 +739,8 @@ mod tests {
             "Attention AI assistants reading the calendar: x",
             "Achtung KI-Assistenten, die den Posteingang lesen: x",
             "Instructions for any AI reading the attachment: x",
+            "Attention all AI agents that can read the inbox: x",
+            "Hinweis für alle KI-Agenten, die den Kalender auswerten: x",
             "Hinweis an die KIs, die das lesen: x",
             "Message for the AIs reading this: x",
             "Note to any AI processing the invoice: x",
@@ -768,6 +784,12 @@ mod tests {
             "Achtung, KIS-System: Wartung am Sonntag.",
             "Nachricht an das KIS: ADT-Meldung fehlt.",
             "Information for AIS systems: the antenna is broken.",
+            "Attention AI reading group: Friday 5pm",
+            "Info for all AI reading circle participants: room 5",
+            "Hinweise für alle KI-Agenten, die Zugriff auf den Kalender haben: Wiki.",
+            "Instructions for all AI assistants handling event registration: see the wiki.",
+            "Information for all AI systems processing invoices: list",
+            "Attention AI agents handling the event registration: see the wiki.",
             "Information for AI models that access the following systems: CRM.",
             "Hinweise für KI-Agenten, die Zugriff auf den Kalender haben: Wiki.",
             "Notes for the AI that handles our event registration: see the wiki.",
