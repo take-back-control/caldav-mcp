@@ -28,20 +28,9 @@ pub fn validate(reminders: &[i32]) -> Result<(), CaldavError> {
     Ok(())
 }
 
-/// The reminders of the event in `lines`, the earliest first. One at a fixed
-/// moment is left out where the event repeats: it belongs to no single date.
-pub fn read(
-    lines: &[String],
-    start: Option<&Temporal>,
-    end: Option<&Temporal>,
-    repeats: bool,
-) -> Vec<i64> {
-    let length = match (start, end) {
-        (Some(Temporal::Instant(start)), Some(Temporal::Instant(end))) => Some(*end - *start),
-        (Some(Temporal::Date(start)), Some(Temporal::Date(end))) => Some(*end - *start),
-        _ => None,
-    };
-    let mut reminders = Vec::new();
+/// The `TRIGGER` of every reminder in `lines`.
+fn triggers(lines: &[String]) -> Vec<(&str, &str)> {
+    let mut triggers = Vec::new();
     let mut alarm: Option<Vec<&str>> = None;
     for line in lines {
         if line.eq_ignore_ascii_case("BEGIN:VALARM") {
@@ -55,34 +44,54 @@ pub fn read(
                     .find(|(head, _)| property_name(head).eq_ignore_ascii_case(name))
             };
             // Apple's mark for "no reminder" is one from 1976 that does nothing.
-            if property("ACTION").is_some_and(|(_, value)| value.eq_ignore_ascii_case("NONE")) {
-                continue;
+            if !property("ACTION").is_some_and(|(_, value)| value.eq_ignore_ascii_case("NONE")) {
+                triggers.extend(property("TRIGGER"));
             }
-            let before = property("TRIGGER").and_then(|(head, value)| {
-                if let Some(offset) = offset(value) {
-                    let from_end = parameter_value(head, "RELATED")
-                        .is_some_and(|related| related.eq_ignore_ascii_case("END"));
-                    return if from_end {
-                        length?.checked_add(&offset).map(|after| -after)
-                    } else {
-                        Some(-offset)
-                    };
-                }
-                match (parse_ical_temporal(head, value)?, start?) {
-                    (Temporal::Instant(at), Temporal::Instant(start)) if !repeats => {
-                        Some(*start - at)
-                    }
-                    _ => None,
-                }
-            });
-            reminders.extend(before.map(|before| before.num_minutes()));
         } else if let Some(alarm) = &mut alarm {
             alarm.push(line);
         }
     }
+    triggers
+}
+
+/// The reminders of the event in `lines`, the earliest first. One at a fixed
+/// moment is left out where the event repeats: it belongs to no single date.
+pub fn read(
+    lines: &[String],
+    start: Option<&Temporal>,
+    end: Option<&Temporal>,
+    repeats: bool,
+) -> Vec<i64> {
+    let length = match (start, end) {
+        (Some(Temporal::Instant(start)), Some(Temporal::Instant(end))) => Some(*end - *start),
+        (Some(Temporal::Date(start)), Some(Temporal::Date(end))) => Some(*end - *start),
+        _ => None,
+    };
+    let before = |(head, value): (&str, &str)| {
+        if let Some(offset) = offset(value) {
+            return if is_from_end(head) {
+                length?.checked_add(&offset).map(|after| -after)
+            } else {
+                Some(-offset)
+            };
+        }
+        match (parse_ical_temporal(head, value)?, start?) {
+            (Temporal::Instant(at), Temporal::Instant(start)) if !repeats => Some(*start - at),
+            _ => None,
+        }
+    };
+    let mut reminders: Vec<_> = triggers(lines)
+        .into_iter()
+        .filter_map(before)
+        .map(|before| before.num_minutes())
+        .collect();
     reminders.sort_unstable_by(|one, other| other.cmp(one));
     reminders.dedup();
     reminders
+}
+
+fn is_from_end(head: &str) -> bool {
+    parameter_value(head, "RELATED").is_some_and(|related| related.eq_ignore_ascii_case("END"))
 }
 
 /// How long after the start `trigger` rings, below zero before it.
@@ -96,30 +105,34 @@ fn offset(trigger: &str) -> Option<TimeDelta> {
 
 /// Gives the series and every edited occurrence that has the same reminders as
 /// the series the new ones.
-pub fn replace(lines: &mut Vec<String>, reminders: &[i32]) {
+pub fn replace(lines: &mut Vec<String>, reminders: &[i32]) -> Result<(), CaldavError> {
     let Some(master) = master_event_start(lines) else {
-        return;
+        return Ok(());
     };
-    let alarms = |lines: &[String], start| {
-        let mut inside = false;
-        let mut alarms = component_lines(lines, start);
-        alarms.retain(|line| {
-            inside |= line.eq_ignore_ascii_case("BEGIN:VALARM");
-            let keep = inside;
-            inside &= !line.eq_ignore_ascii_case("END:VALARM");
-            keep
-        });
-        read(&alarms, None, None, true)
+    // One from the end or at a fixed moment is like no other.
+    let kinds = |event: &[String]| {
+        let mut kinds: Vec<_> = triggers(event)
+            .into_iter()
+            .map(|(head, value)| {
+                offset(value)
+                    .filter(|_| !is_from_end(head))
+                    .map_or_else(|| Err(format!("{head}:{value}")), Ok)
+            })
+            .collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        kinds
     };
-    let old = alarms(lines, master);
+    let old = kinds(&component_lines(lines, master));
     // Backwards, so that an edit does not move the components still to come.
     for start in (0..lines.len()).rev() {
-        if !lines[start].eq_ignore_ascii_case("BEGIN:VEVENT")
-            || (start != master && alarms(lines, start) != old)
-        {
+        if !lines[start].eq_ignore_ascii_case("BEGIN:VEVENT") {
             continue;
         }
         let mut event = component_lines(lines, start);
+        if start != master && kinds(&event) != old {
+            continue;
+        }
         let length = event.len();
         let mut inside = false;
         event.retain(|line| {
@@ -128,9 +141,15 @@ pub fn replace(lines: &mut Vec<String>, reminders: &[i32]) {
             inside &= !line.eq_ignore_ascii_case("END:VALARM");
             keep
         });
+        if inside {
+            return Err(CaldavError::InvalidInput(
+                "this calendar object is damaged: a reminder in it has no end".to_owned(),
+            ));
+        }
         event.extend(written(reminders));
         lines.splice(start + 1..=start + length, event);
     }
+    Ok(())
 }
 
 pub fn written(reminders: &[i32]) -> Vec<String> {
@@ -251,5 +270,30 @@ mod tests {
         let new = parse_ical_events(&patch_ics(&series, &patch).unwrap(), "");
         let reminders: Vec<_> = new.iter().map(|event| event.reminders.clone()).collect();
         assert_eq!(reminders, [vec![60], vec![60], vec![5]]);
+
+        // Neither can be compared with the series, so both stay.
+        for trigger in [
+            "TRIGGER;RELATED=END:-PT5M",
+            "TRIGGER;VALUE=DATE-TIME:20270118T080000Z",
+        ] {
+            let bare = series.replace("-PT15M", "-PT5M").replacen(
+                "BEGIN:VALARM\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n",
+                "",
+                1,
+            );
+            let bare = bare.replacen("TRIGGER:-PT5M", trigger, 1);
+            let new = patch_ics(&bare, &patch).unwrap();
+            assert!(new.contains(trigger), "{new}");
+        }
+    }
+
+    #[test]
+    fn a_reminder_without_an_end_is_not_replaced() {
+        let damaged = event("BEGIN:VALARM\r\nTRIGGER:-PT5M\r\n");
+        let patch = EventPatch {
+            reminders: Some(vec![10]),
+            ..EventPatch::default()
+        };
+        assert!(patch_ics(&damaged, &patch).is_err());
     }
 }

@@ -48,6 +48,10 @@ const MAX_DESCRIPTION_BYTES: usize = 256 * 1024;
 const MAX_LOCATION_BYTES: usize = 8 * 1024;
 pub use invitation::{Answer, Response, deletion_note};
 
+const MOVED_START: &str = "cannot change the start of this series like this: it has removed, added or \
+    edited occurrences (EXDATE, RDATE or RECURRENCE-ID), which would come back, stay at the old \
+    time or appear twice. A new time of day works, with the day and the time zone of the first \
+    occurrence as they are; for another day create a new series and delete this one";
 const MAX_ATTENDEES: usize = 200;
 const MAX_RECURRENCE_RULE_BYTES: usize = 2048;
 /// Events asked for in one `calendar-multiget`.
@@ -1260,7 +1264,14 @@ impl CaldavClient {
             })
             .buffered(FREE_BUSY_CONCURRENCY);
         while let Some((calendar_href, events)) = queries.next().await {
-            for event in events? {
+            let events = events?;
+            // Bob's answer says nothing about the time of Carol, whose calendar he reads.
+            let declined = email.filter(|email| events.iter().any(|e| e.is_declined_by(email)));
+            let email = match declined {
+                Some(email) if self.is_own(token, &calendar_href).await? => Some(email),
+                _ => None,
+            };
+            for event in events {
                 if event.status.as_deref() == Some("CANCELLED")
                     || event.transparency.as_deref() == Some("TRANSPARENT")
                     || email.is_some_and(|email| event.is_declined_by(email))
@@ -1297,6 +1308,12 @@ impl CaldavClient {
                 .then_with(|| left.end.cmp(&right.end))
         });
         Ok(busy)
+    }
+
+    /// Whether the calendar is one of the user, not one that somebody shares.
+    async fn is_own(&self, token: &str, calendar_href: &str) -> Result<bool, CaldavError> {
+        let home = self.discover(token).await?.calendar_home_href;
+        Ok(calendar_href.starts_with(&home))
     }
 
     pub fn evict(&self, token: &str) {
@@ -3071,7 +3088,7 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
 
     if let Some(reminders) = &patch.reminders {
         alarms::validate(reminders)?;
-        alarms::replace(&mut lines, reminders);
+        alarms::replace(&mut lines, reminders)?;
     }
     if let Some(summary) = &patch.summary {
         replace_event_property(
@@ -3160,16 +3177,8 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
                     .any(|event| event.is_override));
         if tied && (&before.start, &before.timezone) != (&after.start, &after.timezone) {
             let rule = new_rule.or(old_rule).unwrap_or_default();
-            moved = move_named_occurrences(&mut lines, &master, rule).ok_or_else(|| {
-                CaldavError::InvalidInput(
-                    "cannot change the start of this series like this: it has removed, added or \
-                 edited occurrences (EXDATE, RDATE or RECURRENCE-ID), which would come back, stay \
-                 at the old time or appear twice. A new time of day works, with the day and the \
-                 time zone of the first occurrence as they are; for another day create a new \
-                 series and delete this one"
-                        .to_owned(),
-                )
-            })?;
+            moved = move_named_occurrences(&mut lines, &master, rule)
+                .ok_or_else(|| CaldavError::InvalidInput(MOVED_START.to_owned()))?;
         }
     }
     if let Some(description) = &patch.description {
@@ -5057,8 +5066,24 @@ mod tests {
              ATTENDEE;PARTSTAT=DECLINED:mailto:Bob@kanjo.sg\r\n\
              ATTENDEE;PARTSTAT=ACCEPTED:mailto:carol@kanjo.sg",
         );
-        mount_events(&server, calendar, body).await;
+        mount_events(&server, calendar, body.clone()).await;
+        mount_events(&server, "/dav/cal/carol/default/", body).await;
+        let home = "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
+            <d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:current-user-principal>\
+            <d:href>/dav/pal/u/</d:href></d:current-user-principal><c:calendar-home-set>\
+            <d:href>/dav/cal/u/</d:href></c:calendar-home-set></d:prop></d:propstat></d:response>\
+            </d:multistatus>";
+        Mock::given(path("/.well-known/caldav"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(home))
+            .mount(&server)
+            .await;
         let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let shared = ["/dav/cal/carol/default/".to_owned()];
+        let bob = Some("bob@kanjo.sg");
+        let busy = client
+            .free_busy("t", &shared, "2026-08-01", "2026-08-02", bob)
+            .await;
+        assert_eq!(busy.unwrap().len(), 2);
         let hrefs = [calendar.to_owned()];
         for (email, count) in [
             (Some("bob@kanjo.sg"), 1),

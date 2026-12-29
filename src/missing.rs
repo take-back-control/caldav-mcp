@@ -37,8 +37,14 @@ pub fn wrong_arguments(
     }
     if !unknown.is_empty() {
         let names: Vec<_> = fields.keys().map(|name| format!("`{name}`")).collect();
+        // A strict tool may know second spellings that it does not list.
+        let has_no = if schema.contains_key("additionalProperties") {
+            "it does not list"
+        } else {
+            "it has no"
+        };
         parts.push(format!(
-            "{} did not run: it has no argument {}. Its arguments: {}.",
+            "{} did not run: {has_no} argument {}. Its arguments: {}.",
             tool.name,
             unknown.join(", "),
             names.join(", ")
@@ -305,7 +311,7 @@ mod tests {
         let text = answer.and_then(|answer| Some(answer.content[0].as_text()?.text.clone()));
         assert!(
             text.is_some_and(|text| text.contains("`body_text`\nsend did not run")
-                && text.contains("no argument `body`. Its arguments: `body_text`, `to`."))
+                && text.contains("not list argument `body`. Its arguments: `body_text`, `to`."))
         );
         let other_spelling = json!({"body_text": "Hi", "sendTo": "a"});
         assert!(wrong_arguments(Some(&tool), other_spelling.as_object()).is_none());

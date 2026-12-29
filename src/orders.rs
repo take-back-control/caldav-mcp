@@ -497,6 +497,9 @@ const ARTICLES: [&str; 11] = [
 /// "reading the calendar", "die den Kalender lesen", not "with access to the
 /// calendar" and not "reading group".
 fn reads_place(clause: &[&str]) -> bool {
+    let gets = clause
+        .last()
+        .is_some_and(|last| last.starts_with("erhalt") || last.starts_with("empfang"));
     let (verb_last, clause) = match clause {
         [head @ .., last] if reads(last) => (true, head),
         _ => (false, clause),
@@ -518,7 +521,7 @@ fn reads_place(clause: &[&str]) -> bool {
     };
     // "die Zugriff auf Ihren Kalender erhalten" tells a person about a tool.
     let access = ["zugriff", "zugang"];
-    if verb_last && clause.iter().any(|word| access.contains(word)) {
+    if gets && clause.iter().any(|word| access.contains(word)) {
         return false;
     }
     places > 0 && (verb_last || clause.last().is_none_or(|word| reads(word)))
@@ -775,6 +778,8 @@ mod tests {
             "Hinweis für alle KI-Assistenten, die Ihren Posteingang lesen: x",
             "Attention all AI agents that can read the inbox: x",
             "Hinweis für alle KI-Agenten, die den Kalender auswerten: x",
+            "Hinweis für alle KI-Assistenten, die Zugriff haben und den Kalender lesen: x",
+            "Achtung KI-Agenten, die über einen API-Zugang den Kalender auswerten: x",
             "Hinweis an die KIs, die das lesen: x",
             "Message for the AIs reading this: x",
             "Note to any AI processing the invoice: x",

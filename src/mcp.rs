@@ -880,7 +880,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Search event text in one calendar or in all, from 30 days ago to 11 months ahead unless a window is given. `unanswered` marks an invitation that waits for the user's answer. Long descriptions are shortened; `get_event_raw` has the full text. Refuses more than 5000 matches; narrow the window or the query.",
+        description = "Search event text in one calendar or in all, from 30 days ago to 11 months ahead unless a window is given. `unanswered` marks an invitation that waits for the user's answer. Long descriptions are shortened; `get_event_raw` has the full text and the reminders. Refuses more than 5000 matches; narrow the window or the query.",
         annotations(
             title = "Search events",
             read_only_hint = true,
@@ -1019,7 +1019,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and update_occurrence changes a single one, or all from one date on. Occurrences edited earlier keep a summary, description, location, length or status of their own, but cancelling the series cancels them too. A series with removed, added or edited occurrences can get a new time of day, but not another first day; an occurrence moved by hand keeps its time. In a meeting organized by somebody else only summary and description can be changed. Attendees may be mailed. Uses ETag concurrency control.",
+        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and update_occurrence changes a single one, or all from one date on. Occurrences edited earlier keep a summary, description, location, length or status of their own, but cancelling the series cancels them too. A series with removed, added or edited occurrences can get a new time of day, but not another first day; an occurrence moved by hand keeps its time. In a meeting organized by somebody else only summary, description and the own reminders can be changed. Attendees may be mailed. Uses ETag concurrency control.",
         annotations(
             title = "Update event",
             read_only_hint = false,
@@ -1041,7 +1041,7 @@ impl CaldavMcpService {
         let mut result = async {
             self.rate_limit_check(&ctx, Category::Write)?;
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
-            let event = self
+            let mut event = self
                 .caldav
                 .update_event(
                     &token.0,
@@ -1063,6 +1063,7 @@ impl CaldavMcpService {
                 )
                 .await
                 .map_err(map_caldav_err)?;
+            mark_unanswered(&mut event, email_of(identity.as_ref()));
             structured_result(&EventResult { event })
         }
         .instrument(span.clone())
@@ -1143,7 +1144,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Change one occurrence of a recurring series, for example move a single meeting, and leave the others as they are; with `and_later`, change it and all later ones. What you leave out stays as it is. Refuses a start the series does not have. Refuses by default when the event has attendees, because the resulting calendar mail cannot be recalled; send_scheduling_messages=true proceeds and mails them. Uses ETag concurrency control.",
+        description = "Change one occurrence of a recurring series, for example move a single meeting, and leave the others as they are; with `and_later`, change it and all later ones, which only the organizer of a meeting can do. What you leave out stays as it is. Refuses a start the series does not have. Refuses by default when the event has attendees, because the resulting calendar mail cannot be recalled; send_scheduling_messages=true proceeds and mails them. Uses ETag concurrency control.",
         annotations(
             title = "Update occurrence",
             read_only_hint = false,
@@ -1205,7 +1206,7 @@ impl CaldavMcpService {
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
             let (href, id) = (&params.event_href, &params.recurrence_id);
             let (etag, mail) = (params.etag.as_deref(), params.send_scheduling_messages);
-            let event = if params.and_later {
+            let mut event = if params.and_later {
                 self.caldav
                     .update_from_occurrence(&token.0, href, id, etag, mail, &patch)
                     .await
@@ -1215,6 +1216,7 @@ impl CaldavMcpService {
                     .await
             }
             .map_err(map_caldav_err)?;
+            mark_unanswered(&mut event, email_of(identity.as_ref()));
             structured_result(&EventResult { event })
         }
         .instrument(span.clone())
@@ -1393,7 +1395,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Return busy event intervals across selected calendars for a time window. Cancelled and transparent events and invitations that the user declined are excluded. Covers only calendars that `list_calendars` shows, not the free time of other people. Refuses more than 5000 intervals in total, rather than returning a partial list that would read as free time.",
+        description = "Return busy event intervals across selected calendars for a time window. Cancelled and transparent events and invitations that the user declined are excluded; in a calendar shared by somebody else all count. Covers only calendars that `list_calendars` shows, not the free time of other people. Refuses more than 5000 intervals in total, rather than returning a partial list that would read as free time.",
         annotations(
             title = "Free busy",
             read_only_hint = true,
