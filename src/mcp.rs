@@ -536,6 +536,21 @@ fn shorten_raw(raw: &mut RawEventResult) {
             dates.truncate(RAW_DATES);
         }
     }
+    // The master with its whole description, then as many changed dates as fit.
+    let all = raw.components.len();
+    let mut size = 0;
+    let fit = raw.components.iter().take_while(|event| {
+        let fits = size <= 2 * RAW_ICS;
+        size += serde_json::to_string(event).map_or(0, |text| text.len());
+        fits
+    });
+    let fit = fit.count();
+    if fit < all {
+        cut.push(format!(
+            "`components` has the first {fit} of {all} parts (the series and its changed dates)"
+        ));
+        raw.components.truncate(fit);
+    }
     if !cut.is_empty() {
         raw.shortened = Some(format!("{}; full=true returns all", cut.join("; ")));
     }
@@ -1541,6 +1556,29 @@ mod tests {
         let said = long.shortened.unwrap();
         assert!(said.contains("100000 characters"), "{said}");
         assert!(said.contains("first 100 of 4000 dates"), "{said}");
+    }
+
+    /// A series with a changed description on each of 500 dates gave a megabyte.
+    #[test]
+    fn many_changed_dates_are_cut_and_the_series_stays_whole() {
+        let changed = Event {
+            description: Some("x".repeat(2_000)),
+            ..Event::default()
+        };
+        let mut raw = RawEventResult {
+            shortened: None,
+            ics: String::new(),
+            etag: None,
+            components: vec![changed; 500],
+        };
+        raw.components[0].description = Some("y".repeat(50_000));
+        shorten_raw(&mut raw);
+        assert_eq!(raw.components.len(), 1);
+        assert_eq!(
+            raw.components[0].description.as_ref().unwrap().len(),
+            50_000
+        );
+        assert!(raw.shortened.unwrap().contains("first 1 of 500 parts"));
     }
 
     #[test]
