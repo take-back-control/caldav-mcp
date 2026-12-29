@@ -21,16 +21,17 @@ function zoned(text, timeZone) {
   try {
     const wall = Date.parse(text.slice(0, 19) + "Z"), format = new Intl.DateTimeFormat("sv-SE", { timeZone, dateStyle: "short", timeStyle: "medium" });
     const ahead = (at) => Date.parse(format.format(at).replace(" ", "T") + "Z") - at;
-    const at = wall - ahead(wall - ahead(wall));
-    // Where clocks jump over this time, the first one after it.
-    return new Date(at + Math.max(0, wall - at - ahead(at))).toISOString();
+    // The clocks may change on this day: the first of two equal times, and the first time after a jump.
+    const either = [wall - ahead(wall - DAY), wall - ahead(wall + DAY)];
+    return new Date(either.sort((a, b) => a - b).find((at) => at + ahead(at) === wall) ?? either[1]).toISOString();
   } catch { return text; }
 }
 /** The first and last day that were asked for, when the request names them, in the zone of the reader. */
 function asked() {
   const at = (text, back) => {
     const named = boundsZone();
-    if (named && /^\d{4}-\d\d-\d\d(T\d\d:\d\d(:\d\d)?)?$/.test(text || "")) text = zoned((text + (isDay(text) ? "T00:00:00" : ":00")).slice(0, 19), named);
+    text = (text || "").trim().replace(/^(\S+) (?=\d)/, "$1T");
+    if (named && /^\d{4}-\d\d-\d\d(T\d\d:\d\d(:\d\d(\.\d+)?)?)?$/.test(text)) text = zoned((text + (isDay(text) ? "T00:00:00" : ":00")).slice(0, 19), named);
     if (isDay(text)) return addDays(text, -back);
     const date = new Date(text || NaN);
     return isNaN(date) ? null : keyOf(new Date(date - back));

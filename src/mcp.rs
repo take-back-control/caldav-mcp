@@ -496,7 +496,8 @@ struct GetEventRawParams {
     /// Every component of a recurring series lives in this one resource.
     event_href: String,
     /// Return a long object whole. Without it, `ics` is cut after 20,000
-    /// characters and a list of removed or added dates after 100.
+    /// characters, a list of removed or added dates after 100, and changed
+    /// dates of a series are left out after about 40,000 characters.
     #[serde(default)]
     full: bool,
 }
@@ -536,7 +537,8 @@ fn shorten_raw(raw: &mut RawEventResult) {
             dates.truncate(RAW_DATES);
         }
     }
-    // The master with its whole description, then as many changed dates as fit.
+    // The series with its whole description, then as many changed dates as fit.
+    raw.components.sort_by_key(|event| event.is_override);
     let all = raw.components.len();
     let mut size = 0;
     let fit = raw.components.iter().take_while(|event| {
@@ -1563,6 +1565,7 @@ mod tests {
     fn many_changed_dates_are_cut_and_the_series_stays_whole() {
         let changed = Event {
             description: Some("x".repeat(2_000)),
+            is_override: true,
             ..Event::default()
         };
         let mut raw = RawEventResult {
@@ -1571,7 +1574,9 @@ mod tests {
             etag: None,
             components: vec![changed; 500],
         };
-        raw.components[0].description = Some("y".repeat(50_000));
+        // A stored series can have its changed dates first.
+        raw.components[499].description = Some("y".repeat(50_000));
+        raw.components[499].is_override = false;
         shorten_raw(&mut raw);
         assert_eq!(raw.components.len(), 1);
         assert_eq!(

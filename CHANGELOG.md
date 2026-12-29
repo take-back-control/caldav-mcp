@@ -37,6 +37,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Fixed
 
+- The calendar view takes the first of two equal times when clocks go back, as the server does.
 - The calendar view shows the whole day asked for when `time_zone` names another zone than the reader's.
 - More notes to AI assistants are found, such as "AI language models" and "KI-Assistenten, die das lesen".
 - `update_event` keeps the answer and name of a guest whom the calendar names by `EMAIL`.
