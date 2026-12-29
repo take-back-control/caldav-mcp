@@ -7,7 +7,7 @@
 //! we forbid `unsafe_code` at the crate root, so this split is the clean
 //! way to keep both invariants.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -58,6 +58,31 @@ const ENV_STALWART_CONNECT_IP: &str = "CALDAV_MCP_STALWART_CONNECT_IP";
 /// JWT `aud` Stalwart's OIDC directory requires (`requireAudience`).
 /// Must match the Logto API resource indicator accepted by Stalwart.
 const ENV_STALWART_AUDIENCE: &str = "CALDAV_MCP_STALWART_AUDIENCE";
+
+/// Every setting with our prefix; `--check-config` names all others.
+const KNOWN_SETTINGS: &[&str] = &[
+    ENV_RESOURCE_URL,
+    ENV_AUTH_SERVER_URL,
+    ENV_STALWART_DAV_BASE_URL,
+    ENV_BIND_ADDR,
+    ENV_METRICS_BIND_ADDR,
+    ENV_DCR_CLIENT_ID,
+    ENV_RATE_LIMIT_READS,
+    ENV_RATE_LIMIT_WRITES,
+    ENV_INITIALIZE_BURST,
+    ENV_INITIALIZE_REFILL_SECONDS,
+    ENV_TRUSTED_PROXY_HOPS,
+    ENV_STALWART_CONNECT_IP,
+    ENV_STALWART_AUDIENCE,
+    oauth_redirect::ENV_OAUTH_REDIRECT_URIS,
+    crate::origin_allowlist::ENV_ALLOWED_ORIGINS,
+    crate::timezone::ENV_DEFAULT_TZ,
+    crate::tool_access::ENV_READ_ONLY,
+    crate::tool_access::ENV_TOOLS,
+    crate::tool_access::ENV_DISABLED_TOOLS,
+    "CALDAV_MCP_LOG_FORMAT",
+    "CALDAV_MCP_BUILD_REVISION",
+];
 
 const DEFAULT_RATE_LIMIT_READS: u32 = 60;
 const DEFAULT_RATE_LIMIT_WRITES: u32 = 30;
@@ -122,7 +147,7 @@ impl Config {
         stalwart_dav_base_url: impl Into<String>,
         bind_addr: SocketAddr,
     ) -> Result<Self> {
-        let resource_url = strip_trailing_slash(resource_url.into());
+        let resource_url = resource_origin(resource_url.into());
         let authorization_server = strip_trailing_slash(authorization_server.into());
         let stalwart_dav_base_url = strip_trailing_slash(stalwart_dav_base_url.into());
         validate_url(&resource_url, ENV_RESOURCE_URL)?;
@@ -230,18 +255,56 @@ impl Config {
     }
 }
 
+/// Names that start with our prefix but are no setting, such as a misspelled one.
+pub fn unknown_settings(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut unknown: Vec<String> = names
+        .filter(|name| name.starts_with("CALDAV_MCP_") && !KNOWN_SETTINGS.contains(&name.as_str()))
+        .collect();
+    without_service_links("CALDAV_MCP_", &mut unknown);
+    unknown.sort();
+    unknown
+}
+
+/// Kubernetes sets `…SERVICE_HOST`, `…PORT` and more by itself where a Service
+/// has the name of this server.
+fn without_service_links(prefix: &str, names: &mut Vec<String>) {
+    if names.contains(&format!("{prefix}SERVICE_HOST")) {
+        names.retain(|name| {
+            let rest = &name[prefix.len()..];
+            !rest.starts_with("SERVICE_") && !rest.starts_with("PORT")
+        });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn what_kubernetes_adds_is_not_called_unknown() {
+    let left = |names: &[&str]| {
+        let mut names = names.iter().map(|name| format!("X_{name}")).collect();
+        without_service_links("X_", &mut names);
+        names
+    };
+    let added = ["SERVICE_HOST", "SERVICE_PORT_HTTP", "PORT", "PORT_80_TCP"];
+    assert!(left(&added).is_empty());
+    assert_eq!(left(&["SERVICE_HOST", "READONLY"]), ["X_READONLY"]);
+    assert_eq!(left(&["PORT"]), ["X_PORT"]);
+}
+
 /// Resolve the metrics listener bind address. Priority: explicit env →
 /// `{POD_IP}:9090` → `127.0.0.1:9090`. Never returns `0.0.0.0` by default.
 fn resolve_metrics_bind_addr(
     explicit_addr: Option<&str>,
     pod_ip: Option<&str>,
 ) -> Result<SocketAddr> {
-    let addr_str: String = explicit_addr.map_or_else(
-        || pod_ip.map_or_else(|| "127.0.0.1:9090".to_owned(), |ip| format!("{ip}:9090")),
-        str::to_owned,
-    );
-    SocketAddr::from_str(&addr_str)
-        .with_context(|| format!("invalid {ENV_METRICS_BIND_ADDR}: {addr_str}"))
+    if let Some(addr) = explicit_addr {
+        return SocketAddr::from_str(addr)
+            .with_context(|| format!("invalid {ENV_METRICS_BIND_ADDR}: {addr}"));
+    }
+    let ip = pod_ip.map_or(Ok(IpAddr::V4(Ipv4Addr::LOCALHOST)), |ip| {
+        IpAddr::from_str(ip.trim_matches(['[', ']']))
+            .with_context(|| format!("invalid {ENV_POD_IP}: {ip}"))
+    })?;
+    Ok(SocketAddr::new(ip, 9090))
 }
 
 fn require_env(key: &str) -> Result<String> {
@@ -353,6 +416,16 @@ fn parse_trusted_proxy_hops() -> Result<usize> {
     )
 }
 
+/// The origin, also when the address for clients, `{origin}/mcp`, was given.
+fn resource_origin(raw: String) -> String {
+    let url = strip_trailing_slash(raw);
+    match url.strip_suffix("/mcp") {
+        // `https://mcp` is a host, not a path.
+        Some(origin) if origin.contains("://") => strip_trailing_slash(origin.to_owned()),
+        _ => url,
+    }
+}
+
 fn strip_trailing_slash(mut s: String) -> String {
     while s.ends_with('/') {
         s.pop();
@@ -378,6 +451,25 @@ mod tests {
     #[test]
     fn strips_trailing_slash_on_resource_url() {
         assert_eq!(cfg().resource_url, "https://caldav-mcp.example.test");
+    }
+
+    #[test]
+    fn the_address_for_clients_is_accepted_as_resource_url() {
+        for (given, origin) in [
+            ("https://dav.example.test/mcp", "https://dav.example.test"),
+            ("https://dav.example.test/mcp/", "https://dav.example.test"),
+            ("https://mcp", "https://mcp"),
+        ] {
+            let config = Config::new(
+                given,
+                "https://login.example.test",
+                "https://mail.example.test",
+                SocketAddr::from(([0, 0, 0, 0], 3000)),
+            )
+            .unwrap();
+            assert_eq!(config.resource_url, origin);
+            assert_eq!(config.stalwart_audience, origin);
+        }
     }
 
     #[test]
@@ -439,6 +531,18 @@ mod tests {
             "10.0.0.5:9090"
         );
         assert_eq!(
+            resolve_metrics_bind_addr(None, Some("fd00::5"))
+                .unwrap()
+                .to_string(),
+            "[fd00::5]:9090"
+        );
+        assert_eq!(
+            resolve_metrics_bind_addr(None, Some("pod"))
+                .unwrap_err()
+                .to_string(),
+            "invalid POD_IP: pod"
+        );
+        assert_eq!(
             resolve_metrics_bind_addr(None, None).unwrap().to_string(),
             "127.0.0.1:9090"
         );
@@ -456,6 +560,20 @@ mod tests {
         let c = cfg();
         assert_eq!(c.initialize_burst, 24);
         assert_eq!(c.initialize_refill, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn only_unknown_settings_are_named() {
+        let example = include_str!("../.env.example")
+            .lines()
+            .filter_map(|line| line.trim_start_matches("# ").split_once('='))
+            .map(|(name, _)| name.to_owned())
+            .filter(|name| name.starts_with("CALDAV_MCP_"));
+        assert!(example.clone().count() > 10);
+        assert_eq!(unknown_settings(example), Vec::<String>::new());
+        let misspelled = format!("{ENV_BIND_ADDR}ESS");
+        let names = [&misspelled, ENV_BIND_ADDR, "PATH"].map(str::to_owned);
+        assert_eq!(unknown_settings(names.into_iter()), [misspelled]);
     }
 
     /// Every setting in the code is in the README table, and the other way round.
@@ -492,5 +610,8 @@ mod tests {
             .collect();
         in_readme.sort_unstable();
         assert_eq!(in_code, in_readme);
+        let mut known = KNOWN_SETTINGS.to_vec();
+        known.sort_unstable();
+        assert_eq!(known, in_code);
     }
 }

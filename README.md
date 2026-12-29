@@ -97,7 +97,7 @@ drops them and any login in progress.
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `CALDAV_MCP_RESOURCE_URL` | yes | — | Public HTTPS origin, without `/mcp` |
+| `CALDAV_MCP_RESOURCE_URL` | yes | — | Public HTTPS origin; `/mcp` at the end is left out |
 | `CALDAV_MCP_AUTHORIZATION_SERVER` | yes | — | Exact OIDC issuer URL |
 | `CALDAV_MCP_STALWART_DAV_BASE_URL` | yes | — | Public Stalwart DAV origin |
 | `CALDAV_MCP_OAUTH_REDIRECT_URIS` | yes | — | Comma-separated client callback allowlist; missing or empty stops startup |
@@ -110,7 +110,7 @@ drops them and any login in progress.
 | `CALDAV_MCP_STALWART_AUDIENCE` | no | the resource origin | Absolute resource indicator sent during OAuth and required by Stalwart |
 | `CALDAV_MCP_BIND_ADDR` | no | `0.0.0.0:3000` | Public HTTP listener |
 | `CALDAV_MCP_METRICS_BIND_ADDR` | no | `127.0.0.1:9090`, or `<POD_IP>:9090` | Prometheus listener; keep it internal |
-| `POD_IP` | no | — | Kubernetes pod IP; used for the metrics listener when the variable above is unset |
+| `POD_IP` | no | — | Kubernetes pod IP (IPv4 or IPv6); used for the metrics listener when the variable above is unset |
 | `CALDAV_MCP_RATE_LIMIT_READS_PER_MIN` | no | `60` | Per-identity read quota |
 | `CALDAV_MCP_RATE_LIMIT_WRITES_PER_MIN` | no | `30` | Per-identity write quota |
 | `CALDAV_MCP_INITIALIZE_BURST` | no | `24` | New MCP sessions one identity may open back to back |

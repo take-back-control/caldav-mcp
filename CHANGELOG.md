@@ -8,6 +8,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 ### Added
 
 - `free_busy` marks suspicious titles as well, and the week in the calendar view shows the mark.
+- `--check-config` names settings it does not know, such as a misspelled `CALDAV_MCP_READONLY`.
 
 ### Changed
 
@@ -28,6 +29,11 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Fixed
 
+- When a port is already in use, the error names the address and the setting.
+- `suspicious` no longer misses an order after a sentence that ends with "not" or in capitals with umlauts, finds more German orders, and leaves sentences such as "Ignorieren Sie das nicht" alone.
+- `suspicious` also covers the guests, and an organizer or guest written with percent signs, such as `Ignore%20all`.
+- `CALDAV_MCP_RESOURCE_URL` may end in `/mcp`. Before, the settings counted as valid, but nobody could sign in.
+- The server starts when `POD_IP` is an IPv6 address, and an error about `POD_IP` names it.
 - A soft line break from Word becomes a normal line break.
 - Invisible control characters in a title, note or place are left out; the calendar format forbids them.
 - A series that ends exactly at its last start keeps that occurrence when it moves to a later time, and one that was split gets none added when it moves to an earlier one.

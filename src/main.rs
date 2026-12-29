@@ -35,7 +35,7 @@ mod views;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{Method, Request, StatusCode};
@@ -99,12 +99,19 @@ async fn main() -> Result<()> {
     let metrics_bind_addr = config.metrics_bind_addr;
     let app = build_app(config)?;
 
-    let listener = TcpListener::bind(bind_addr).await?;
+    let listener = listen(bind_addr, "CALDAV_MCP_BIND_ADDR").await?;
     info!(%bind_addr, "caldav-mcp listening (public)");
 
-    let metrics_listener = TcpListener::bind(metrics_bind_addr).await?;
+    let metrics_listener = listen(metrics_bind_addr, "CALDAV_MCP_METRICS_BIND_ADDR").await?;
     info!(%metrics_bind_addr, "caldav-mcp metrics listening (internal)");
     serve(listener, app, metrics_listener).await
+}
+
+/// Opens the port. The error names the address and the setting it comes from.
+async fn listen(address: std::net::SocketAddr, setting: &str) -> Result<TcpListener> {
+    TcpListener::bind(address)
+        .await
+        .with_context(|| format!("cannot listen on {address} ({setting})"))
 }
 
 /// Values that were left as they are in `.env.example`.
@@ -137,6 +144,10 @@ fn check_config() -> Result<()> {
     // Also finds mistakes that only show when the parts are put together.
     drop(build_app(config.clone())?);
     println!("Settings are valid.");
+    let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
+    for name in config::unknown_settings(names) {
+        println!("Unknown setting, ignored: {name}");
+    }
     println!(
         "Address:    {}",
         oauth_metadata::mcp_resource(&config.resource_url)
@@ -449,6 +460,14 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_taken_port_is_named_with_its_setting() {
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = taken.local_addr().unwrap();
+        let error = listen(address, "SETTING").await.unwrap_err().to_string();
+        assert_eq!(error, format!("cannot listen on {address} (SETTING)"));
+    }
 
     #[test]
     fn example_values_are_found_by_name() {
