@@ -36,6 +36,8 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Fixed
 
+- `update_event` keeps the answer and name of a guest whom the calendar names by `EMAIL`.
+- A note to an AI that only looks like one, such as "Notes for language: …", is no longer marked as suspicious.
 - The note about a deleted invitation no longer says that the organizer knew of a refusal that was never sent.
 - **Security:** a note names the organizer only by a plain address. Before, the sender of an invitation could put own sentences there.
 - An open invitation is marked `unanswered` also when it names the user by `EMAIL` or twice.

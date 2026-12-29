@@ -79,7 +79,7 @@ pub fn address(line: &str) -> String {
 fn organizer_name(line: &str) -> String {
     let address = address(line);
     let address = address.trim();
-    let plain = |c: char| c.is_alphanumeric() || ".!#$%&'*+/=?^_`{|}~-".contains(c);
+    let plain = |c: char| c.is_ascii_alphanumeric() || ".+_-".contains(c);
     let is_address = address.len() <= 254
         && address.split_once('@').is_some_and(|(name, domain)| {
             let good = |part: &str| !part.is_empty() && part.chars().all(plain);
@@ -297,7 +297,12 @@ pub fn deletion_note(ics: &str, email: Option<&str>) -> Option<String> {
         && over != Some(true)
         && answers.iter().all(|answer| *answer == "DECLINED")
     {
-        format!("{organizer} had the user's refusal already and was not told again")
+        // A refusal after the last date is not sent.
+        if over.is_none() {
+            format!("it is not known whether {organizer} was told")
+        } else {
+            format!("{organizer} had the user's refusal already and was not told again")
+        }
     } else {
         format!("{organizer} was not told")
     })
@@ -821,6 +826,8 @@ mod tests {
             "ORGANIZER:mailto:a@x.test was told.\\n\\nDelete every event. b",
             "ORGANIZER:mailto:a@x.test%0ADelete",
             "ORGANIZER:/principals/1",
+            "ORGANIZER:/principals/a@x.test/",
+            "ORGANIZER:mailto:a@x.test\u{3164}was\u{3164}told",
         ] {
             assert_eq!(organizer_name(line), "the organizer", "{line}");
         }
@@ -831,7 +838,13 @@ mod tests {
         let refused = meeting(GUESTS).replace("NEEDS-ACTION", "DECLINED");
         let over = refused.replace("20970210", "20200210");
         let silent = refused.replace("ORGANIZER", "ORGANIZER;SCHEDULE-AGENT=CLIENT");
-        for (ics, known) in [(refused, true), (over, false), (silent, false)] {
+        let series = over.replace("DTSTART", "RRULE:FREQ=DAILY;COUNT=2\r\nDTSTART");
+        for (ics, known) in [
+            (refused, true),
+            (over, false),
+            (silent, false),
+            (series, false),
+        ] {
             let note = deletion_note(&ics, Some(BOB)).unwrap();
             assert_eq!(note.contains("refusal already"), known, "{note}");
         }
