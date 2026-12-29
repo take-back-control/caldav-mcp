@@ -14,7 +14,7 @@ for services you run or own.
 | `delete_event` | write · destructive · reaches others | Delete an event by href, optionally guarded by its ETag. For a recurring event this deletes the entire series. |
 | `delete_occurrence` | write · destructive · reaches others | Remove one occurrence from a recurring series in one conditional `PUT`. Refuses a start the series does not have, and by default an event with attendees; `send_scheduling_messages: true` proceeds and mails them. |
 | `free_busy` | read | Return busy event intervals across selected calendars for a time window. |
-| `get_event_raw` | read | Fetch a calendar object exactly as stored, with its ETag and every VEVENT it contains. |
+| `get_event_raw` | read | Fetch a calendar object as stored, with its ETag and every VEVENT it contains. A very long one is cut unless `full` is set. |
 | `list_calendars` | read | List every VEVENT-capable calendar belonging to the authenticated user. |
 | `list_events` | read | List events in a time window (default: the next seven days), in one calendar or in all, with the times in a zone you name. |
 | `respond_to_event` | write · destructive · reaches others | Accept, tentatively accept or decline an invitation, for one event, one occurrence or a whole series. The calendar server sends the answer to the organizer. |

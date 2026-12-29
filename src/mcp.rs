@@ -495,11 +495,58 @@ struct GetEventRawParams {
     /// Href of the calendar object, as returned in `href` by `list_events`.
     /// Every component of a recurring series lives in this one resource.
     event_href: String,
+    /// Return a long object whole. Without it, `ics` is cut after 20,000
+    /// characters and a list of removed or added dates after 100.
+    #[serde(default)]
+    full: bool,
+}
+
+/// How much of a long object [`shorten_raw`] keeps.
+const RAW_ICS: usize = 20_000;
+const RAW_DATES: usize = 100;
+
+/// Series that lost or gained very many single dates, and pictures in an event,
+/// would fill a whole chat. Says what is missing.
+fn shorten_raw(raw: &mut RawEventResult) {
+    let mut cut = Vec::new();
+    let length = raw.ics.chars().count();
+    if let Some((end, _)) = raw.ics.char_indices().nth(RAW_ICS) {
+        // Whole lines, unless one line is most of it.
+        let end = raw.ics[..end]
+            .rfind('\n')
+            .filter(|at| *at > end / 2)
+            .map_or(end, |at| at + 1);
+        raw.ics.truncate(end);
+        cut.push(format!(
+            "`ics` is only the start of {length} characters, no complete calendar object"
+        ));
+    }
+    let dates = raw.components.iter_mut().flat_map(|event| {
+        [
+            ("exdates", &mut event.exdates),
+            ("rdates", &mut event.rdates),
+        ]
+    });
+    for (name, dates) in dates {
+        if dates.len() > RAW_DATES {
+            cut.push(format!(
+                "`{name}` has the first {RAW_DATES} of {} dates",
+                dates.len()
+            ));
+            dates.truncate(RAW_DATES);
+        }
+    }
+    if !cut.is_empty() {
+        raw.shortened = Some(format!("{}; full=true returns all", cut.join("; ")));
+    }
 }
 
 #[derive(Debug, Serialize)]
 struct RawEventResult {
-    /// The calendar object exactly as stored.
+    /// What is missing from a long object.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shortened: Option<String>,
+    /// The calendar object as stored.
     ics: String,
     etag: Option<String>,
     /// Every `VEVENT` in the object: the master, then any overrides. Unlike
@@ -972,7 +1019,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Fetch a calendar object exactly as stored, with its ETag and every VEVENT it contains. Use this to read a recurring series: list_events returns server-expanded instances, which RFC 4791 requires to have RRULE, EXDATE and RDATE stripped, so the master's recurrence properties are only visible here.",
+        description = "Fetch a calendar object as stored, with its ETag and every VEVENT it contains. A very long one is cut and says so in `shortened`; `full` returns all. Use this to read a recurring series: list_events returns server-expanded instances, which RFC 4791 requires to have RRULE, EXDATE and RDATE stripped, so the master's recurrence properties are only visible here.",
         annotations(
             title = "Get event raw",
             read_only_hint = true,
@@ -1003,15 +1050,17 @@ impl CaldavMcpService {
                 mark_unanswered(event, email_of(identity.as_ref()));
             }
             let count = components.len();
+            let mut raw = RawEventResult {
+                shortened: None,
+                ics,
+                etag,
+                components,
+            };
+            if !params.full {
+                shorten_raw(&mut raw);
+            }
             Ok::<_, ErrorData>((
-                read_result(
-                    &RawEventResult {
-                        ics,
-                        etag,
-                        components,
-                    },
-                    "open this event in a calendar app",
-                ),
+                read_result(&raw, "open this event in a calendar app"),
                 count,
             ))
         }
@@ -1461,6 +1510,37 @@ mod tests {
             listed.events[0].description,
             Some(format!("議題\n{}…", "議".repeat(997)))
         );
+    }
+
+    #[test]
+    fn a_long_object_is_cut_and_says_so() {
+        let date = crate::caldav_client::RecurrenceDate {
+            value: "20270101T090000Z".to_owned(),
+            tzid: None,
+            is_date: false,
+        };
+        let raw = |lines: usize, dates: usize| {
+            let mut raw = RawEventResult {
+                shortened: None,
+                ics: "EXDATE:20270101T090000Z\r\n".repeat(lines),
+                etag: None,
+                components: vec![Event {
+                    exdates: vec![date.clone(); dates],
+                    ..Event::default()
+                }],
+            };
+            shorten_raw(&mut raw);
+            raw
+        };
+        let short = raw(100, 100);
+        assert_eq!(short.shortened, None);
+        assert_eq!(short.components[0].exdates.len(), 100);
+        let long = raw(4_000, 4_000);
+        assert!(long.ics.len() <= RAW_ICS && long.ics.ends_with("Z\r\n"));
+        assert_eq!(long.components[0].exdates.len(), 100);
+        let said = long.shortened.unwrap();
+        assert!(said.contains("100000 characters"), "{said}");
+        assert!(said.contains("first 100 of 4000 dates"), "{said}");
     }
 
     #[test]
