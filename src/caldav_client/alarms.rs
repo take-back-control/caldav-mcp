@@ -103,6 +103,44 @@ fn offset(trigger: &str) -> Option<TimeDelta> {
     )
 }
 
+/// Takes the reminders out of an event.
+fn remove(event: &mut Vec<String>) -> Result<(), CaldavError> {
+    let mut inside = false;
+    event.retain(|line| {
+        inside |= line.eq_ignore_ascii_case("BEGIN:VALARM");
+        let keep = !inside;
+        inside &= !line.eq_ignore_ascii_case("END:VALARM");
+        keep
+    });
+    if inside {
+        return Err(CaldavError::InvalidInput(
+            "this calendar object is damaged: a reminder in it has no end".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Gives the edited date at `start` the reminders of the series.
+pub fn like_series(lines: &mut Vec<String>, start: usize) -> Result<(), CaldavError> {
+    let Some(master) = master_event_start(lines) else {
+        return Ok(());
+    };
+    let mut inside = false;
+    let mut alarms = component_lines(lines, master);
+    alarms.retain(|line| {
+        inside |= line.eq_ignore_ascii_case("BEGIN:VALARM");
+        let keep = inside;
+        inside &= !line.eq_ignore_ascii_case("END:VALARM");
+        keep
+    });
+    let mut event = component_lines(lines, start);
+    let length = event.len();
+    remove(&mut event)?;
+    event.append(&mut alarms);
+    lines.splice(start + 1..=start + length, event);
+    Ok(())
+}
+
 /// Gives the series and every edited occurrence that has the same reminders as
 /// the series the new ones.
 pub fn replace(lines: &mut Vec<String>, reminders: &[i32]) -> Result<(), CaldavError> {
@@ -134,18 +172,7 @@ pub fn replace(lines: &mut Vec<String>, reminders: &[i32]) -> Result<(), CaldavE
             continue;
         }
         let length = event.len();
-        let mut inside = false;
-        event.retain(|line| {
-            inside |= line.eq_ignore_ascii_case("BEGIN:VALARM");
-            let keep = !inside;
-            inside &= !line.eq_ignore_ascii_case("END:VALARM");
-            keep
-        });
-        if inside {
-            return Err(CaldavError::InvalidInput(
-                "this calendar object is damaged: a reminder in it has no end".to_owned(),
-            ));
-        }
+        remove(&mut event)?;
         event.extend(written(reminders));
         lines.splice(start + 1..=start + length, event);
     }

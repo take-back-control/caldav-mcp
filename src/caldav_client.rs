@@ -759,28 +759,21 @@ impl CaldavClient {
         Ok(())
     }
 
-    /// The expansion has no reminders, so this asks for the stored events that
-    /// have one, and for no more of them than their times.
-    async fn add_reminders(
+    /// The stored events in a window that have a reminder, with their times only.
+    async fn events_with_reminders(
         &self,
         token: &str,
         calendar_href: &str,
-        start: &str,
-        end: &str,
-        events: &mut [Event],
-    ) -> Result<(), CaldavError> {
-        if events.is_empty() {
-            return Ok(());
-        }
-        let (start, end) = asked_window(start, end)?;
-        let (from, to) = with_utc_clock(start, end)?;
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Result<Vec<Event>, CaldavError> {
         let (from, to) = (format_dav_utc(from), format_dav_utc(to));
         let body = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
   <d:prop><c:calendar-data><c:comp name="VCALENDAR"><c:comp name="VEVENT">
     <c:prop name="DTSTART"/><c:prop name="DTEND"/><c:prop name="DURATION"/>
-    <c:prop name="RRULE"/><c:prop name="RECURRENCE-ID"/>
+    <c:prop name="RRULE"/><c:prop name="RDATE"/><c:prop name="RECURRENCE-ID"/>
     <c:comp name="VALARM"><c:prop name="ACTION"/><c:prop name="TRIGGER"/></c:comp>
   </c:comp></c:comp></c:calendar-data></d:prop>
   <c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT">
@@ -799,8 +792,46 @@ impl CaldavClient {
             )
             .await?;
         Self::require_success(&response)?;
-        let reminding = parse_events_xml(&response.body)?;
-        drop(response);
+        parse_events_xml(&response.body)
+    }
+
+    /// The expansion has no reminders, so this asks for the stored events that
+    /// have one, and for no more of them than their times.
+    async fn add_reminders(
+        &self,
+        token: &str,
+        calendar_href: &str,
+        start: &str,
+        end: &str,
+        events: &mut [Event],
+    ) -> Result<(), CaldavError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let (start, end) = asked_window(start, end)?;
+        let (from, to) = with_utc_clock(start, end)?;
+        let reminding = match self
+            .events_with_reminders(token, calendar_href, from, to)
+            .await
+        {
+            // As in `query_events`: too much only because more was asked for.
+            Err(CaldavError::ResultCapExceeded(_) | CaldavError::ResponseTooLarge)
+                if (from, to) != (start, end) =>
+            {
+                let mut found = Vec::new();
+                for (from, to) in [(start, end), (from, start), (end, to)] {
+                    if from < to {
+                        found.append(
+                            &mut self
+                                .events_with_reminders(token, calendar_href, from, to)
+                                .await?,
+                        );
+                    }
+                }
+                found
+            }
+            reminding => reminding?,
+        };
         let mut stored: HashMap<String, Vec<Event>> = HashMap::new();
         for event in reminding {
             stored.entry(event.href.clone()).or_default().push(event);
@@ -809,11 +840,21 @@ impl CaldavClient {
             let Some(components) = stored.get(&event.href) else {
                 continue;
             };
-            let own = components.iter().find(|component| {
-                component.is_override && component.recurrence_id == event.recurrence_id
-            });
+            let id = event.recurrence_id.as_deref().map(without_midnight);
+            let ids = components.iter().map(|one| (occurrence_id(one), one));
+            let own = ids
+                .clone()
+                .find(|(own, _)| own.is_some() && own.as_deref() == id);
+            // A change of one date and all later ones, as some programs store it.
+            let earlier = || {
+                ids.filter(|(from, one)| {
+                    one.recurrence_id_range.is_some() && from.is_some() && from.as_deref() <= id
+                })
+                .max_by(|(one, _), (other, _)| one.cmp(other))
+            };
             let master = || components.iter().find(|component| !component.is_override);
-            if let Some(component) = own.or_else(master) {
+            let component = own.or_else(earlier).map(|(_, one)| one).or_else(master);
+            if let Some(component) = component {
                 event.reminders.clone_from(&component.reminders);
             }
         }
@@ -1239,23 +1280,31 @@ impl CaldavClient {
     ) -> Result<Event, CaldavError> {
         let (ics, current_etag, _) = self.get_event_raw(token, event_href).await?;
         let updated_ics = patch_ics(&ics, patch)?;
+        let etag = etag.or(current_etag.as_deref());
+        self.write_change(token, event_href, etag, &ics, &updated_ics, patch)
+            .await
+    }
+
+    async fn write_change(
+        &self,
+        token: &str,
+        event_href: &str,
+        etag: Option<&str>,
+        ics: &str,
+        updated_ics: &str,
+        patch: &EventPatch,
+    ) -> Result<Event, CaldavError> {
         // Before the PUT, so that nothing can fail once the write is done.
-        let mut event = parse_ical_event(&updated_ics, event_href)?;
-        event.note = own_copy_note(&ics, &updated_ics, patch);
+        let mut event = parse_ical_event(updated_ics, event_href)?;
+        event.note = own_copy_note(ics, updated_ics, patch);
         if patch.recurrence_rule.is_some() {
-            event.edited_occurrences = parse_ical_events(&updated_ics, "")
+            event.edited_occurrences = parse_ical_events(updated_ics, "")
                 .into_iter()
                 .filter_map(|event| event.recurrence_id_value)
                 .collect();
         }
         let response = self
-            .conditional_write(
-                token,
-                Method::PUT,
-                event_href,
-                Some(&updated_ics),
-                etag.or(current_etag.as_deref()),
-            )
+            .conditional_write(token, Method::PUT, event_href, Some(updated_ics), etag)
             .await?;
         event.etag = response
             .headers
@@ -1833,6 +1882,28 @@ fn overlaps(event: &Event, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
 
 /// Turns an instance at midnight UTC back into a day if `stored`, the
 /// components of its object, says so.
+/// A day that the expansion wrote as midnight UTC, as the day again.
+fn without_midnight(id: &str) -> &str {
+    id.strip_suffix(UTC_MIDNIGHT).unwrap_or(id)
+}
+
+/// The date that a stored edit stands for, as the expansion names it: one
+/// without a zone is UTC there.
+fn occurrence_id(component: &Event) -> Option<String> {
+    let value = component.recurrence_id_value.clone()?;
+    let date = RecurrenceDate {
+        is_date: !value.contains('T'),
+        tzid: component.recurrence_id_tzid.clone(),
+        value,
+    };
+    let start = stored_start(&occurrence_property("RECURRENCE-ID", &date));
+    let id = start.map_or_else(
+        || component.recurrence_id.clone(),
+        |start| Some(render_temporal(&start)),
+    )?;
+    Some(without_midnight(&id).to_owned())
+}
+
 fn make_all_day(event: &mut Event, stored: &[Event]) {
     let day = |value: &String| value.strip_suffix(UTC_MIDNIGHT).map(ToOwned::to_owned);
     let occurrence = event.recurrence_id.as_ref().and_then(day);
@@ -3045,7 +3116,9 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
             all_lines,
             start_parsed.as_ref(),
             end_parsed.as_ref(),
-            property("RRULE").is_some() || property("RECURRENCE-ID").is_some(),
+            ["RRULE", "RDATE", "RECURRENCE-ID"]
+                .iter()
+                .any(|name| property(name).is_some()),
         ),
         edited_occurrences: Vec::new(),
         note: None,
@@ -6706,6 +6779,98 @@ mod tests {
         assert_eq!(reminders, [vec![30], vec![1440], vec![]]);
     }
 
+    /// Reminders of the dates that a server lists for a stored event.
+    async fn reminders_of(stored: &str, dates: &[&str]) -> Vec<Vec<i64>> {
+        let server = MockServer::start().await;
+        let xml = |ics: &str| {
+            format!(
+                "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
+                 <d:response><d:href>/c/s.ics</d:href><d:propstat><d:prop><c:calendar-data>\
+                 BEGIN:VCALENDAR\r\n{ics}END:VCALENDAR\r\n</c:calendar-data></d:prop>\
+                 </d:propstat></d:response></d:multistatus>"
+            )
+        };
+        let expanded: Vec<_> = dates
+            .iter()
+            .map(|date| {
+                let (id, start) = date.split_once('/').unwrap_or((date, date));
+                format!(
+                    "BEGIN:VEVENT\r\nRECURRENCE-ID:{id}\r\nDTSTART:{start}\r\n\
+                     DURATION:PT1H\r\nEND:VEVENT\r\n"
+                )
+            })
+            .collect();
+        for (asked, body) in [
+            ("VALARM", xml(stored)),
+            ("c:expand", xml(&expanded.concat())),
+            ("multiget", xml(stored)),
+        ] {
+            Mock::given(method("REPORT"))
+                .and(body_string_contains(asked))
+                .respond_with(ResponseTemplate::new(207).set_body_string(body))
+                .mount(&server)
+                .await;
+        }
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let events = client.list_events("t", Some("/c/"), "2026-08-01", "2026-08-31");
+        let events = events.await.unwrap();
+        events.into_iter().map(|event| event.reminders).collect()
+    }
+
+    fn reminding(lines: &str, trigger: &str) -> String {
+        format!(
+            "BEGIN:VEVENT\r\n{lines}\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\n\
+             TRIGGER{trigger}\r\nEND:VALARM\r\nEND:VEVENT\r\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_day_that_got_a_time_has_its_own_reminder() {
+        let stored = reminding(
+            "DTSTART;VALUE=DATE:20260801\r\nRRULE:FREQ=WEEKLY",
+            ":-PT60M",
+        ) + &reminding(
+            "RECURRENCE-ID;VALUE=DATE:20260808\r\nDTSTART;TZID=Asia/Singapore:20260808T090000",
+            ":-PT5M",
+        );
+        let dates = ["20260801T000000Z", "20260808T000000Z/20260808T010000Z"];
+        assert_eq!(reminders_of(&stored, &dates).await, [[60], [5]]);
+    }
+
+    #[tokio::test]
+    async fn a_date_without_a_zone_has_its_own_reminder() {
+        crate::timezone::TEST_TZ.set(Some("Asia/Singapore"));
+        let stored = reminding("DTSTART:20260803T090000\r\nRRULE:FREQ=WEEKLY", ":-PT60M")
+            + &reminding(
+                "RECURRENCE-ID:20260810T090000\r\nDTSTART:20260810T090000",
+                ":-PT5M",
+            );
+        let dates = ["20260803T090000Z", "20260810T090000Z"];
+        assert_eq!(reminders_of(&stored, &dates).await, [[60], [5]]);
+    }
+
+    #[tokio::test]
+    async fn a_change_of_all_later_dates_has_its_reminder_on_them() {
+        let stored = reminding("DTSTART:20260801T090000Z\r\nRRULE:FREQ=WEEKLY", ":-PT60M")
+            + &reminding(
+                "RECURRENCE-ID;RANGE=THISANDFUTURE:20260808T090000Z\r\nDTSTART:20260808T090000Z",
+                ":-PT5M",
+            );
+        let dates = ["20260801T090000Z", "20260808T090000Z", "20260815T090000Z"];
+        assert_eq!(reminders_of(&stored, &dates).await, [[60], [5], [5]]);
+    }
+
+    #[tokio::test]
+    async fn a_reminder_at_a_fixed_moment_belongs_to_no_added_date() {
+        let stored = reminding(
+            "DTSTART:20260801T090000Z\r\nRDATE:20260808T090000Z",
+            ";VALUE=DATE-TIME:20260801T083000Z",
+        );
+        let dates = ["20260801T090000Z", "20260808T090000Z"];
+        let none: [Vec<i64>; 2] = [vec![], vec![]];
+        assert_eq!(reminders_of(&stored, &dates).await, none);
+    }
+
     #[test]
     fn an_answer_has_the_clock_of_the_event() {
         let show = |start: &str| {
@@ -7596,11 +7761,10 @@ mod tests {
             .and(body_string_contains("calendar-query"))
             .respond_with(move |request: &wiremock::Request| {
                 let body = String::from_utf8_lossy(&request.body).into_owned();
-                if body.contains("VALARM") {
-                    return answer(String::new());
-                }
-                let start = body.split("start=\"").nth(2).unwrap()[..16].to_owned();
-                let end = body.split("end=\"").nth(2).unwrap()[..16].to_owned();
+                // The first time range is that of the expansion, if there is one.
+                let nth = if body.contains("VALARM") { 1 } else { 2 };
+                let start = body.split("start=\"").nth(nth).unwrap()[..16].to_owned();
+                let end = body.split("end=\"").nth(nth).unwrap()[..16].to_owned();
                 let read =
                     |value: &str| NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%SZ").unwrap();
                 if (read(&end) - read(&start)).num_hours() > limit {

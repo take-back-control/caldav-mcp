@@ -3,17 +3,19 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, Datelike as _, NaiveDate, NaiveDateTime, TimeDelta, Utc, Weekday};
+use chrono::{
+    DateTime, Datelike as _, NaiveDate, NaiveDateTime, TimeDelta, TimeZone as _, Utc, Weekday,
+};
 use reqwest::Method;
 
 use super::{
     CaldavClient, CaldavError, Event, EventPatch, MAX_WINDOW_DAYS, MOVED_START, Occurrence,
-    RecurrenceDate, Temporal, ask_guests_again, date_like, direct_event_properties, end_of_day,
-    escape_ical, event_components, event_from_lines, event_lines, find_occurrence, format_dav_utc,
-    generate_uid, is_until, last_day, local_time, master_at, master_event_start, moved_end,
-    normalize_etag, occurrence_property, other_organizer, parameter_value, parse_ical_events,
-    parse_ical_temporal, parse_input_temporal, parse_timezone, patch_ics, properties,
-    recurrence_dates, refuse_nested_events, refuse_scheduling, remove_overrides, render_temporal,
+    RecurrenceDate, Temporal, alarms, ask_guests_again, date_like, direct_event_properties,
+    end_of_day, escape_ical, event_components, event_from_lines, event_lines, find_occurrence,
+    format_dav_utc, generate_uid, is_until, last_day, local_time, master_at, master_event_start,
+    moved_end, normalize_etag, occurrence_property, other_organizer, parameter_value,
+    parse_ical_events, parse_input_temporal, patch_ics, properties, recurrence_dates,
+    refuse_nested_events, refuse_scheduling, remove_overrides, render_temporal,
     replace_event_property, replace_property_at, series_occurrence, show_in_own_zone,
     split_property, stored_start, temporal_to_utc, touch_component, unfold_ical_lines,
     varies_in_a_day,
@@ -58,10 +60,18 @@ impl CaldavClient {
         self.require_occurrence(token, event_href, &ics, &lines, &occurrence)
             .await?;
         let etag = etag.or(current_etag.as_deref());
+        let cut = Cut {
+            date: series_occurrence(&lines, recurrence_id)?,
+            start: occurrence.start.clone(),
+        };
         if moment(&occurrence.start) <= series.first {
             // From the first date on is the whole series.
-            return self.update_event(token, event_href, etag, patch).await;
+            let changed = series.whole(&lines, &cut, &occurrence, patch)?;
+            return self
+                .write_change(token, event_href, etag, &ics, &changed, patch)
+                .await;
         }
+        cut.refuse_unclear(&lines, &series)?;
         let rest = match series.count {
             Some(count) if patch.recurrence_rule.is_none() => {
                 let before = self
@@ -71,11 +81,6 @@ impl CaldavClient {
             }
             _ => None,
         };
-        let cut = Cut {
-            date: series_occurrence(&lines, recurrence_id)?,
-            start: occurrence.start.clone(),
-        };
-        cut.refuse_unclear(&lines)?;
         let uid = generate_uid();
         let later = series.later(&lines, &cut, &occurrence, rest, &uid, patch)?;
         let earlier = series.earlier(lines.clone(), &cut);
@@ -128,30 +133,7 @@ impl CaldavClient {
         occurrence: &Occurrence,
     ) -> Result<u32, CaldavError> {
         let until = moment(&occurrence.start);
-        let local = |at: DateTime<Utc>| at.with_timezone(&series.zone).naive_local();
-        // A start in the hour that the clocks skip has only a local time.
-        let named = |line: &str| {
-            let own = local_time(line).filter(|(zone, _)| Some(*zone) == series.tzid.as_deref());
-            own.map(|(_, time)| time)
-                .or_else(|| stored_start(line).map(|start| local(moment(&start))))
-        };
-        let removed: Vec<_> = recurrence_dates(&event_lines(lines), "EXDATE")
-            .iter()
-            .filter_map(|date| named(&occurrence_property("EXDATE", date)))
-            .collect();
-        let edited: Vec<_> = recurrence_ids(lines)
-            .iter()
-            .filter_map(|line| named(line))
-            .collect();
-        let first = local(series.first);
-        // An earlier rule may have left some that this one does not make.
-        let fits = |start: &&NaiveDateTime| fits(&series.rule, first, **start);
-        let mut starts: HashSet<NaiveDateTime> = removed
-            .iter()
-            .chain(&edited)
-            .filter(fits)
-            .copied()
-            .collect();
+        let mut listed = Vec::new();
         let calendar = event_href
             .trim_end_matches('/')
             .rsplit_once('/')
@@ -166,14 +148,13 @@ impl CaldavClient {
             let events = self
                 .query_events(token, &format!("{calendar}/"), &text(from), &text(to))
                 .await?;
-            starts.extend(
+            listed.extend(
                 events
                     .iter()
                     .filter(|event| event.uid == occurrence.uid)
                     .filter_map(|event| event.recurrence_id.as_ref().or(event.start.as_ref()))
                     .filter_map(|start| parse_input_temporal(start, "UTC").ok())
-                    .map(|start| local(moment(&start)))
-                    .filter(|start| !edited.contains(start) || fits(&start)),
+                    .map(|start| moment(&start)),
             );
             from = to;
         }
@@ -183,11 +164,7 @@ impl CaldavClient {
                  remaining dates cannot be counted; send recurrence_rule for the new part"
             )));
         }
-        let before = starts
-            .iter()
-            .filter(|start| (first..local(until)).contains(*start))
-            .count();
-        Ok(u32::try_from(before).unwrap_or(u32::MAX))
+        Ok(series.used(lines, &listed, until))
     }
 }
 
@@ -198,6 +175,8 @@ struct Series {
     count: Option<u32>,
     zone: chrono_tz::Tz,
     tzid: Option<String>,
+    /// The time of day as stored, none for days.
+    clock: Option<String>,
     /// Its times have no zone at all.
     floating: bool,
 }
@@ -220,7 +199,15 @@ impl Cut {
         (zone == own_zone).then_some(time >= own)
     }
 
-    fn refuse_unclear(&self, lines: &[String]) -> Result<(), CaldavError> {
+    fn refuse_unclear(&self, lines: &[String], series: &Series) -> Result<(), CaldavError> {
+        let clock = |value: &str| Some(value.trim_end_matches('Z').split_once('T')?.1.to_owned());
+        if clock(&self.date.value) != series.clock && !varies_in_a_day(&series.rule) {
+            return Err(CaldavError::InvalidInput(
+                "nothing was changed: on that day the clocks skip the hour of this series, so its \
+                 later dates would get another time. Choose the date before or after it"
+                    .to_owned(),
+            ));
+        }
         let removed = recurrence_dates(&event_lines(lines), "EXDATE");
         let unclear = removed
             .iter()
@@ -277,8 +264,57 @@ impl Series {
                 .and_then(crate::timezone::named_zone)
                 .unwrap_or(chrono_tz::UTC),
             tzid: tzid.map(ToOwned::to_owned),
+            clock: start
+                .and_then(|(_, value)| value.trim().split_once('T'))
+                .map(|(_, clock)| clock.trim_end_matches('Z').to_owned()),
             floating,
         })
+    }
+
+    /// How many dates before `until` count for `COUNT`: those that the server
+    /// lists, and the removed ones.
+    fn used(&self, lines: &[String], listed: &[DateTime<Utc>], until: DateTime<Utc>) -> u32 {
+        let local = |at: DateTime<Utc>| at.with_timezone(&self.zone).naive_local();
+        let first = local(self.first);
+        let named = |line: &str| {
+            let own = local_time(line).filter(|(zone, _)| Some(*zone) == self.tzid.as_deref());
+            if let Some((_, time)) = own {
+                return Some((instant(self.zone, time)?, time));
+            }
+            let at = moment(&stored_start(line)?);
+            Some((at, local(at)))
+        };
+        // An earlier rule may have left some that this one does not make.
+        let (made, left): (Vec<_>, Vec<_>) = recurrence_dates(&event_lines(lines), "EXDATE")
+            .iter()
+            .map(|date| occurrence_property("EXDATE", date))
+            .chain(recurrence_ids(lines))
+            .filter_map(|line| named(&line))
+            .partition(|(_, time)| fits(&self.rule, first, *time));
+        let mut starts: HashSet<_> = listed.iter().copied().collect();
+        starts.retain(|start| !left.iter().any(|(other, _)| other == start));
+        starts.extend(made.iter().map(|(at, _)| *at));
+        let before = starts
+            .iter()
+            .filter(|start| (self.first..until).contains(*start))
+            .count();
+        u32::try_from(before).unwrap_or(u32::MAX)
+    }
+
+    /// The change for all dates, when it begins with the first one.
+    fn whole(
+        &self,
+        lines: &[String],
+        cut: &Cut,
+        occurrence: &Occurrence,
+        patch: &EventPatch,
+    ) -> Result<String, CaldavError> {
+        let mut lines = lines.to_vec();
+        like_series(&mut lines, cut, occurrence, patch)?;
+        let before = format!("{}\r\n", lines.join("\r\n"));
+        let changed = patch_ics(&before, patch)?;
+        self.refuse_other_day(&before, &changed, patch)?;
+        self.with_last_date(&before, changed, patch)
     }
 
     /// The series up to the date before `cut`.
@@ -319,9 +355,7 @@ impl Series {
         patch: &EventPatch,
     ) -> Result<String, CaldavError> {
         let mut lines = lines.to_vec();
-        if patch.start.is_some() || patch.end.is_some() {
-            put_back(&mut lines, cut, occurrence, patch)?;
-        }
+        like_series(&mut lines, cut, occurrence, patch)?;
         let is_later = |line: &str| cut.is_later(line) == Some(true);
         keep_removed_dates(&mut lines, is_later);
         remove_overrides(&mut lines, |line| !is_later(line));
@@ -386,32 +420,29 @@ impl Series {
         let (Some(old), Some(new)) = (old, new) else {
             return Ok(changed);
         };
+        // Each half in its own zone: there the series has one time of day.
         let read = |line: &str| {
             let (head, value) = split_property(line)?;
-            parse_ical_temporal(head, value)
+            let start = stored_start(line)?;
+            let zone = parameter_value(head, "TZID").unwrap_or("UTC").to_owned();
+            let day = NaiveDate::parse_from_str(value.get(..8)?, "%Y%m%d").ok()?;
+            Some((start, zone, day))
         };
-        let end = match (read(&old), read(&new)) {
-            (Some(old), Some(new)) if old == new => return Ok(changed),
-            (Some(Temporal::Date(old)), Some(Temporal::Date(new))) => {
-                NaiveDate::parse_from_str(until.get(6..14).unwrap_or_default(), "%Y%m%d")
-                    .ok()
-                    .and_then(|day| day.checked_add_signed(new - old))
-                    .map(|day| day.format("%Y%m%d").to_string())
-            }
-            (Some(Temporal::Instant(old)), Some(Temporal::Instant(new_start))) => {
-                let zone = split_property(&new)
-                    .and_then(|(head, _)| parameter_value(head, "TZID"))
-                    .unwrap_or("UTC");
-                let tz = parse_timezone(zone)?;
-                let day = |at: DateTime<Utc>| at.with_timezone(&tz).date_naive();
-                last_day(&until[6..], &Temporal::Instant(old), zone)
-                    .and_then(|last| last.checked_add_signed(day(new_start) - day(old)))
-                    .map(|last| end_of_day(last, zone))
-                    .transpose()?
-            }
-            _ => return Ok(changed),
+        let (Some((old, old_zone, from)), Some((new, zone, to))) = (read(&old), read(&new)) else {
+            return Ok(changed);
         };
-        let Some(end) = end else { return Ok(changed) };
+        if from == to {
+            return Ok(changed);
+        }
+        let last = last_day(&until[6..], &old, &old_zone)
+            .and_then(|last| last.checked_add_signed(to - from));
+        let Some(last) = last else {
+            return Ok(changed);
+        };
+        let end = match new {
+            Temporal::Date(_) => last.format("%Y%m%d").to_string(),
+            Temporal::Instant(_) => end_of_day(last, &zone)?,
+        };
         let rule = self.rule.replacen(until, &format!("UNTIL={end}"), 1);
         let mut lines = unfold_ical_lines(&changed);
         replace_event_property(&mut lines, "RRULE", vec![format!("RRULE:{rule}")]);
@@ -474,9 +505,19 @@ fn start_line(ics: &str) -> Option<String> {
     properties(&master, "DTSTART").into_iter().next()
 }
 
-/// A date that was moved earlier gets the times of the series again: the new
-/// times in `patch` are meant for it first of all.
-fn put_back(
+/// The moment of a local time. One that the clocks skip counts from before the
+/// change, as RFC 5545 has it.
+fn instant(zone: chrono_tz::Tz, time: NaiveDateTime) -> Option<DateTime<Utc>> {
+    let before = TimeDelta::hours(3);
+    let at = |time| zone.from_local_datetime(&time).earliest();
+    at(time)
+        .or_else(|| Some(at(time - before)? + before))
+        .map(|at| at.to_utc())
+}
+
+/// The date that the change begins with loses what was its own, as far as the
+/// change is about it. A later one keeps it.
+fn like_series(
     lines: &mut Vec<String>,
     cut: &Cut,
     occurrence: &Occurrence,
@@ -485,8 +526,39 @@ fn put_back(
     let Some(at) = occurrence.position else {
         return Ok(());
     };
-    let mut own = event_from_lines(&occurrence.component, String::new());
-    if patch.start.is_none() && own.start.as_ref() != Some(&render_temporal(&cut.start)) {
+    if patch.start.is_some() || patch.end.is_some() {
+        put_back(lines, at, cut, occurrence, patch)?;
+    }
+    let master = direct_event_properties(&event_lines(lines));
+    for (name, patched) in [
+        ("SUMMARY", patch.summary.is_some()),
+        ("DESCRIPTION", patch.description.is_some()),
+        ("LOCATION", patch.location.is_some()),
+        ("STATUS", patch.status.is_some()),
+    ] {
+        if patched {
+            replace_property_at(lines, at, name, properties(&master, name));
+        }
+    }
+    if patch.reminders.is_some() {
+        alarms::like_series(lines, at)?;
+    }
+    Ok(())
+}
+
+/// A date that was moved earlier gets the times of the series again: the new
+/// times in `patch` are meant for it first of all.
+fn put_back(
+    lines: &mut Vec<String>,
+    at: usize,
+    cut: &Cut,
+    occurrence: &Occurrence,
+    patch: &EventPatch,
+) -> Result<(), CaldavError> {
+    let start = properties(&direct_event_properties(&occurrence.component), "DTSTART");
+    let start = start.first().and_then(|line| stored_start(line));
+    if patch.start.is_none() && start.as_ref() != Some(&cut.start) {
+        let mut own = event_from_lines(&occurrence.component, String::new());
         show_in_own_zone(&mut own);
         return Err(CaldavError::InvalidInput(format!(
             "this date was moved to {}, unlike the series. Send start as well, so that it is \
@@ -624,7 +696,7 @@ mod tests {
             date: series_occurrence(&lines, id)?,
             start: occurrence.start.clone(),
         };
-        cut.refuse_unclear(&lines)?;
+        cut.refuse_unclear(&lines, &series)?;
         let later = series.later(&lines, &cut, &occurrence, rest, "new", patch)?;
         Ok((series.earlier(lines, &cut), later))
     }
@@ -781,6 +853,155 @@ mod tests {
         let patch = at("2027-02-11", Some("2027-02-12"));
         let (_, later) = halves(&days, "20270209", None, &patch).unwrap();
         assert!(later.contains("UNTIL=20270318"), "{later}");
+    }
+
+    fn whole(ics: &str, id: &str, patch: &EventPatch) -> Result<String, CaldavError> {
+        let lines = unfold_ical_lines(ics);
+        let occurrence = find_occurrence(&lines, id)?;
+        let cut = Cut {
+            date: series_occurrence(&lines, id)?,
+            start: occurrence.start.clone(),
+        };
+        Series::read(&lines, patch)?.whole(&lines, &cut, &occurrence, patch)
+    }
+
+    #[test]
+    fn the_last_date_stays_in_another_zone() {
+        // Both end after the clocks changed.
+        let mut patch = at("2027-06-08T11:00", None);
+        patch.timezone = Some("Europe/Berlin".to_owned());
+        let rule = "RRULE:FREQ=WEEKLY;UNTIL=20271214T083000Z";
+        let (_, later) = halves(
+            &simple(":20270601T083000Z", rule),
+            "20270608T083000Z",
+            None,
+            &patch,
+        )
+        .unwrap();
+        assert!(later.contains("UNTIL=20271214T225959Z"), "{later}");
+        let mut patch = at("2027-02-10T10:00", None);
+        patch.timezone = Some("Asia/Singapore".to_owned());
+        let evening = simple(
+            ";TZID=America/New_York:20270105T200000",
+            "RRULE:FREQ=WEEKLY;UNTIL=20270616T000000Z",
+        );
+        let (_, later) = halves(&evening, "20270209T200000", None, &patch).unwrap();
+        assert!(later.contains("UNTIL=20270616T155959Z"), "{later}");
+        // A day becomes a time on the next day.
+        let days = simple(";VALUE=DATE:20270112", "RRULE:FREQ=WEEKLY;UNTIL=20270316")
+            .replace("DURATION:PT15M\r\n", "");
+        let mut patch = at("2027-02-10T10:00", Some("2027-02-10T11:00"));
+        patch.timezone = Some("Asia/Singapore".to_owned());
+        let (_, later) = halves(&days, "20270209", None, &patch).unwrap();
+        assert!(later.contains("UNTIL=20270317T155959Z"), "{later}");
+    }
+
+    #[test]
+    fn a_change_from_the_first_date_on_is_as_careful() {
+        let zone = ";TZID=Asia/Singapore:20270112T093000";
+        let id = "20270112T093000";
+        let next_day = at("2027-01-13T09:30", None);
+        let named = simple(zone, "RRULE:FREQ=WEEKLY;BYDAY=TU;UNTIL=20270316T013000Z");
+        assert!(whole(&named, id, &next_day).is_err());
+        let weekly = simple(zone, "RRULE:FREQ=WEEKLY;UNTIL=20270316T013000Z");
+        let changed = whole(&weekly, id, &next_day).unwrap();
+        assert!(changed.contains("UNTIL=20270317T155959Z"), "{changed}");
+        let edited = weekly.replace(
+            "END:VCALENDAR",
+            "BEGIN:VEVENT\r\nUID:a\r\nRECURRENCE-ID;TZID=Asia/Singapore:20270112T093000\r\n\
+             DTSTART;TZID=Asia/Singapore:20270112T110000\r\nDURATION:PT15M\r\nEND:VEVENT\r\n\
+             END:VCALENDAR",
+        );
+        let changed = whole(&edited, id, &at("2027-01-12T14:00", None)).unwrap();
+        assert!(
+            !changed.contains("T110000") && changed.contains("T140000"),
+            "{changed}"
+        );
+    }
+
+    #[test]
+    fn the_date_that_was_named_gets_the_new_values() {
+        let own = SERIES.replace(
+            "20270223T111500\r\nSUMMARY:Stand-up",
+            "20270223T111500\r\nSUMMARY:Own\r\nBEGIN:VALARM\r\nTRIGGER:-PT1H\r\nEND:VALARM",
+        );
+        let patch = EventPatch {
+            summary: Some("New".to_owned()),
+            reminders: Some(vec![20]),
+            ..EventPatch::default()
+        };
+        let (_, later) = halves(&own, "20270223T093000", Some(4), &patch).unwrap();
+        assert!(
+            !later.contains("Own") && !later.contains("-PT1H"),
+            "{later}"
+        );
+        assert_eq!(later.matches("SUMMARY:New").count(), 2);
+        assert_eq!(later.matches("TRIGGER:-PT20M").count(), 2);
+        // Named by an earlier date, this one keeps its own.
+        let (_, later) = halves(&own, ID, Some(6), &patch).unwrap();
+        assert!(
+            later.contains("SUMMARY:Own") && later.contains("-PT1H"),
+            "{later}"
+        );
+    }
+
+    #[test]
+    fn a_series_is_not_divided_in_the_skipped_hour() {
+        let daily = simple(";TZID=Europe/Berlin:20270320T023000", "RRULE:FREQ=DAILY");
+        let patch = EventPatch {
+            summary: Some("B".to_owned()),
+            ..EventPatch::default()
+        };
+        let error = halves(&daily, "20270328T013000Z", None, &patch).unwrap_err();
+        assert!(error.to_string().contains("clocks skip"), "{error}");
+    }
+
+    #[test]
+    fn each_moment_counts_once_when_the_clocks_change() {
+        let used = |ics: &str, listed: &[&str], until: &str| {
+            let at = |text: &&str| {
+                let time = NaiveDateTime::parse_from_str(text, "%Y%m%dT%H%M%SZ");
+                time.unwrap().and_utc()
+            };
+            let lines = unfold_ical_lines(ics);
+            let listed: Vec<_> = listed.iter().map(at).collect();
+            let series = Series::read(&lines, &EventPatch::default()).unwrap();
+            series.used(&lines, &listed, at(&until))
+        };
+        let daily = simple(
+            ";TZID=Europe/Berlin:20270327T023000",
+            "RRULE:FREQ=DAILY;COUNT=10\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\n\
+             RECURRENCE-ID;TZID=Europe/Berlin:20270328T023000\r\nSUMMARY:B",
+        );
+        let listed = ["20270327T013000Z", "20270328T013000Z", "20270329T003000Z"];
+        assert_eq!(used(&daily, &listed, "20270330T003000Z"), 3);
+        let hourly = simple(
+            ";TZID=Europe/Berlin:20271031T000000",
+            "RRULE:FREQ=HOURLY;COUNT=10",
+        );
+        let listed = [
+            "20271030T220000Z",
+            "20271030T230000Z",
+            "20271031T000000Z",
+            "20271031T010000Z",
+        ];
+        assert_eq!(used(&hourly, &listed, "20271031T020000Z"), 4);
+    }
+
+    #[test]
+    fn an_edited_date_without_a_zone_was_not_moved() {
+        crate::timezone::TEST_TZ.set(Some("Europe/Berlin"));
+        let floating = simple(
+            ":20270112T093000",
+            "RRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:a\r\n\
+             RECURRENCE-ID:20270209T093000\r\nDTSTART:20270209T093000\r\nDURATION:PT15M",
+        );
+        let patch = EventPatch {
+            end: Some("2027-02-09T11:30".to_owned()),
+            ..EventPatch::default()
+        };
+        let result = halves(&floating, ID, None, &patch);
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[test]
