@@ -282,6 +282,9 @@ struct CalendarsResult {
 
 #[derive(Debug, Serialize)]
 struct EventsResult {
+    /// The IANA name, when `time_zone` was given by another name, such as a Windows one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_zone: Option<&'static str>,
     events: Vec<Event>,
 }
 
@@ -376,6 +379,12 @@ fn zone_or_default(name: Option<&str>) -> Result<(chrono_tz::Tz, bool), ErrorDat
         })
 }
 
+/// The name of `zone`, when it was asked for by another one.
+fn renamed(asked: Option<&str>, zone: chrono_tz::Tz) -> Option<&'static str> {
+    let asked = asked.map(str::trim).filter(|name| !name.is_empty())?;
+    (asked != zone.name()).then(|| zone.name())
+}
+
 /// Writes the times of `events` in `zone`. Days stay days.
 fn show_in(events: &mut [Event], zone: chrono_tz::Tz) {
     for time in events
@@ -415,7 +424,10 @@ fn listed(mut events: Vec<Event>, email: Option<&str>) -> EventsResult {
             event.description_shortened = true;
         }
     }
-    EventsResult { events }
+    EventsResult {
+        events,
+        time_zone: None,
+    }
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -813,10 +825,9 @@ impl CaldavMcpService {
                 show_in(&mut events, zone);
             }
             let count = events.len();
-            let result = read_result(
-                &listed(events, email_of(identity.as_ref())),
-                "narrow the time window",
-            );
+            let mut listed = listed(events, email_of(identity.as_ref()));
+            listed.time_zone = renamed(params.time_zone.as_deref(), zone);
+            let result = read_result(&listed, "narrow the time window");
             Ok::<_, ErrorData>((result, count))
         }
         .instrument(span.clone())
@@ -887,10 +898,9 @@ impl CaldavMcpService {
                 show_in(&mut events, zone);
             }
             let count = events.len();
-            let result = read_result(
-                &listed(events, email_of(identity.as_ref())),
-                "narrow the time window or the query",
-            );
+            let mut listed = listed(events, email_of(identity.as_ref()));
+            listed.time_zone = renamed(params.time_zone.as_deref(), zone);
+            let result = read_result(&listed, "narrow the time window or the query");
             Ok::<_, ErrorData>((result, count))
         }
         .instrument(span.clone())
@@ -1608,6 +1618,11 @@ mod tests {
         assert_eq!(events[0].end.as_deref(), Some("2027-03-28T03:30:00+02:00"));
         assert_eq!(events[1].start.as_deref(), Some("2027-03-28"));
         assert!(!zone_or_default(Some("")).unwrap().1);
+        let windows = Some("W. Europe Standard Time");
+        let (berlin, _) = zone_or_default(windows).unwrap();
+        assert_eq!(super::renamed(windows, berlin), Some("Europe/Berlin"));
+        assert_eq!(super::renamed(Some("Europe/Berlin "), berlin), None);
+        assert_eq!(super::renamed(None, berlin), None);
         assert!(zone_or_default(Some("Berlin")).is_err());
     }
 

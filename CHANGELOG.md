@@ -37,6 +37,8 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Fixed
 
+- The calendar view shows the whole day also when `time_zone` has a Windows name.
+- Notes to "AIs", and notes to an assistant about an invoice or a thread, are marked; headings about AI that handles calendars or content are not.
 - The calendar view takes the first of two equal times when clocks go back, as the server does.
 - The calendar view shows the whole day asked for when `time_zone` names another zone than the reader's.
 - More notes to AI assistants are found, such as "AI language models" and "KI-Assistenten, die das lesen".

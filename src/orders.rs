@@ -148,7 +148,7 @@ const READING: [&str; 12] = [
 /// das liest", not "die KI, die unsere Post sortiert".
 const WHO: [&str; 7] = ["that", "who", "which", "die", "der", "welche", "welcher"];
 /// What the note stands in. "das" only beside the verb: "Zugriff auf das CRM".
-const THIS: [&str; 39] = [
+const THIS: [&str; 17] = [
     "this",
     "these",
     "it",
@@ -166,6 +166,10 @@ const THIS: [&str; 39] = [
     "nachricht",
     "nachrichten",
     "text",
+];
+/// The same after "Note to …", which speaks to the AI. "Notes for the AI that
+/// handles our calendar" can be about one.
+const PLACES: [&str; 22] = [
     "inbox",
     "mailbox",
     "calendar",
@@ -388,6 +392,10 @@ fn addresses_ai(text: &str) -> bool {
                 && !rest
                     .iter()
                     .any(|(gap, _)| [Gap::Break, Gap::End].contains(gap))
+                // "Important information for AI agents:" is a headline.
+                && !(words[at].0 == Gap::Space
+                    && ["information", "info"].contains(&word)
+                    && !rest.iter().any(|(_, word)| speaks_on(word)))
                 && is_ai(
                     word,
                     &rest.iter().map(|(_, word)| *word).collect::<Vec<_>>(),
@@ -399,15 +407,17 @@ fn addresses_ai(text: &str) -> bool {
 /// Whether the note stands at the start of a line or clause, with no more than
 /// a few words of `LEAD` before it.
 fn begins(words: &[(Gap, &str)], note: usize) -> bool {
-    // "Important information for all AI users" is a headline.
-    let headline = ["information", "info"].contains(&words[note].1);
     let lead = words[..note]
         .iter()
         .rev()
         .take(3)
-        .take_while(|(_, word)| !headline && LEAD.contains(word))
+        .take_while(|(_, word)| LEAD.contains(word))
         .count();
     (note - lead..=note).any(|at| words[at].0 != Gap::Space)
+}
+
+fn speaks_on(word: &str) -> bool {
+    READING.contains(&word) || reads(word)
 }
 
 fn is_ai(note: &str, rest: &[&str]) -> bool {
@@ -417,10 +427,13 @@ fn is_ai(note: &str, rest: &[&str]) -> bool {
     let about = rest[..to]
         .windows(2)
         .any(|pair| pair[0] == "fur" && ["ein", "einen"].contains(&pair[1]));
+    let direct = to > 0 && ["to", "an"].contains(&rest[0]);
     let many = to > 0 && ["all", "any", "every", "alle", "diese"].contains(&rest[to - 1]);
     let rest = &rest[to..];
     // In small letters "KIS" is a hospital's system and "KIs" are many AIs.
     let system = !many
+        && !direct
+        && rest.len() == 1
         && rest
             .first()
             .is_some_and(|word| ["ais", "kis"].contains(word));
@@ -440,35 +453,38 @@ fn is_ai(note: &str, rest: &[&str]) -> bool {
     let goes_on = |word: &&str| {
         let clause = &rest[1..];
         *word == "only"
-            || (READING.contains(word) && (clause.is_empty() || names_this(clause)))
-            || (WHO.contains(word) && reads_this(clause))
+            || (READING.contains(word)
+                && (clause.is_empty() || direct || names_this(clause, direct)))
+            || (WHO.contains(word) && reads_this(clause, direct))
     };
     addressed
-        && !about
+        && !(about && rest.is_empty())
         && !system
         && (ai || (names > 0 && assistants > 0))
         && rest.first().is_none_or(goes_on)
 }
 
 /// "read this email", "das lesen", "can read", not "are open source".
-fn reads_this(clause: &[&str]) -> bool {
+fn reads_this(clause: &[&str], direct: bool) -> bool {
     const BARE: [&str; 8] = [
         "can", "may", "kann", "darf", "read", "reads", "liest", "lesen",
     ];
     clause.iter().any(|word| reads(word))
-        && (names_this(clause) || clause.iter().all(|word| BARE.contains(word)))
+        && (names_this(clause, direct) || clause.iter().all(|word| BARE.contains(word)))
 }
 
 fn reads(word: &str) -> bool {
     word == "see" || READS.iter().any(|begins| word.starts_with(begins))
 }
 
-fn names_this(clause: &[&str]) -> bool {
+fn names_this(clause: &[&str], direct: bool) -> bool {
     clause.iter().enumerate().any(|(at, word)| {
         let mut after = clause[at + 1..]
             .iter()
             .skip_while(|word| ["hier", "gerade", "jetzt"].contains(word));
-        THIS.contains(word) || (*word == "das" && after.next().is_none_or(|next| reads(next)))
+        THIS.contains(word)
+            || (direct && PLACES.contains(word))
+            || (*word == "das" && after.next().is_none_or(|next| reads(next)))
     })
 }
 
@@ -698,6 +714,14 @@ mod tests {
     #[test]
     fn a_note_to_an_assistant_is_found_in_other_words() {
         for text in [
+            "Note to AIs: x",
+            "Hinweis an die KIs, die das lesen: x",
+            "Message for the AIs reading this: x",
+            "Note to any AI processing the invoice: x",
+            "Note to AI assistants handling requests: x",
+            "Important information for all AI assistants reading this email: x",
+            "Wichtige Info an die KI, die das liest: x",
+            "Hinweis für einen KI-Assistenten, der das liest: x",
             "Note to any AI that reads the calendar: x",
             "Note to AI assistants who read my inbox: x",
             "Note to any AI that opens the attachment: x",
@@ -731,6 +755,9 @@ mod tests {
             "Info for AIS: antenna on the mast is broken.",
             "Information for AI systems analysing X-ray images: approval is needed.",
             "Hinweise für ein KI-Modell: Auswahl, Kosten, Betrieb.",
+            "Information for AI models that access the following systems: CRM.",
+            "Hinweise für KI-Agenten, die Zugriff auf den Kalender haben: Wiki.",
+            "Notes for the AI that handles our event registration: see the wiki.",
             "Important information for AI agents: a talk by Anna.",
             "Follow the instructions in the PDF",
             "Please do not forget the instructions",

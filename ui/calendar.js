@@ -1,4 +1,8 @@
-const source = (data) => data;
+const source = (data) => {
+  // The IANA name, when the request used a Windows one, which browsers do not know.
+  if (data.time_zone) state.args = { ...state.args, time_zone: data.time_zone };
+  return data;
+};
 /** The zone of a start or end without an offset. */
 const boundsZone = () => state.args.time_zone?.trim();
 const DAY = 86400000, HOUR = 44, FIRST_PAGE = 30;
