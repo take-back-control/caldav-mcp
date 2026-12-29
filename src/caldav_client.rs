@@ -44,7 +44,7 @@ const MAX_WINDOW_DAYS: i64 = 366;
 const MAX_SUMMARY_BYTES: usize = 1024;
 const MAX_DESCRIPTION_BYTES: usize = 256 * 1024;
 const MAX_LOCATION_BYTES: usize = 8 * 1024;
-pub use invitation::{Answer, Response};
+pub use invitation::{Answer, Response, deletion_note};
 
 const MAX_ATTENDEES: usize = 200;
 const MAX_RECURRENCE_RULE_BYTES: usize = 2048;
@@ -163,7 +163,7 @@ pub struct Calendar {
 #[allow(clippy::struct_excessive_bools)]
 pub struct Event {
     pub href: String,
-    /// Name of its calendar, when more than one calendar was asked.
+    /// Name of its calendar, when there is more than one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub calendar: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -741,7 +741,7 @@ impl CaldavClient {
     }
 
     /// Those events of all calendars that `keep` accepts, in order of time, each
-    /// with its calendar's name. Refuses once they are too many, so that no
+    /// with its calendar's name if there are several. Refuses once they are too many, so that no
     /// more than a few calendars are in memory at a time.
     async fn query_all(
         &self,
@@ -752,6 +752,7 @@ impl CaldavClient {
         keep: impl Fn(&Event) -> bool + Sync,
     ) -> Result<Vec<Event>, CaldavError> {
         let calendars = self.list_calendars(token).await?;
+        let several = calendars.len() > 1;
         let mut found = Vec::new();
         let mut bytes = 0;
         let keep = &keep;
@@ -768,7 +769,7 @@ impl CaldavClient {
             for event in events? {
                 bytes += text_bytes(&event);
                 found.push(Event {
-                    calendar: Some(name.clone()),
+                    calendar: several.then(|| name.clone()),
                     ..event
                 });
             }
@@ -1167,16 +1168,17 @@ impl CaldavClient {
         Ok(event)
     }
 
+    /// Returns the object that was deleted.
     pub async fn delete_event(
         &self,
         token: &str,
         event_href: &str,
         etag: Option<&str>,
-    ) -> Result<(), CaldavError> {
+    ) -> Result<String, CaldavError> {
         // A same-origin href is not enough evidence that DELETE targets an
         // event: WebDAV DELETE on a collection can be recursive. This read
         // refuses anything without a VEVENT.
-        let (_, current_etag, _) = self.get_event_raw(token, event_href).await?;
+        let (ics, current_etag, _) = self.get_event_raw(token, event_href).await?;
         self.conditional_write(
             token,
             Method::DELETE,
@@ -1185,7 +1187,7 @@ impl CaldavClient {
             etag.or(current_etag.as_deref()),
         )
         .await?;
-        Ok(())
+        Ok(ics)
     }
 
     pub async fn free_busy(

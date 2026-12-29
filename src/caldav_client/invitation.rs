@@ -140,6 +140,13 @@ fn is_series(event: &[String]) -> bool {
         .any(|name| !properties(event, name).is_empty())
 }
 
+fn is_cancelled(event: &[String]) -> bool {
+    properties(event, "STATUS").iter().any(|line| {
+        split_property(line)
+            .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("CANCELLED"))
+    })
+}
+
 /// Who gets the answer.
 struct Organizer {
     address: String,
@@ -169,11 +176,7 @@ fn organizer(event: &[String], email: &str) -> Result<Organizer, CaldavError> {
              calendar app"
         ));
     }
-    let cancelled = properties(event, "STATUS").iter().any(|line| {
-        split_property(line)
-            .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("CANCELLED"))
-    });
-    if cancelled {
+    if is_cancelled(event) {
         return invalid("the organizer cancelled this meeting, so there is nothing to answer");
     }
     Ok(Organizer {
@@ -194,25 +197,89 @@ fn note(organizer: &Organizer, lines: &[String], series: &[String]) -> String {
              answers, so {address} does not hear about it"
         );
     }
+    match is_over(&[event_components(lines), event_components(series)].concat()) {
+        Some(false) => format!("the calendar server sends this answer to {address}"),
+        None => format!(
+            "the calendar server sends this answer to {address}, unless the last date of the \
+             series is over"
+        ),
+        Some(true) => format!(
+            "saved in the user's calendar only: the meeting is over, and the calendar server sends \
+             no answers for that, so {address} does not hear about it"
+        ),
+    }
+}
+
+/// Whether the last date is over; `None` when only the rule of a series tells.
+fn is_over(components: &[Vec<String>]) -> Option<bool> {
     let now = Utc::now();
-    let components = [event_components(lines), event_components(series)].concat();
     let ahead = components.iter().any(|event| {
         let event = event_from_lines(event, String::new());
         event.start.is_none() || overlaps(&event, now, DateTime::<Utc>::MAX_UTC)
     });
     if ahead {
-        format!("the calendar server sends this answer to {address}")
+        Some(false)
     } else if components.iter().any(|event| is_series(event)) {
-        format!(
-            "the calendar server sends this answer to {address}, unless the last date of the \
-             series is over"
-        )
+        None
     } else {
-        format!(
-            "saved in the user's calendar only: the meeting is over, and the calendar server sends \
-             no answers for that, so {address} does not hear about it"
-        )
+        Some(true)
     }
+}
+
+/// Who hears that the object `ics` was deleted; `None` for an event
+/// without other people. The server declines for a guest who said yes or maybe
+/// and otherwise tells the organizer nothing.
+pub fn deletion_note(ics: &str, email: Option<&str>) -> Option<String> {
+    let email = email.unwrap_or_default().trim();
+    let components = event_components(&unfold_ical_lines(ics));
+    let line = components
+        .iter()
+        .find_map(|event| properties(event, "ORGANIZER").into_iter().next())?;
+    let others = components.iter().any(|event| {
+        properties(event, "ATTENDEE")
+            .iter()
+            .any(|guest| !is_own(guest, email))
+    });
+    let own = is_own(&line, email);
+    if own && !others {
+        return None;
+    }
+    let server_sends = split_property(&line)
+        .and_then(|(head, _)| parameter_value(head, "SCHEDULE-AGENT"))
+        .is_none_or(|agent| agent.eq_ignore_ascii_case("SERVER"));
+    let answers: Vec<_> = components
+        .iter()
+        .filter_map(|event| own_answer(event, email))
+        .collect();
+    let over = is_over(&components);
+    let organizer = address(&line);
+    let unless = if over.is_none() {
+        ", unless the last date of the series is over"
+    } else {
+        ""
+    };
+    Some(if own {
+        if server_sends && over != Some(true) {
+            format!("the calendar server tells the guests that the meeting is cancelled{unless}")
+        } else {
+            "the guests were not told".to_owned()
+        }
+    } else if components.iter().all(|event| is_cancelled(event)) {
+        format!("{organizer} had cancelled this meeting already")
+    } else if answers.is_empty() {
+        format!("it is not known whether {organizer}, the organizer, was told")
+    } else if server_sends
+        && over != Some(true)
+        && answers
+            .iter()
+            .any(|answer| ["ACCEPTED", "TENTATIVE"].contains(answer))
+    {
+        format!("the calendar server tells {organizer} that the user declines{unless}")
+    } else if answers.iter().all(|answer| *answer == "DECLINED") {
+        format!("{organizer} had the user's refusal already and was not told again")
+    } else {
+        format!("{organizer}, the organizer, was not told")
+    })
 }
 
 const UNCHANGED: &str = "the invitation already shows this answer, so nothing was changed or sent";
@@ -662,6 +729,39 @@ mod tests {
         let answered = all(&ics, Response::Accept, true).unwrap();
         assert!(answered.ics.is_none());
         assert!(answered.note.contains("2026-08-08T01:00:00Z (declined)"));
+    }
+
+    #[test]
+    fn a_deletion_says_who_hears_of_it() {
+        let note = |ics: &str, email| deletion_note(ics, email);
+        let guest = |answer: &str| meeting(&GUESTS.replace("NEEDS-ACTION", answer));
+        let bob = |ics: &str| note(ics, Some(BOB)).unwrap();
+        for answer in ["ACCEPTED", "TENTATIVE"] {
+            assert!(bob(&guest(answer)).contains("user declines"));
+        }
+        assert!(bob(&guest("NEEDS-ACTION")).ends_with("was not told"));
+        assert!(bob(&guest("DECLINED")).contains("already"));
+        let cancelled = format!(
+            "{}STATUS:CANCELLED\r\n",
+            GUESTS.replace("NEEDS-ACTION", "ACCEPTED")
+        );
+        assert!(bob(&meeting(&cancelled)).contains("cancelled this meeting already"));
+        // One date of a series was accepted.
+        assert!(bob(&series("ACCEPTED").replace("202608", "209708")).contains("user declines"));
+        assert!(bob(&series("ACCEPTED").replace("202608", "202008")).contains("unless"));
+        assert!(bob(&guest("ACCEPTED").replace("20970210", "20200210")).ends_with("not told"));
+        let agent = guest("ACCEPTED").replace("ORGANIZER;", "ORGANIZER;SCHEDULE-AGENT=CLIENT;");
+        assert!(bob(&agent).ends_with("not told"));
+        let alice = note(&guest("ACCEPTED"), Some("alice@kanjo.sg")).unwrap();
+        assert!(alice.contains("cancelled"), "{alice}");
+        for stranger in [None, Some("dan@kanjo.sg")] {
+            assert!(
+                note(&guest("ACCEPTED"), stranger)
+                    .unwrap()
+                    .contains("not known")
+            );
+        }
+        assert_eq!(note(&meeting(""), Some(BOB)), None);
     }
 
     /// The sender writes every line of an invitation.

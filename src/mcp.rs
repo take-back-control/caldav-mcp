@@ -22,7 +22,7 @@ use crate::audit::{self, outcome};
 use crate::auth::AccessToken;
 use crate::caldav_client::{
     Answer, BusyInterval, CaldavClient, CaldavError, Calendar, Event, EventPatch, NewEvent,
-    RecurrenceDate, Response, window,
+    RecurrenceDate, Response, deletion_note, window,
 };
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
 use crate::missing::{short_errors, wrong_arguments};
@@ -294,6 +294,9 @@ struct EventResult {
 struct DeleteResult {
     deleted: bool,
     event_href: String,
+    /// Whether other people hear about it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -354,6 +357,10 @@ fn email_of(identity: Option<&AuthenticatedIdentity>) -> Option<&str> {
 fn listed(mut events: Vec<Event>, email: Option<&str>) -> EventsResult {
     for event in &mut events {
         mark_unanswered(event, email);
+        // A list repeats every date of a series. `href` and `recurrence_id_value`
+        // are what the other tools take.
+        event.uid = None;
+        event.recurrence_id = None;
         if let Some(text) = &mut event.description
             && let Some((cut, _)) = text.char_indices().nth(LISTED_DESCRIPTION)
         {
@@ -1165,7 +1172,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Delete an event by href, optionally guarded by its ETag. For a recurring event this deletes the entire series; use delete_occurrence to remove one occurrence. Attendees may be mailed: a meeting of your own is cancelled for them, and one you accepted is declined. An invitation without an answer is deleted without telling the organizer; if they should know, decline it with respond_to_event first.",
+        description = "Delete an event by href, optionally guarded by its ETag. For a recurring event this deletes the entire series; use delete_occurrence to remove one occurrence. Attendees may be mailed: a meeting of your own is cancelled for them, and one you accepted is declined. An invitation without an answer is deleted without telling the organizer; if they should know, decline it with respond_to_event first. `note` says whether anybody hears about it.",
         annotations(
             title = "Delete event",
             read_only_hint = false,
@@ -1187,13 +1194,15 @@ impl CaldavMcpService {
         let mut result = async {
             self.rate_limit_check(&ctx, Category::Write)?;
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
-            self.caldav
+            let ics = self
+                .caldav
                 .delete_event(&token.0, &params.event_href, params.etag.as_deref())
                 .await
                 .map_err(map_caldav_err)?;
             structured_result(&DeleteResult {
                 deleted: true,
                 event_href: params.event_href,
+                note: deletion_note(&ics, email_of(identity.as_ref())),
             })
         }
         .instrument(span.clone())

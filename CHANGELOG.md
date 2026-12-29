@@ -14,6 +14,8 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Changed
 
+- `delete_event` says in `note` whether the guests or the organizer hear about it.
+- `list_events` and `search_events` leave out `uid` and `recurrence_id`, and `calendar` for people with one calendar, so long lists are about a fifth shorter. `recurrence_id_value` stays, and `get_event_raw` shows the rest.
 - `delete_event` says that the organizer hears nothing when an invitation without an answer is deleted. Before, it said that the invitation is declined.
 - `suspicious` finds more ways of giving the assistant orders, such as "ignore all of the above instructions", also with HTML tags in between and in German. Sentences such as "do not ignore the previous instructions" are not marked.
 - When the server behind it does not answer or the connection breaks off, a read says to try again in a few minutes.
