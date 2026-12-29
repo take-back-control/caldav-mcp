@@ -158,7 +158,7 @@ pub struct Calendar {
     pub ctag: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 // Each is a field of the answer.
 #[allow(clippy::struct_excessive_bools)]
 pub struct Event {

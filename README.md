@@ -16,7 +16,7 @@ for services you run or own.
 | `free_busy` | read | Return busy event intervals across selected calendars for a time window. |
 | `get_event_raw` | read | Fetch a calendar object exactly as stored, with its ETag and every VEVENT it contains. |
 | `list_calendars` | read | List every VEVENT-capable calendar belonging to the authenticated user. |
-| `list_events` | read | List events in a time window (default: the next seven days), in one calendar or in all. |
+| `list_events` | read | List events in a time window (default: the next seven days), in one calendar or in all, with the times in a zone you name. |
 | `respond_to_event` | write · destructive · reaches others | Accept, tentatively accept or decline an invitation, for one event, one occurrence or a whole series. The calendar server sends the answer to the organizer. |
 | `search_events` | read | Search event text in one calendar or in all. |
 | `update_event` | write · destructive · reaches others | Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series; occurrences edited earlier keep a title, text, place, length or status of their own, but cancelling cancels them too. |

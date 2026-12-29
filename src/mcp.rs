@@ -315,6 +315,10 @@ struct ListEventsParams {
     /// Exclusive window end, in the same forms. Defaults to seven days after `start`.
     #[serde(default)]
     end: Option<String>,
+    /// IANA zone, such as `Europe/Berlin`: offset-free `start` and `end` are read in it, and
+    /// the event times come back in it. Without it, the server default zone and UTC times.
+    #[serde(default)]
+    time_zone: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -331,6 +335,10 @@ struct SearchEventsParams {
     /// Words that must all occur in summary, description, location, organizer, or attendees.
     /// Order, case and accents do not matter.
     query: String,
+    /// IANA zone, such as `Europe/Berlin`: offset-free `start` and `end` are read in it, and
+    /// the event times come back in it. Without it, the server default zone and UTC times.
+    #[serde(default)]
+    time_zone: Option<String>,
 }
 
 /// A list gives the beginning of a long description. Meeting invitations
@@ -352,6 +360,35 @@ fn mark_unanswered(event: &mut Event, email: Option<&str>) {
 
 fn email_of(identity: Option<&AuthenticatedIdentity>) -> Option<&str> {
     identity.and_then(|value| value.email.as_deref())
+}
+
+/// The zone that a caller named, and the default without one.
+fn zone_or_default(name: Option<&str>) -> Result<(chrono_tz::Tz, bool), ErrorData> {
+    let named = name.map(str::trim).filter(|name| !name.is_empty());
+    let zone = named.unwrap_or_else(|| crate::timezone::default_timezone());
+    crate::timezone::named_zone(zone)
+        .map(|zone| (zone, named.is_some()))
+        .ok_or_else(|| {
+            ErrorData::invalid_params(
+                "time_zone must be an IANA name such as `Europe/Berlin`",
+                None,
+            )
+        })
+}
+
+/// Writes the times of `events` in `zone`. Days stay days.
+fn show_in(events: &mut [Event], zone: chrono_tz::Tz) {
+    for time in events
+        .iter_mut()
+        .flat_map(|event| [&mut event.start, &mut event.end])
+        .flatten()
+    {
+        if let Ok(at) = chrono::DateTime::parse_from_rfc3339(time) {
+            *time = at
+                .with_timezone(&zone)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        }
+    }
 }
 
 fn listed(mut events: Vec<Event>, email: Option<&str>) -> EventsResult {
@@ -698,12 +735,19 @@ impl CaldavMcpService {
         let (mut result, count) = async {
             self.rate_limit_check(&ctx, Category::Read)?;
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
-            let (start, end) = window(params.start, params.end, 0, 7).map_err(map_caldav_err)?;
-            let events = self
-                .caldav
-                .list_events(&token.0, params.calendar_href.as_deref(), &start, &end)
-                .await
-                .map_err(map_caldav_err)?;
+            let (zone, named) = zone_or_default(params.time_zone.as_deref())?;
+            let mut events = crate::timezone::in_zone(zone, async {
+                let (start, end) =
+                    window(params.start, params.end, 0, 7).map_err(map_caldav_err)?;
+                self.caldav
+                    .list_events(&token.0, params.calendar_href.as_deref(), &start, &end)
+                    .await
+                    .map_err(map_caldav_err)
+            })
+            .await?;
+            if named {
+                show_in(&mut events, zone);
+            }
             let count = events.len();
             let result = read_result(
                 &listed(events, email_of(identity.as_ref())),
@@ -759,18 +803,25 @@ impl CaldavMcpService {
                 ));
             }
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
-            let (start, end) = window(params.start, params.end, 30, 365).map_err(map_caldav_err)?;
-            let events = self
-                .caldav
-                .search_events(
-                    &token.0,
-                    params.calendar_href.as_deref(),
-                    &start,
-                    &end,
-                    &params.query,
-                )
-                .await
-                .map_err(map_caldav_err)?;
+            let (zone, named) = zone_or_default(params.time_zone.as_deref())?;
+            let mut events = crate::timezone::in_zone(zone, async {
+                let (start, end) =
+                    window(params.start, params.end, 30, 365).map_err(map_caldav_err)?;
+                self.caldav
+                    .search_events(
+                        &token.0,
+                        params.calendar_href.as_deref(),
+                        &start,
+                        &end,
+                        &params.query,
+                    )
+                    .await
+                    .map_err(map_caldav_err)
+            })
+            .await?;
+            if named {
+                show_in(&mut events, zone);
+            }
             let count = events.len();
             let result = read_result(
                 &listed(events, email_of(identity.as_ref())),
@@ -1410,6 +1461,43 @@ mod tests {
             listed.events[0].description,
             Some(format!("議題\n{}…", "議".repeat(997)))
         );
+    }
+
+    #[test]
+    fn a_named_zone_moves_the_times_and_not_the_days() {
+        let timed = Event {
+            start: Some("2027-03-28T00:30:00Z".to_owned()),
+            end: Some("2027-03-28T01:30:00Z".to_owned()),
+            ..Event::default()
+        };
+        let day = Event {
+            start: Some("2027-03-28".to_owned()),
+            ..Event::default()
+        };
+        let mut events = [timed, day];
+        let (zone, named) = zone_or_default(Some(" Europe/Berlin ")).unwrap();
+        assert!(named);
+        show_in(&mut events, zone);
+        assert_eq!(
+            events[0].start.as_deref(),
+            Some("2027-03-28T01:30:00+01:00")
+        );
+        assert_eq!(events[0].end.as_deref(), Some("2027-03-28T03:30:00+02:00"));
+        assert_eq!(events[1].start.as_deref(), Some("2027-03-28"));
+        assert!(!zone_or_default(Some("")).unwrap().1);
+        assert!(zone_or_default(Some("Berlin")).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_named_zone_reads_the_window() {
+        let berlin = zone_or_default(Some("Europe/Berlin")).unwrap().0;
+        let read = async {
+            window(Some("2027-01-04T00:00".to_owned()), None, 0, 7)
+                .unwrap()
+                .1
+        };
+        let end = crate::timezone::in_zone(berlin, read).await;
+        assert_eq!(end, "2027-01-10T23:00:00+00:00");
     }
 
     #[test]

@@ -7,6 +7,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Added
 
+- `list_events` and `search_events` take `time_zone`: the window is read and the times come back in it.
 - `respond_to_event` answers an invitation: accept, maybe or decline, for one event, one date of a series or the whole series. The organizer gets the answer by calendar mail.
 - Events show `unanswered` when an invitation waits for the user's answer.
 - `free_busy` marks suspicious titles as well, and the week in the calendar view shows the mark.

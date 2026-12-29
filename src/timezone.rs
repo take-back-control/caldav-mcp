@@ -23,8 +23,21 @@ thread_local! {
     pub static TEST_TZ: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
-/// The configured default time zone, or `UTC`.
+tokio::task_local! {
+    /// The zone that the running call named, instead of the default.
+    static CALL_TZ: &'static str;
+}
+
+/// Runs `call` with `zone` as its default time zone.
+pub async fn in_zone<T>(zone: Tz, call: impl Future<Output = T>) -> T {
+    CALL_TZ.scope(zone.name(), call).await
+}
+
+/// The time zone the running call named, else the configured default, or `UTC`.
 pub fn default_timezone() -> &'static str {
+    if let Ok(zone) = CALL_TZ.try_with(|zone| *zone) {
+        return zone;
+    }
     #[cfg(test)]
     if let Some(zone) = TEST_TZ.get() {
         return zone;
