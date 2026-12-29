@@ -204,6 +204,9 @@ pub struct Event {
     /// `delegated`. One without an entry has not answered yet.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub attendee_answers: BTreeMap<String, String>,
+    /// True for an invitation that the user has not answered.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unanswered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recurrence_rule: Option<String>,
     /// `RECURRENCE-ID` in RFC 3339 form, for display. `update_occurrence` and
@@ -2737,6 +2740,22 @@ impl Event {
     }
 }
 
+fn attendee_answers(lines: &[String]) -> BTreeMap<String, String> {
+    lines
+        .iter()
+        .filter_map(|line| {
+            let (head, value) = split_property(line)?;
+            let answer = parameter_value(head, "PARTSTAT")?.to_ascii_lowercase();
+            (property_name(head).eq_ignore_ascii_case("ATTENDEE")
+                && matches!(
+                    answer.as_str(),
+                    "accepted" | "declined" | "tentative" | "delegated"
+                ))
+            .then(|| (strip_mailto(&unescape_ical(value)), answer))
+        })
+        .collect()
+}
+
 fn event_from_lines(lines: &[String], href: String) -> Event {
     let direct_lines = direct_event_properties(lines);
     let lines = direct_lines.as_slice();
@@ -2812,19 +2831,8 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
         transparency: property("TRANSP").map(|(_, value)| value.to_uppercase()),
         organizer,
         attendees,
-        attendee_answers: lines
-            .iter()
-            .filter_map(|line| {
-                let (head, value) = split_property(line)?;
-                let answer = parameter_value(head, "PARTSTAT")?.to_ascii_lowercase();
-                (property_name(head).eq_ignore_ascii_case("ATTENDEE")
-                    && matches!(
-                        answer.as_str(),
-                        "accepted" | "declined" | "tentative" | "delegated"
-                    ))
-                .then(|| (strip_mailto(&unescape_ical(value)), answer))
-            })
-            .collect(),
+        unanswered: false,
+        attendee_answers: attendee_answers(lines),
         recurrence_rule: property("RRULE").map(|(_, value)| value.to_owned()),
         recurrence_id: rendered("RECURRENCE-ID", parsed("RECURRENCE-ID").as_ref()),
         recurrence_id_value: property("RECURRENCE-ID").map(|(_, value)| value.to_owned()),

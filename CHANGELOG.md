@@ -8,11 +8,13 @@ semantic versioning. Versions before 0.4.0 were not published here.
 ### Added
 
 - `respond_to_event` answers an invitation: accept, maybe or decline, for one event, one date of a series or the whole series. The organizer gets the answer by calendar mail.
+- Events show `unanswered` when an invitation waits for the user's answer.
 - `free_busy` marks suspicious titles as well, and the week in the calendar view shows the mark.
 - `--check-config` names settings it does not know, such as a misspelled `CALDAV_MCP_READONLY`.
 
 ### Changed
 
+- `delete_event` says that the organizer hears nothing when an invitation without an answer is deleted. Before, it said that the invitation is declined.
 - `suspicious` finds more ways of giving the assistant orders, such as "ignore all of the above instructions", also with HTML tags in between and in German. Sentences such as "do not ignore the previous instructions" are not marked.
 - When the server behind it does not answer or the connection breaks off, a read says to try again in a few minutes.
 - Events say in `attendee_answers` who accepted, declined or answered with maybe.
