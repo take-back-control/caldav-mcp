@@ -3,6 +3,12 @@
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). This project follows
 semantic versioning. Versions before 0.4.0 were not published here.
 
+## [Unreleased]
+
+### Fixed
+
+- `update_occurrence` can move a series to another day from a date on whose time was changed before. Before, it refused.
+
 ## [0.7.0] - 2026-12-30
 
 ### Before you upgrade

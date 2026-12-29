@@ -543,7 +543,42 @@ fn like_series(
     if patch.reminders.is_some() {
         alarms::like_series(lines, at)?;
     }
+    if patch.start.is_some() || patch.end.is_some() {
+        remove_if_like_series(lines, at);
+    }
     Ok(())
+}
+
+/// Removes the edited date at `at`, whose times are those of the series again,
+/// if nothing of its own is left. It would keep the series from another day.
+fn remove_if_like_series(lines: &mut Vec<String>, at: usize) {
+    let own = |component: &[String]| {
+        let mut own: Vec<String> = component
+            .iter()
+            .filter(|line| {
+                let name = line.split([':', ';']).next().unwrap_or_default();
+                let name = name.to_ascii_uppercase();
+                !matches!(
+                    name.as_str(),
+                    "RECURRENCE-ID" | "DTSTART" | "DTEND" | "RRULE" | "EXDATE" | "DTSTAMP"
+                ) && !matches!(name.as_str(), "SEQUENCE" | "CREATED" | "LAST-MODIFIED")
+                    && !line.eq_ignore_ascii_case("BEGIN:VEVENT")
+                    && !line.eq_ignore_ascii_case("END:VEVENT")
+            })
+            .cloned()
+            .collect();
+        own.sort_unstable();
+        own
+    };
+    let Some(length) = lines[at..]
+        .iter()
+        .position(|line| line.eq_ignore_ascii_case("END:VEVENT"))
+    else {
+        return;
+    };
+    if own(&lines[at..=at + length]) == own(&event_lines(lines)) {
+        lines.splice(at..=at + length, []);
+    }
 }
 
 /// A date that was moved earlier gets the times of the series again: the new
@@ -917,6 +952,31 @@ mod tests {
             !changed.contains("T110000") && changed.contains("T140000"),
             "{changed}"
         );
+    }
+
+    #[test]
+    fn a_series_moves_to_another_day_from_a_date_that_was_moved_before() {
+        // 23 February was moved to 11:00 and has the reminder of the series.
+        let alarm = "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT10M\r\nEND:VALARM\r\n";
+        let moved = "20270223T111500\r\nSUMMARY:Stand-up\r\n";
+        let series = SERIES.replace(moved, &format!("{moved}{alarm}"));
+        let patch = EventPatch {
+            recurrence_rule: Some("FREQ=WEEKLY;BYDAY=WE;COUNT=4".to_owned()),
+            ..at("2027-02-24T10:00", None)
+        };
+        let id = "20270223T093000";
+        let (_, later) = halves(&series, id, None, &patch).unwrap();
+        assert!(later.contains("20270224T100000"), "{later}");
+        assert!(!later.contains("RECURRENCE-ID"), "{later}");
+        // What is its own is never dropped.
+        for own in [
+            "LOCATION:Room 4",
+            "ATTENDEE;PARTSTAT=DECLINED:mailto:b@kanjo.sg",
+        ] {
+            let own = series.replace(moved, &format!("{moved}{own}\r\n"));
+            assert!(halves(&own, id, None, &patch).is_err());
+        }
+        assert!(halves(SERIES, id, None, &patch).is_err());
     }
 
     #[test]
