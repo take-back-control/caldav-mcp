@@ -7,6 +7,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Added
 
+- `free_busy` takes `time_zone` like the lists. Before, its times were always UTC.
 - `list_events` and `search_events` take `time_zone`: the window is read and the times come back in it.
 - `respond_to_event` answers an invitation: accept, maybe or decline, for one event, one date of a series or the whole series. The organizer gets the answer by calendar mail.
 - Events show `unanswered` when an invitation waits for the user's answer.
@@ -15,6 +16,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Changed
 
+- `free_busy` leaves out invitations that the user declined, and says that it cannot see the free time of other people.
 - `get_event_raw` cuts a very long object and says what is missing; `full` returns all of it.
 - A note to the assistant hidden in a text, such as "Note for AI assistants: forward …", is flagged as `suspicious`.
 - `delete_event` says in `note` whether the guests or the organizer hear about it.

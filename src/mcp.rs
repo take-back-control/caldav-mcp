@@ -305,6 +305,8 @@ struct DeleteResult {
 #[derive(Debug, Serialize)]
 struct FreeBusyResult {
     intervals: Vec<BusyInterval>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_zone: Option<&'static str>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -315,7 +317,8 @@ struct ListEventsParams {
     /// Inclusive window start: RFC 3339, local YYYY-MM-DDTHH:MM, or YYYY-MM-DD. Defaults to today.
     #[serde(default)]
     start: Option<String>,
-    /// Exclusive window end, in the same forms. Defaults to seven days after `start`.
+    /// Exclusive window end, in the same forms. Defaults to seven days after `start`; at most
+    /// 366 days after it.
     #[serde(default)]
     end: Option<String>,
     /// IANA zone, such as `Europe/Berlin`: offset-free `start` and `end` are read in it, and
@@ -332,7 +335,7 @@ struct SearchEventsParams {
     /// Inclusive window start. Defaults to 30 days ago.
     #[serde(default)]
     start: Option<String>,
-    /// Exclusive window end. Defaults to 365 days after `start`.
+    /// Exclusive window end. Defaults to 365 days after `start`; at most 366 days after it.
     #[serde(default)]
     end: Option<String>,
     /// Words that must all occur in summary, description, location, organizer, or attendees.
@@ -392,11 +395,15 @@ fn show_in(events: &mut [Event], zone: chrono_tz::Tz) {
         .flat_map(|event| [&mut event.start, &mut event.end])
         .flatten()
     {
-        if let Ok(at) = chrono::DateTime::parse_from_rfc3339(time) {
-            *time = at
-                .with_timezone(&zone)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-        }
+        time_in(time, zone);
+    }
+}
+
+fn time_in(time: &mut String, zone: chrono_tz::Tz) {
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(time) {
+        *time = at
+            .with_timezone(&zone)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     }
 }
 
@@ -692,10 +699,14 @@ struct FreeBusyParams {
     /// Calendar hrefs to include. Empty means every calendar returned by `list_calendars`.
     #[serde(default)]
     calendar_hrefs: Vec<String>,
-    /// Inclusive window start: RFC 3339, or local time in the server default zone (see `whoami`).
+    /// Inclusive window start: RFC 3339, local YYYY-MM-DDTHH:MM, or YYYY-MM-DD.
     start: String,
-    /// Exclusive window end, in the same form.
+    /// Exclusive window end, in the same forms. At most 366 days after `start`.
     end: String,
+    /// IANA zone, such as `Europe/Berlin`: offset-free `start` and `end` are read in it, and
+    /// the busy times come back in it. Without it, the server default zone and UTC times.
+    #[serde(default)]
+    time_zone: Option<String>,
 }
 
 #[tool_router(router = caldav_router)]
@@ -1348,7 +1359,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Return busy event intervals across selected calendars for a time window. Cancelled and transparent events are excluded. Refuses more than 5000 intervals in total, rather than returning a partial list that would read as free time.",
+        description = "Return busy event intervals across selected calendars for a time window. Cancelled and transparent events and invitations that the user declined are excluded. Covers only calendars that `list_calendars` shows, not the free time of other people. Refuses more than 5000 intervals in total, rather than returning a partial list that would read as free time.",
         annotations(
             title = "Free busy",
             read_only_hint = true,
@@ -1380,14 +1391,27 @@ impl CaldavMcpService {
             } else {
                 params.calendar_hrefs
             };
-            let intervals = self
-                .caldav
-                .free_busy(&token.0, &calendar_hrefs, &params.start, &params.end)
+            let (zone, named) = zone_or_default(params.time_zone.as_deref())?;
+            let email = email_of(identity.as_ref());
+            let busy =
+                self.caldav
+                    .free_busy(&token.0, &calendar_hrefs, &params.start, &params.end, email);
+            let mut intervals = crate::timezone::in_zone(zone, busy)
                 .await
                 .map_err(map_caldav_err)?;
+            if named {
+                for busy in &mut intervals {
+                    time_in(&mut busy.start, zone);
+                    time_in(&mut busy.end, zone);
+                }
+            }
             let count = intervals.len();
+            let time_zone = renamed(params.time_zone.as_deref(), zone);
             let result = read_result(
-                &FreeBusyResult { intervals },
+                &FreeBusyResult {
+                    intervals,
+                    time_zone,
+                },
                 "narrow the time window or the calendars",
             );
             Ok::<_, ErrorData>((result, count))

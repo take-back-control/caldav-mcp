@@ -81,7 +81,7 @@ pub enum CaldavError {
     #[error("not authenticated to Stalwart (bearer rejected or expired)")]
     Unauthorized,
     #[error(
-        "the calendar server refused this (HTTP 403): your account probably has no permission for this calendar or event"
+        "the calendar server refused this (HTTP 403): your account probably has no permission for this calendar or event. Another person's calendar can be read only after they share it with the user"
     )]
     Forbidden,
     #[error("{}", upstream::transport(.0))]
@@ -253,6 +253,14 @@ pub struct Event {
     /// After a change: that it may have reached only the user's own copy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+impl Event {
+    fn is_declined_by(&self, email: &str) -> bool {
+        self.attendee_answers
+            .iter()
+            .any(|(who, answer)| who.eq_ignore_ascii_case(email.trim()) && answer == "declined")
+    }
 }
 
 /// One `EXDATE` or `RDATE` entry, kept in the form the server wrote it.
@@ -1196,6 +1204,7 @@ impl CaldavClient {
         calendar_hrefs: &[String],
         start: &str,
         end: &str,
+        email: Option<&str>,
     ) -> Result<Vec<BusyInterval>, CaldavError> {
         let mut seen = HashSet::new();
         let mut unique_hrefs = Vec::new();
@@ -1223,6 +1232,7 @@ impl CaldavClient {
             for event in events? {
                 if event.status.as_deref() == Some("CANCELLED")
                     || event.transparency.as_deref() == Some("TRANSPARENT")
+                    || email.is_some_and(|email| event.is_declined_by(email))
                 {
                     continue;
                 }
@@ -4942,7 +4952,7 @@ mod tests {
         ];
 
         let result = client
-            .free_busy("token", &hrefs, "2026-08-01", "2026-08-02")
+            .free_busy("token", &hrefs, "2026-08-01", "2026-08-02", None)
             .await
             .unwrap();
 
@@ -4972,11 +4982,38 @@ mod tests {
             let found = client
                 .search_events("t", Some(&href), start, end, "x")
                 .await;
-            let busy = client.free_busy("t", &hrefs, start, end).await;
+            let busy = client.free_busy("t", &hrefs, start, end, None).await;
             for error in [listed.err(), found.err(), busy.err()] {
                 let not_found = matches!(error, Some(CaldavError::NotFound));
                 assert_eq!((error.is_none(), not_found), (exists, !exists), "{name}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_declined_meeting_is_not_busy() {
+        let server = MockServer::start().await;
+        let calendar = "/dav/cal/u/default/";
+        let body = multistatus_with_events(2, |i| format!("e{i}")).replace(
+            "SUMMARY:e0",
+            "SUMMARY:e0\r\nORGANIZER:mailto:alice@kanjo.sg\r\n\
+             ATTENDEE;PARTSTAT=DECLINED:mailto:Bob@kanjo.sg\r\n\
+             ATTENDEE;PARTSTAT=ACCEPTED:mailto:carol@kanjo.sg",
+        );
+        mount_events(&server, calendar, body).await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let hrefs = [calendar.to_owned()];
+        for (email, count) in [
+            (Some("bob@kanjo.sg"), 1),
+            (Some("carol@kanjo.sg"), 2),
+            (Some(""), 2),
+            (None, 2),
+        ] {
+            let busy = client
+                .free_busy("t", &hrefs, "2026-08-01", "2026-08-02", email)
+                .await
+                .unwrap();
+            assert_eq!(busy.len(), count, "{email:?}");
         }
     }
 
@@ -4994,7 +5031,13 @@ mod tests {
         let client = CaldavClient::new(&server.uri(), None).unwrap();
 
         let busy = client
-            .free_busy("token", &[calendar.to_owned()], "2026-08-01", "2026-08-02")
+            .free_busy(
+                "token",
+                &[calendar.to_owned()],
+                "2026-08-01",
+                "2026-08-02",
+                None,
+            )
             .await
             .unwrap();
 
@@ -5058,7 +5101,7 @@ mod tests {
             .collect::<Vec<_>>();
 
         let result = client
-            .free_busy("token", &hrefs, "2026-08-01", "2026-08-02")
+            .free_busy("token", &hrefs, "2026-08-01", "2026-08-02", None)
             .await;
 
         assert!(matches!(result, Err(CaldavError::InvalidInput(_))));
@@ -5245,7 +5288,7 @@ mod tests {
         let hrefs = vec!["/dav/cal/u/a/".to_owned(), "/dav/cal/u/b/".to_owned()];
 
         let result = client
-            .free_busy("token", &hrefs, "2026-08-01", "2026-08-31")
+            .free_busy("token", &hrefs, "2026-08-01", "2026-08-31", None)
             .await;
 
         assert!(
@@ -5279,7 +5322,7 @@ mod tests {
         let hrefs = vec!["/dav/cal/u/a/".to_owned(), "/dav/cal/u/b/".to_owned()];
 
         let intervals = client
-            .free_busy("token", &hrefs, "2026-08-01", "2026-08-31")
+            .free_busy("token", &hrefs, "2026-08-01", "2026-08-31", None)
             .await
             .unwrap();
 
@@ -6983,7 +7026,13 @@ mod tests {
         assert_eq!(events[0].end.as_deref(), Some("20260802T000000"));
 
         let busy = client
-            .free_busy("token", &[calendar.to_owned()], "2026-08-01", "2026-08-02")
+            .free_busy(
+                "token",
+                &[calendar.to_owned()],
+                "2026-08-01",
+                "2026-08-02",
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -7066,7 +7115,7 @@ mod tests {
         );
         let hrefs: Vec<String> = (0..12).map(|n| format!("/dav/cal/u/{n}/")).collect();
         let busy = client
-            .free_busy("token", &hrefs, "2026-08-01", "2026-08-08")
+            .free_busy("token", &hrefs, "2026-08-01", "2026-08-08", None)
             .await;
         assert!(
             matches!(busy, Err(CaldavError::ResultCapExceeded(_))),
@@ -7191,7 +7240,7 @@ mod tests {
 
         let started = Instant::now();
         let busy = client
-            .free_busy("token", &hrefs, "2026-08-01", "2026-08-02")
+            .free_busy("token", &hrefs, "2026-08-01", "2026-08-02", None)
             .await
             .unwrap();
 
@@ -7337,7 +7386,7 @@ mod tests {
                         .await;
                     assert_eq!(names(found.unwrap()), expected, "{case}");
                     let busy = client
-                        .free_busy("t", &[calendar.to_owned()], start, end)
+                        .free_busy("t", &[calendar.to_owned()], start, end, None)
                         .await
                         .unwrap();
                     let busy: Vec<_> = busy.into_iter().filter_map(|busy| busy.summary).collect();

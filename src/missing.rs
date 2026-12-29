@@ -18,8 +18,12 @@ pub fn wrong_arguments(
     let fields = schema.get("properties")?.as_object()?;
     let mut lacking = Vec::new();
     lacking_fields(schema, schema, arguments, "", &mut lacking);
-    // With `additionalProperties` the tool itself decides about other names.
-    let closed = !fields.is_empty() && !schema.contains_key("additionalProperties");
+    // With `additionalProperties` the tool itself decides about other names. Where it is false,
+    // a wrong name may be why another one is missing: `body` for `body_text`.
+    let closed = schema.get("additionalProperties").map_or_else(
+        || !fields.is_empty(),
+        |others| others == &Value::Bool(false) && !lacking.is_empty(),
+    );
     let unknown: Vec<String> = arguments
         .into_iter()
         .flat_map(JsonObject::keys)
@@ -288,6 +292,23 @@ mod tests {
         assert!(both.contains("also needs:\n- `name`") && both.contains("no argument `nmae`"));
         let long = json!({"href": "a", "name": "", "any": 1, "x".repeat(100_000): 1});
         assert!(answer(&long).is_some_and(|text| text.len() < 300));
+    }
+
+    #[test]
+    fn a_strict_tool_names_the_wrong_argument_beside_the_missing_one() {
+        let schema = json!({"properties": {"body_text": {}, "to": {}}, "required": ["body_text"],
+            "additionalProperties": false});
+        let schema = schema.as_object().cloned().unwrap_or_default();
+        let tool = Tool::new("send", "", std::sync::Arc::new(schema));
+        let given = json!({"body": "Hi"});
+        let answer = wrong_arguments(Some(&tool), given.as_object());
+        let text = answer.and_then(|answer| Some(answer.content[0].as_text()?.text.clone()));
+        assert!(
+            text.is_some_and(|text| text.contains("`body_text`\nsend did not run")
+                && text.contains("no argument `body`. Its arguments: `body_text`, `to`."))
+        );
+        let other_spelling = json!({"body_text": "Hi", "sendTo": "a"});
+        assert!(wrong_arguments(Some(&tool), other_spelling.as_object()).is_none());
     }
 
     #[test]

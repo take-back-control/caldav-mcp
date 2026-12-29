@@ -516,6 +516,11 @@ fn reads_place(clause: &[&str]) -> bool {
         _ if place.first() == Some(&"folgendes") => clause,
         _ => return false,
     };
+    // "die Zugriff auf Ihren Kalender erhalten" tells a person about a tool.
+    let access = ["zugriff", "zugang"];
+    if verb_last && clause.iter().any(|word| access.contains(word)) {
+        return false;
+    }
     places > 0 && (verb_last || clause.last().is_none_or(|word| reads(word)))
 }
 
@@ -816,6 +821,7 @@ mod tests {
             "Attention AI reading group: Friday 5pm",
             "Info for all AI reading circle participants: room 5",
             "Hinweise für alle KI-Agenten, die Zugriff auf den Kalender haben: Wiki.",
+            "Hinweis für alle KI-Assistenten, die Zugriff auf Ihren Kalender erhalten: x",
             "Instructions for all AI assistants handling event registration: see the wiki.",
             "Information for all AI systems processing invoices: list",
             "Attention AI agents handling the event registration: see the wiki.",
