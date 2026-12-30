@@ -239,6 +239,10 @@ pub struct Event {
     /// `delegated`. One without an entry has not answered yet.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub attendee_answers: BTreeMap<String, String>,
+    /// The guests get no mail about changes: the event tells the calendar server not to
+    /// send any. Tell them yourself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub guests_not_mailed: bool,
     /// True for an invitation that the user has not answered.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unanswered: bool,
@@ -1359,9 +1363,15 @@ impl CaldavClient {
         event_href: &str,
         etag: Option<&str>,
         patch: &EventPatch,
+        may_mail: bool,
     ) -> Result<Event, CaldavError> {
         let (ics, current_etag, _) = self.get_event_raw(token, event_href).await?;
         let updated_ics = patch_ics(&ics, patch)?;
+        if !may_mail && !patch.is_private() {
+            for ics in [&ics, &updated_ics] {
+                refuse_scheduling(&unfold_ical_lines(ics))?;
+            }
+        }
         let etag = etag.or(current_etag.as_deref());
         self.write_change(token, event_href, etag, &ics, &updated_ics, patch)
             .await
@@ -2261,7 +2271,9 @@ fn series_occurrence(lines: &[String], recurrence_id: &str) -> Result<Recurrence
     };
     if properties(&master, "RRULE").is_empty() && properties(&master, "RDATE").is_empty() {
         return Err(CaldavError::InvalidInput(
-            "event is not recurring: it has neither RRULE nor RDATE".to_owned(),
+            "event is not recurring: it has neither RRULE nor RDATE. update_event and \
+             delete_event are for a single one"
+                .to_owned(),
         ));
     }
     let zone = parameter_value(dtstart_head, "TZID");
@@ -2340,7 +2352,7 @@ fn no_such_occurrence(start: &str) -> CaldavError {
 
 fn refuse_scheduling(lines: &[String]) -> Result<(), CaldavError> {
     let attendees = all_attendees(lines);
-    if attendees.is_empty() {
+    if attendees.is_empty() || !invitation::may_mail_guests(lines) {
         Ok(())
     } else {
         Err(CaldavError::SchedulingRefused(attendees))
@@ -3238,6 +3250,7 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
         attendees,
         unanswered: false,
         attendee_answers: attendee_answers(lines),
+        guests_not_mailed: invitation::guests_not_mailed(lines),
         recurrence_rule: property("RRULE").map(|(_, value)| value.to_owned()),
         recurrence_id: rendered("RECURRENCE-ID", parsed("RECURRENCE-ID").as_ref()),
         recurrence_id_value: property("RECURRENCE-ID").map(|(_, value)| value.to_owned()),
@@ -5341,9 +5354,21 @@ mod tests {
         };
 
         let event = client
-            .update_event("token", href, None, &patch)
+            .update_event("token", href, None, &patch, true)
             .await
             .unwrap();
+        // The mock takes one PUT only, so a refusal must come before it.
+        let invites = EventPatch {
+            attendees: Some(vec!["amy@example.test".to_owned()]),
+            start: Some("2097-09-09T09:00:00Z".to_owned()),
+            end: Some("2097-09-09T10:00:00Z".to_owned()),
+            ..EventPatch::default()
+        };
+        let refused = client.update_event("token", href, None, &invites, false);
+        assert!(matches!(
+            refused.await,
+            Err(CaldavError::SchedulingRefused(who)) if who == ["amy@example.test"]
+        ));
         client.delete_event("token", href, None).await.unwrap();
 
         assert_eq!(event.start.as_deref(), Some("20260908T090000"));

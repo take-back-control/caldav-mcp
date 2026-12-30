@@ -512,7 +512,8 @@ struct CreateEventParams {
     /// Optional RFC 5545 RRULE beginning with FREQ=.
     #[serde(default)]
     recurrence_rule: Option<String>,
-    /// Minutes before the start, for example `[10, 1440]`; below zero after it. An all-day
+    /// Minutes before the start, for example `[10, 1440]`; below zero after it. A reminder has no
+    /// text of its own: for one, create a short event with `show_as` free. An all-day
     /// event begins at midnight, so 900 is 9:00 on the day before and -540 is 9:00 on the day.
     #[serde(default)]
     reminders: Vec<i32>,
@@ -571,6 +572,13 @@ struct UpdateEventParams {
     /// Whether the event blocks its time: `busy` or `free`. Omission preserves it.
     #[serde(default)]
     show_as: Option<ShowAs>,
+    /// `false` changes nothing if guests might get mail about it, and names them.
+    #[serde(default = "default_true")]
+    send_scheduling_messages: bool,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -739,7 +747,7 @@ struct RespondToEventParams {
     #[serde(default)]
     event_href: Option<String>,
     /// For an invitation that came by mail and is in no calendar yet: the text of the mail's
-    /// `text/calendar` attachment, unchanged. It is put into the calendar with the answer.
+    /// `text/calendar` attachment, with or without the marker around it. It is put into the calendar with the answer.
     #[serde(default)]
     invitation: Option<String>,
     /// Only with `invitation`: the calendar for it. Not needed when the user has only one.
@@ -888,7 +896,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "List events overlapping a time window, in one calendar or in all: without arguments, the next seven days. `unanswered` marks an invitation that waits for the user's answer. Long descriptions are shortened; `get_event_raw` has the full text. Recurrences are expanded by the CalDAV server. Refuses a window holding more than 5000 instances; narrow it and call again.",
+        description = "List events overlapping a time window, in one calendar or in all: without arguments, the next seven days. `unanswered` marks an invitation that waits for the user's answer; a guest missing from `attendee_answers` has not answered. Long descriptions are shortened; `get_event_raw` has the full text. Recurrences are expanded by the CalDAV server. Refuses a window holding more than 5000 instances; narrow it and call again.",
         annotations(
             title = "List events",
             read_only_hint = true,
@@ -949,7 +957,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Search event text in one calendar or in all, from 30 days ago to 11 months ahead unless a window is given. `unanswered` marks an invitation that waits for the user's answer. Long descriptions are shortened; `get_event_raw` has the full text. Refuses more than 5000 matches; narrow the window or the query.",
+        description = "Search event text in one calendar or in all, from 30 days ago to 11 months ahead unless a window is given. `unanswered` marks an invitation that waits for the user's answer; a guest missing from `attendee_answers` has not answered. Long descriptions are shortened; `get_event_raw` has the full text. Refuses more than 5000 matches; narrow the window or the query.",
         annotations(
             title = "Search events",
             read_only_hint = true,
@@ -1092,7 +1100,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and update_occurrence changes a single one, or all from one date on. Occurrences edited earlier keep a summary, description, location, length or status of their own, but cancelling the series cancels them too. A series with removed, added or edited occurrences can get a new time of day, but not another first day; an occurrence moved by hand keeps its time. In a meeting organized by somebody else only summary, description and the own reminders can be changed. The calendar server mails the attendees of the user's own meeting about a change, and this cannot be prevented here; a new time, end or rule also takes back what they had answered. `note` says who is told and whose answer is lost. Uses ETag concurrency control.",
+        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and update_occurrence changes a single one, or all from one date on. Occurrences edited earlier keep a summary, description, location, length or status of their own, but cancelling the series cancels them too. A series with removed, added or edited occurrences can get a new time of day, but not another first day; an occurrence moved by hand keeps its time. In a meeting organized by somebody else only summary, description and the own reminders can be changed. The calendar server mails the attendees of the user's own meeting about a change, except where `guests_not_mailed` is true; with `send_scheduling_messages` false such a change is refused. A new time, end or rule also takes back what they had answered, for good. `note` says who is told and whose answer is lost. Uses ETag concurrency control.",
         annotations(
             title = "Update event",
             read_only_hint = false,
@@ -1134,6 +1142,7 @@ impl CaldavMcpService {
                         show_as: params.show_as,
                         user: identity.as_ref().and_then(|value| value.email.clone()),
                     },
+                    params.send_scheduling_messages,
                 )
                 .await
                 .map_err(map_caldav_err)?;

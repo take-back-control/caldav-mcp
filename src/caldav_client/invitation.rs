@@ -314,6 +314,25 @@ pub fn deletion_note(ics: &str, email: Option<&str>) -> Option<String> {
     })
 }
 
+/// Whether the event has guests and tells the server to send them nothing.
+pub fn guests_not_mailed(event: &[String]) -> bool {
+    !properties(event, "ATTENDEE").is_empty()
+        && properties(event, "ORGANIZER").first().is_some_and(|line| {
+            split_property(line)
+                .and_then(|(head, _)| parameter_value(head, "SCHEDULE-AGENT"))
+                .is_some_and(|agent| !agent.eq_ignore_ascii_case("SERVER"))
+        })
+}
+
+/// Whether the server may send mail about a change of this object. In doubt it may.
+pub fn may_mail_guests(lines: &[String]) -> bool {
+    let events = event_components(lines);
+    is_over(&events) != Some(true)
+        && events
+            .iter()
+            .any(|event| !properties(event, "ATTENDEE").is_empty() && !guests_not_mailed(event))
+}
+
 /// Who hears that the user created a meeting, or changed it from `before`;
 /// `None` for an event without other people and for another organizer's.
 pub fn change_note(before: Option<&str>, after: &str, email: Option<&str>) -> Option<String> {
@@ -476,6 +495,13 @@ fn from_mail(ics: &str) -> Result<Vec<String>, CaldavError> {
     if ics.len() > MAX_INVITATION_BYTES {
         return invalid("invitation: longer than 256 KB");
     }
+    // As `download_attachment` of the mail server gives it, in a marker.
+    let ics = ics.trim();
+    let ics = ics
+        .strip_prefix("<email:message ")
+        .and_then(|rest| rest.split_once(">\n"))
+        .and_then(|(_, rest)| rest.strip_suffix("</email:message>"))
+        .unwrap_or(ics);
     let mut lines = unfold_ical_lines(ics.trim());
     let begins = |line: Option<&String>, with: &str| {
         line.is_some_and(|line| line.trim().eq_ignore_ascii_case(with))
@@ -1140,11 +1166,20 @@ mod tests {
                 assert!(note.contains("carol@kanjo.sg (accepted)"), "{note}");
             }
         }
+        assert!(
+            may_mail_guests(&unfold_ical_lines(&before))
+                && !may_mail_guests(&unfold_ical_lines(&meeting("")))
+        );
         let over = before.replace("20970210", "20200210");
+        assert!(!may_mail_guests(&unfold_ical_lines(&over)));
         let over = over.replace("UID:m", "UID:m\r\nRRULE:FREQ=WEEKLY;UNTIL=20200301T090000Z");
         let note = change_note(Some(&over), &over, Some(BOB)).unwrap();
         assert!(note.contains("unless the last date"), "{note}");
         let silent = before.replace("ORGANIZER", "ORGANIZER;SCHEDULE-AGENT=CLIENT");
+        assert!(!may_mail_guests(&unfold_ical_lines(&silent)));
+        assert!(guests_not_mailed(
+            &event_components(&unfold_ical_lines(&silent))[0]
+        ));
         for ics in [silent, before.replace("20970210", "20200210")] {
             let note = change_note(Some(&ics), &ics, Some(BOB)).unwrap();
             assert!(note.contains("not told"), "{note}");
@@ -1168,6 +1203,11 @@ mod tests {
             );
             assert!(lines.contains("UID:m") && lines.ends_with("END:VCALENDAR"));
         }
+        let marked = format!(
+            "<email:message id=\"a\" trust=\"external\">\n{}\n</email:message>\n",
+            mailed("")
+        );
+        assert_eq!(from_mail(&marked).unwrap(), from_mail(&mailed("")).unwrap());
         let two = object(&(event(GUESTS) + &event(GUESTS).replace("UID:m", "UID:n")));
         for wrong in [
             mailed("METHOD:CANCEL\r\n"),
