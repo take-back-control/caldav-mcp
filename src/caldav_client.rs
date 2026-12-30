@@ -239,6 +239,9 @@ pub struct Event {
     /// `delegated`. One without an entry has not answered yet.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub attendee_answers: BTreeMap<String, String>,
+    /// Marked as private or confidential.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub private: bool,
     /// The guests get no mail about changes: the event tells the calendar server not to
     /// send any. Tell them yourself.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -259,8 +262,8 @@ pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recurrence_id: Option<String>,
     /// `RECURRENCE-ID`'s value as the server wrote it, e.g.
-    /// `20260901T090000` or `20260901` for an all-day series. Lists give it in
-    /// UTC, a changed occurrence on its own clock; either form is taken.
+    /// `20260901T010000Z` or `20260901` for an all-day series. Only `get_event_raw`
+    /// gives it on another clock, as stored; either form is taken.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recurrence_id_value: Option<String>,
     /// The `TZID` parameter on `RECURRENCE-ID`, absent for UTC and floating
@@ -374,6 +377,7 @@ pub struct NewEvent {
     pub recurrence_rule: Option<String>,
     pub reminders: Vec<i32>,
     pub show_as: Option<ShowAs>,
+    pub private: bool,
 }
 
 /// Whether the user counts as busy during an event.
@@ -384,6 +388,8 @@ pub enum ShowAs {
     Busy,
     Free,
 }
+
+const PRIVATE: &str = "CLASS:PRIVATE";
 
 impl ShowAs {
     fn property(self) -> String {
@@ -409,6 +415,7 @@ pub struct EventPatch {
     /// Minutes before the start, all of them.
     pub reminders: Option<Vec<i32>>,
     pub show_as: Option<ShowAs>,
+    pub private: Option<bool>,
     /// The address of the signed-in user.
     pub user: Option<String>,
 }
@@ -424,7 +431,7 @@ impl EventPatch {
             || self.recurrence_rule.is_some()
     }
 
-    /// Reminders and being free are nobody else's business: they make no new version of a
+    /// Reminders, being free and being private are nobody else's business: they make no new version of a
     /// meeting.
     const fn is_private(&self) -> bool {
         !self.changes_meeting() && self.summary.is_none() && self.description.is_none()
@@ -1158,40 +1165,45 @@ impl CaldavClient {
     /// The `EXDATE`'s `TZID` comes from the master's `DTSTART`, not from the
     /// caller. The server's own expansion has to contain the occurrence, unless
     /// the series is in a zone nobody here can read.
-    pub async fn delete_occurrence(
+    pub async fn delete_occurrences(
         &self,
         token: &str,
         event_href: &str,
-        recurrence_id: &str,
+        recurrence_ids: &[&str],
         etag: Option<&str>,
         allow_scheduling: bool,
         user: Option<&str>,
-    ) -> Result<Exclusion, CaldavError> {
+    ) -> Result<Vec<Exclusion>, CaldavError> {
         let (ics, current_etag, _) = self.get_event_raw(token, event_href).await?;
-        let exclusion = exclude_occurrence(&ics, recurrence_id, allow_scheduling, user)?;
-        let Some(updated) = exclusion.ics.clone() else {
-            return Ok(exclusion);
-        };
-        if !exclusion.removed_override
-            && let Some(start) = &exclusion.start
-        {
-            let master = event_from_lines(&event_lines(&unfold_ical_lines(&ics)), String::new());
-            if !self
-                .series_has(token, event_href, master.uid.as_deref(), start)
-                .await?
-            {
-                return Err(no_such_occurrence(&render_temporal(start)));
+        let master = event_from_lines(&event_lines(&unfold_ical_lines(&ics)), String::new());
+        let (mut updated, mut exclusions) = (None, Vec::new());
+        for id in recurrence_ids {
+            let current = updated.as_ref().unwrap_or(&ics);
+            let mut exclusion = exclude_occurrence(current, id, allow_scheduling, user)?;
+            if let Some(changed) = exclusion.ics.take() {
+                if !exclusion.removed_override
+                    && let Some(start) = &exclusion.start
+                    && !self
+                        .series_has(token, event_href, master.uid.as_deref(), start)
+                        .await?
+                {
+                    return Err(no_such_occurrence(&render_temporal(start)));
+                }
+                updated = Some(changed);
             }
+            exclusions.push(exclusion);
         }
-        self.conditional_write(
-            token,
-            Method::PUT,
-            event_href,
-            Some(&updated),
-            etag.or(current_etag.as_deref()),
-        )
-        .await?;
-        Ok(exclusion)
+        if let Some(updated) = &updated {
+            self.conditional_write(
+                token,
+                Method::PUT,
+                event_href,
+                Some(updated),
+                etag.or(current_etag.as_deref()),
+            )
+            .await?;
+        }
+        Ok(exclusions)
     }
 
     /// Whether the server's expansion of the series has an occurrence with this
@@ -1255,7 +1267,7 @@ impl CaldavClient {
         // First, so that nobody confirms a change that is refused then.
         let (updated, changed) = patch_occurrence(lines.clone(), &occurrence, patch)?;
         if !allow_scheduling {
-            refuse_scheduling(&lines, patch.user.as_deref())?;
+            refuse_scheduling(std::slice::from_ref(&lines), patch.user.as_deref())?;
         }
         self.require_occurrence(token, event_href, &ics, &lines, &occurrence)
             .await?;
@@ -1386,9 +1398,10 @@ impl CaldavClient {
         let (ics, current_etag, _) = self.get_event_raw(token, event_href).await?;
         let updated_ics = patch_ics(&ics, patch)?;
         if !may_mail && !patch.is_private() {
-            for ics in [&ics, &updated_ics] {
-                refuse_scheduling(&unfold_ical_lines(ics), patch.user.as_deref())?;
-            }
+            refuse_scheduling(
+                &[&ics, &updated_ics].map(|ics| unfold_ical_lines(ics)),
+                patch.user.as_deref(),
+            )?;
         }
         let etag = etag.or(current_etag.as_deref());
         self.write_change(token, event_href, etag, &ics, &updated_ics, patch)
@@ -1408,10 +1421,7 @@ impl CaldavClient {
         let mut event = parse_ical_event(updated_ics, event_href)?;
         event.note = note_of_change(ics, updated_ics, None, patch);
         if patch.recurrence_rule.is_some() {
-            event.edited_occurrences = parse_ical_events(updated_ics, "")
-                .into_iter()
-                .filter_map(|event| event.recurrence_id_value)
-                .collect();
+            event.edited_occurrences = edited_dates(updated_ics);
         }
         let response = self
             .conditional_write(token, Method::PUT, event_href, Some(updated_ics), etag)
@@ -1964,6 +1974,32 @@ fn with_utc_clock(
     Ok((start.min(on_utc_clock(start)), end.max(on_utc_clock(end))))
 }
 
+impl Event {
+    /// Gives `recurrence_id_value` the form that lists have, which is UTC. A value that
+    /// cannot be converted stays as it is stored.
+    pub fn name_date_as_listed(&mut self) {
+        let start = self.recurrence_id.as_deref();
+        let zoned = self.recurrence_id_tzid.is_some();
+        if let Some(Ok(Temporal::Instant(at))) = start
+            .filter(|_| zoned)
+            .map(|start| parse_input_temporal(start, "UTC"))
+        {
+            self.recurrence_id_value = Some(at.format("%Y%m%dT%H%M%SZ").to_string());
+            self.recurrence_id_tzid = None;
+        }
+    }
+}
+
+/// The edited dates in an object, as lists name them.
+fn edited_dates(ics: &str) -> Vec<String> {
+    let mut events = parse_ical_events(ics, "");
+    events.iter_mut().for_each(Event::name_date_as_listed);
+    events
+        .into_iter()
+        .filter_map(|event| event.recurrence_id_value)
+        .collect()
+}
+
 /// Writes the times as the clock of the event shows them, or that of the default
 /// zone for an event stored in UTC.
 pub fn show_in_own_zone(event: &mut Event) {
@@ -2146,7 +2182,7 @@ fn exclude_occurrence(
     refuse_nested_events(&lines)?;
     let mut exdate = series_occurrence(&lines, recurrence_id)?;
     if !allow_scheduling {
-        refuse_scheduling(&lines, user)?;
+        refuse_scheduling(std::slice::from_ref(&lines), user)?;
     }
     let start = stored_start(&occurrence_property("EXDATE", &exdate));
     let own_start = properties(&direct_event_properties(&event_lines(&lines)), "DTSTART");
@@ -2381,9 +2417,18 @@ fn no_such_occurrence(start: &str) -> CaldavError {
     ))
 }
 
-/// `user` is the address of the sign-in.
-fn refuse_scheduling(lines: &[String], user: Option<&str>) -> Result<(), CaldavError> {
-    let who = invitation::may_mail(lines, user);
+/// `objects` are the event before a change and after it: guests who are added are
+/// invited. `user` is the address of the sign-in.
+fn refuse_scheduling(objects: &[Vec<String>], user: Option<&str>) -> Result<(), CaldavError> {
+    let mut who: Vec<String> = Vec::new();
+    for one in objects
+        .iter()
+        .flat_map(|lines| invitation::may_mail(lines, user))
+    {
+        if !who.iter().any(|known| known.eq_ignore_ascii_case(&one)) {
+            who.push(one);
+        }
+    }
     if who.is_empty() {
         Ok(())
     } else {
@@ -3252,6 +3297,10 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
         description,
         location,
         status: property("STATUS").map(|(_, value)| value.to_uppercase()),
+        private: property("CLASS").is_some_and(|(_, value)| {
+            // RFC 5545 §3.8.1.3: a class nobody knows counts as private.
+            !value.trim().eq_ignore_ascii_case("PUBLIC")
+        }),
         transparency: property("TRANSP").map(|(_, value)| value.to_uppercase()),
         organizer,
         attendees,
@@ -3352,6 +3401,7 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
         lines.push(recurrence_property(rule, Some(&start), &event.timezone)?);
     }
     lines.extend(event.show_as.map(ShowAs::property));
+    lines.extend(event.private.then(|| PRIVATE.to_owned()));
     lines.extend(alarms::written(&event.reminders));
     lines.push("END:VEVENT".to_owned());
     lines.push("END:VCALENDAR".to_owned());
@@ -3439,6 +3489,10 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
     }
     if let Some(show_as) = patch.show_as {
         replace_event_property(&mut lines, "TRANSP", vec![show_as.property()]);
+    }
+    if let Some(private) = patch.private {
+        let class = private.then(|| PRIVATE.to_owned());
+        replace_event_property(&mut lines, "CLASS", class.into_iter().collect());
     }
     if let Some(summary) = &patch.summary {
         replace_event_property(
@@ -3966,6 +4020,9 @@ fn patch_overrides(
         let transp = |lines: &[String]| value(lines, "TRANSP").unwrap_or_else(|| "OPAQUE".into());
         if patch.show_as.is_some() && transp(&own) == transp(before) {
             replace_property_at(lines, start, "TRANSP", properties(&after, "TRANSP"));
+        }
+        if patch.private.is_some() {
+            replace_property_at(lines, start, "CLASS", properties(&after, "CLASS"));
         }
         // An occurrence that still has the old length gets the new one.
         let edited = event_from_lines(&own, String::new());
@@ -4597,6 +4654,7 @@ mod tests {
     fn parses_folded_ical_event_and_timezone() {
         let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:one\r\nSUMMARY:A long \r\n title\r\nDTSTART;TZID=Asia/Shanghai:20260817T090000\r\nDTEND;TZID=Asia/Shanghai:20260817T100000\r\nATTENDEE;CN=Alice:mailto:alice@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let event = parse_ical_event(ics, "/event.ics").unwrap();
+        assert!(!event.private);
         assert_eq!(event.summary.as_deref(), Some("A long title"));
         assert_eq!(event.start.as_deref(), Some("2026-08-17T01:00:00Z"));
         assert_eq!(event.timezone.as_deref(), Some("Asia/Shanghai"));
@@ -4619,6 +4677,7 @@ mod tests {
             recurrence_rule: None,
             reminders: Vec::new(),
             show_as: None,
+            private: false,
         };
         let ics = build_new_ics("test@local", &event).unwrap();
         assert!(ics.contains("DTSTART;VALUE=DATE:20260809"));
@@ -4639,6 +4698,7 @@ mod tests {
             recurrence_rule: Some("FREQ=WEEKLY;BYDAY=MO".to_owned()),
             reminders: Vec::new(),
             show_as: None,
+            private: false,
         };
         let ics = build_new_ics("test@local", &event).unwrap();
         assert!(
@@ -5255,6 +5315,7 @@ mod tests {
                     recurrence_rule: None,
                     reminders: Vec::new(),
                     show_as: None,
+                    private: false,
                 },
             )
             .await
@@ -5926,6 +5987,9 @@ mod tests {
 
     #[test]
     fn a_calendar_object_is_described_by_its_master_component() {
+        assert_eq!(edited_dates(OVERRIDE_FIRST_SERIES), ["20260901T010000Z"]);
+        let odd = OVERRIDE_FIRST_SERIES.replace("Asia/Shanghai", "Odd Zone");
+        assert_eq!(edited_dates(&odd), ["20260901T090000"]);
         let event = parse_ical_event(OVERRIDE_FIRST_SERIES, "/c/series.ics").unwrap();
         assert_eq!(event.summary.as_deref(), Some("Master"));
         assert_eq!(event.recurrence_rule.as_deref(), Some("FREQ=WEEKLY"));
@@ -6011,6 +6075,22 @@ mod tests {
         assert_eq!(free.matches("SEQUENCE:4").count(), 2, "{free}");
         let busy = to(&ics, ShowAs::Busy);
         assert_eq!(busy.matches("TRANSP:TRANSPARENT").count(), 1, "{busy}");
+        let class = |ics: &str, private| {
+            let patch = EventPatch {
+                private: Some(private),
+                ..EventPatch::default()
+            };
+            patch_ics(ics, &patch).unwrap()
+        };
+        let private = class(&ics, true);
+        assert_eq!(private.matches("CLASS:PRIVATE").count(), 3, "{private}");
+        assert_eq!(private.matches("SEQUENCE:4").count(), 2, "{private}");
+        assert!(
+            parse_ical_events(&private, "")
+                .iter()
+                .all(|one| one.private)
+        );
+        assert!(!class(&private, false).contains("CLASS"));
     }
 
     const OVERRIDE_FIRST_SERIES: &str = concat!(
@@ -6156,6 +6236,7 @@ mod tests {
             recurrence_rule: None,
             reminders: Vec::new(),
             show_as: None,
+            private: false,
         }
     }
 
@@ -7489,10 +7570,10 @@ mod tests {
         let client = CaldavClient::new(&server.uri(), None).unwrap();
 
         let exclusion = client
-            .delete_occurrence(
+            .delete_occurrences(
                 "token",
                 "/dav/cal/u/default/series.ics",
-                "20260808T090000",
+                &["20260808T090000"],
                 None,
                 false,
                 None,
@@ -7500,8 +7581,43 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(exclusion.removed_override);
+        assert!(exclusion[0].removed_override);
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn several_occurrences_go_in_one_write_or_none_does() {
+        let href = "/dav/cal/u/default/series.ics";
+        for (other, writes) in [("2026-08-15T09:00", 1), ("2026-08-16T09:00", 0)] {
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(WEEKLY_SERIES))
+                .mount(&server)
+                .await;
+            Mock::given(method("REPORT"))
+                .respond_with(
+                    ResponseTemplate::new(207).set_body_string(expanded("20260815T010000Z")),
+                )
+                .mount(&server)
+                .await;
+            Mock::given(method("PUT"))
+                .and(body_string_contains(
+                    "EXDATE;TZID=Asia/Shanghai:20260808T090000",
+                ))
+                .and(body_string_contains(
+                    "EXDATE;TZID=Asia/Shanghai:20260815T090000",
+                ))
+                .respond_with(ResponseTemplate::new(204))
+                .expect(writes)
+                .mount(&server)
+                .await;
+            let client = CaldavClient::new(&server.uri(), None).unwrap();
+            let done = client
+                .delete_occurrences("t", href, &["2026-08-08T09:00", other], None, false, None)
+                .await;
+            assert_eq!(done.ok().map(|all| all.len()), (writes == 1).then_some(2));
+            server.verify().await;
+        }
     }
 
     #[tokio::test]
@@ -7533,7 +7649,7 @@ mod tests {
             let client = CaldavClient::new(&server.uri(), None).unwrap();
             let href = "/dav/cal/u/default/series.ics";
             let result = client
-                .delete_occurrence("token", href, given, None, false, None)
+                .delete_occurrences("token", href, &[given], None, false, None)
                 .await;
             assert_eq!(result.is_ok(), writes == 1, "{given}: {result:?}");
             server.verify().await;
@@ -7563,10 +7679,10 @@ mod tests {
         let client = CaldavClient::new(&server.uri(), None).unwrap();
 
         let exclusion = client
-            .delete_occurrence(
+            .delete_occurrences(
                 "token",
                 "/dav/cal/u/default/series.ics",
-                "20260815T090000",
+                &["20260815T090000"],
                 None,
                 false,
                 None,
@@ -7574,7 +7690,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(exclusion.already_excluded);
+        assert!(exclusion[0].already_excluded);
         // wiremock fails verification on any unmatched request, so a PUT here
         // would surface rather than pass silently.
         server.verify().await;

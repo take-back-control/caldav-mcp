@@ -8,6 +8,8 @@ semantic versioning. Versions before 0.4.0 were not published here.
 ### Added
 
 - `respond_to_event` answers an invitation that is only in a mail: give the text of its `text/calendar` attachment in `invitation`. It is put into the calendar with the answer.
+- `delete_occurrence` and `respond_to_event` take `more_recurrence_ids`: several dates of a series in one call.
+- `create_event` and `update_event` take `private`, and events that are marked as private say so.
 - `create_event`, `update_event` and `update_occurrence` take `show_as`: `free` for a note that blocks no time, such as a birthday.
 - `list_events` and `search_events` take `series_once`, which shows each series once with its next 30 other starts in `also_on`.
 - `list_events` takes `only_unanswered`, for the invitations that wait for an answer. `free_busy` marks them with `unanswered`.
@@ -18,6 +20,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Changed
 
+- `recurrence_id_value` has the same form after a change as in lists.
 - `get_event_raw` gives the times in `components` on the clock of the event, no longer in UTC.
 - Lists of events are read faster.
 - `update_occurrence` and `delete_occurrence` no longer ask for `send_scheduling_messages` when nobody gets mail anyway.

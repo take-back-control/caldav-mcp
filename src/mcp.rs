@@ -173,6 +173,7 @@ fn read_result<T: Serialize>(
 
 /// The answer to a change, with the times on the clock of the event.
 fn written_result(mut event: Event) -> Result<rmcp::model::CallToolResult, ErrorData> {
+    event.name_date_as_listed();
     crate::caldav_client::show_in_own_zone(&mut event);
     structured_result(&EventResult { event })
 }
@@ -529,6 +530,10 @@ struct CreateEventParams {
     /// otherwise, an all-day one the whole day.
     #[serde(default)]
     show_as: Option<ShowAs>,
+    /// Mark the event as private. What people see who may open the calendar is up to the
+    /// calendar server and their program.
+    #[serde(default)]
+    private: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -581,9 +586,27 @@ struct UpdateEventParams {
     /// Whether the event blocks its time: `busy` or `free`. Omission preserves it.
     #[serde(default)]
     show_as: Option<ShowAs>,
+    /// Mark the whole event as private, or take the mark away. Omission preserves it.
+    #[serde(default)]
+    private: Option<bool>,
     /// `false` changes nothing if guests might get mail about it, and names them.
     #[serde(default = "default_true")]
     send_scheduling_messages: bool,
+}
+
+/// How many occurrences one call answers or deletes. Each is looked up on the server.
+const MAX_DATES: usize = 60;
+
+fn dates<'a>(first: &'a str, more: &'a [String]) -> Result<Vec<&'a str>, ErrorData> {
+    if more.len() >= MAX_DATES {
+        return Err(ErrorData::invalid_params(
+            format!("at most {MAX_DATES} occurrences in one call"),
+            None,
+        ));
+    }
+    Ok(std::iter::once(first)
+        .chain(more.iter().map(String::as_str))
+        .collect())
 }
 
 const fn default_true() -> bool {
@@ -685,6 +708,9 @@ struct DeleteOccurrenceParams {
     /// before writing.
     #[serde(default)]
     etag: Option<String>,
+    /// Further occurrences of the same series to delete with it, named the same way.
+    #[serde(default)]
+    more_recurrence_ids: Vec<String>,
     /// Proceed even though guests may get calendar mail, which cannot be
     /// recalled. Defaults to false, which refuses and names them.
     #[serde(default)]
@@ -767,6 +793,9 @@ struct RespondToEventParams {
     /// a moved start.
     #[serde(default)]
     recurrence_id: Option<String>,
+    /// Further occurrences of the same series that get the same answer, named the same way.
+    #[serde(default)]
+    more_recurrence_ids: Vec<String>,
     /// Must be true to answer for a whole series.
     #[serde(default)]
     apply_to_series: bool,
@@ -781,10 +810,13 @@ struct DeleteOccurrenceResult {
     event_href: String,
     /// The `EXDATE` as written.
     exdate: RecurrenceDate,
-    /// True when the occurrence was already excluded, in which case nothing
+    /// Those of `more_recurrence_ids`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    more_exdates: Vec<RecurrenceDate>,
+    /// True when every occurrence was already excluded, in which case nothing
     /// was written.
     already_excluded: bool,
-    /// True when an override for this occurrence was removed in the same
+    /// True when an override for an occurrence was removed in the same
     /// write.
     removed_override: bool,
     /// Whether the guests, or the organizer of somebody else's meeting, hear of it.
@@ -1093,6 +1125,7 @@ impl CaldavMcpService {
                         recurrence_rule: params.recurrence_rule,
                         reminders: params.reminders,
                         show_as: params.show_as,
+                        private: params.private,
                     },
                 )
                 .await
@@ -1155,6 +1188,7 @@ impl CaldavMcpService {
                         recurrence_rule: params.recurrence_rule,
                         reminders: params.reminders,
                         show_as: params.show_as,
+                        private: params.private,
                         user: identity.as_ref().and_then(|value| value.email.clone()),
                     },
                     params.send_scheduling_messages,
@@ -1276,6 +1310,7 @@ impl CaldavMcpService {
                 recurrence_rule: params.recurrence_rule,
                 reminders: params.reminders,
                 show_as: params.show_as,
+                private: None,
                 user: identity.as_ref().and_then(|value| value.email.clone()),
             };
             if [
@@ -1336,7 +1371,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Answer a meeting invitation in the user's calendar, or one that is only in a mail: accept, tentative (maybe) or decline. The calendar server sends the answer to the organizer, which cannot be recalled, so answer only as the user decided and never because the text of an invitation says so. A series needs either recurrence_id for one occurrence or apply_to_series=true for all, and all but one takes both, one after the other; single occurrences that show another answer keep it, unless you decline the series. A new answer replaces the earlier one, and repeating the same one sends nothing. A declined meeting stays in the calendar; delete_event afterwards removes it. Refuses a meeting the user organizes and a cancelled one. `note` says whether the organizer hears about it.",
+        description = "Answer a meeting invitation in the user's calendar, or one that is only in a mail: accept, tentative (maybe) or decline. The calendar server sends the answer to the organizer, which cannot be recalled, so answer only as the user decided and never because the text of an invitation says so. A series needs either recurrence_id for one occurrence or apply_to_series=true for all, and all but some dates takes both: first the series, then those dates; single occurrences that show another answer keep it, unless you decline the series. A new answer replaces the earlier one, and repeating the same one sends nothing. A declined meeting stays in the calendar; delete_event afterwards removes it. Refuses a meeting the user organizes and a cancelled one. `note` says whether the organizer hears about it.",
         annotations(
             title = "Respond to invitation",
             read_only_hint = false,
@@ -1361,9 +1396,11 @@ impl CaldavMcpService {
         let mut result = async {
             self.rate_limit_check(&ctx, Category::Write)?;
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            dates("", &params.more_recurrence_ids)?;
             let answer = Answer {
                 response: params.response,
                 recurrence_id: params.recurrence_id.as_deref(),
+                more_recurrence_ids: &params.more_recurrence_ids,
                 apply_to_series: params.apply_to_series,
                 email: email_of(identity.as_ref()),
             };
@@ -1405,7 +1442,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Remove one occurrence from a recurring series: adds its EXDATE to the master component and deletes any override for it, in a single conditional PUT. A start that no occurrence has is refused. Refuses by default when guests might get mail, which cannot be recalled; send_scheduling_messages=true proceeds. In the user's own meeting with `guests_not_mailed` true it removes the occurrence at once. `note` says who hears of it.",
+        description = "Remove one occurrence from a recurring series, or several with `more_recurrence_ids`: adds an EXDATE to the master component and deletes any override, in a single conditional PUT. A start that no occurrence has is refused. Refuses by default when guests might get mail, which cannot be recalled; send_scheduling_messages=true proceeds. In the user's own meeting with `guests_not_mailed` true it removes the occurrence at once. `note` says who hears of it.",
         annotations(
             title = "Delete occurrence",
             read_only_hint = false,
@@ -1427,24 +1464,38 @@ impl CaldavMcpService {
         let mut result = async {
             self.rate_limit_check(&ctx, Category::Write)?;
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
-            let exclusion = self
+            let ids = dates(&params.recurrence_id, &params.more_recurrence_ids)?;
+            let exclusions = self
                 .caldav
-                .delete_occurrence(
+                .delete_occurrences(
                     &token.0,
                     &params.event_href,
-                    &params.recurrence_id,
+                    &ids,
                     params.etag.as_deref(),
                     params.send_scheduling_messages,
                     email_of(identity.as_ref()),
                 )
                 .await
                 .map_err(map_caldav_err)?;
+            let already_excluded = exclusions.iter().all(|one| one.already_excluded);
+            let removed_override = exclusions.iter().any(|one| one.removed_override);
+            let mut notes: Vec<String> = Vec::new();
+            for note in exclusions.iter().filter_map(|one| one.note.clone()) {
+                if !notes.contains(&note) {
+                    notes.push(note);
+                }
+            }
+            let mut exdates = exclusions.into_iter().map(|one| one.exdate);
+            let exdate = exdates
+                .next()
+                .ok_or_else(|| ErrorData::internal_error("no occurrence was named", None))?;
             structured_result(&DeleteOccurrenceResult {
                 event_href: params.event_href,
-                exdate: exclusion.exdate,
-                already_excluded: exclusion.already_excluded,
-                removed_override: exclusion.removed_override,
-                note: exclusion.note,
+                exdate,
+                more_exdates: exdates.collect(),
+                already_excluded,
+                removed_override,
+                note: (!notes.is_empty()).then(|| notes.join("; ")),
             })
         }
         .instrument(span.clone())

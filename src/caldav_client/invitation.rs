@@ -43,6 +43,8 @@ pub struct Answer<'a> {
     pub response: Response,
     /// The original start of one occurrence.
     pub recurrence_id: Option<&'a str>,
+    /// Those of further occurrences that get the same answer.
+    pub more_recurrence_ids: &'a [String],
     pub apply_to_series: bool,
     /// The address in the access token.
     pub email: Option<&'a str>,
@@ -489,7 +491,7 @@ pub fn answers_before(old: &[Vec<String>], later: &[Vec<String>]) -> String {
     if lost.is_empty() {
         return String::new();
     }
-    format!(" Answers so far: {}.", some_of(lost))
+    format!(" Answers that no longer count for it: {}.", some_of(lost))
 }
 
 /// Who hears that one date was taken out of the series `before`; `None` for an event
@@ -919,6 +921,25 @@ fn answer_component(
     })
 }
 
+fn answer_occurrence(
+    lines: &[String],
+    occurrence: &super::Occurrence,
+    response: Response,
+    email: &str,
+) -> Result<Answered, CaldavError> {
+    if let Some(start) = occurrence.position {
+        return answer_component(lines.to_vec(), &[], start, response, email);
+    }
+    // Built from the series, so it has the same guests and answer.
+    let alone = unfold_ical_lines(&alone(&occurrence.component));
+    let mut answered = answer_component(alone, lines, 1, response, email)?;
+    if answered.ics.is_some() {
+        let component = event_lines(&unfold_ical_lines(&answered.event));
+        answered.ics = Some(write_occurrence(lines.to_vec(), occurrence, component));
+    }
+    Ok(answered)
+}
+
 impl CaldavClient {
     /// Answers an invitation that came by mail and is in no calendar yet, and
     /// puts it into `calendar_href`.
@@ -929,7 +950,7 @@ impl CaldavClient {
         ics: &str,
         answer: &Answer<'_>,
     ) -> Result<Event, CaldavError> {
-        if answer.recurrence_id.is_some() {
+        if answer.recurrence_id.is_some() || !answer.more_recurrence_ids.is_empty() {
             return invalid(
                 "answer for the whole series first, with apply_to_series=true; then \
                  `recurrence_id` works with the `event_href` of the answer",
@@ -971,6 +992,55 @@ impl CaldavClient {
             })
     }
 
+    /// Answers for the occurrences `ids`, all in one object: the first of them, and a note
+    /// for all.
+    async fn answer_dates(
+        &self,
+        token: &str,
+        event_href: &str,
+        ics: &str,
+        mut lines: Vec<String>,
+        ids: &[&str],
+        answer: &Answer<'_>,
+    ) -> Result<Answered, CaldavError> {
+        let email = answer.email.unwrap_or_default().trim();
+        let mut all: Option<Answered> = None;
+        let mut notes: Vec<String> = Vec::new();
+        for id in ids {
+            let has_master = event_components(&lines)
+                .iter()
+                .any(|event| properties(event, "RECURRENCE-ID").is_empty());
+            let one = if has_master {
+                let occurrence = find_occurrence(&lines, id)?;
+                self.require_occurrence(token, event_href, ics, &lines, &occurrence)
+                    .await?;
+                answer_occurrence(&lines, &occurrence, answer.response, email)?
+            } else {
+                let start = lone_occurrence(&lines, id)?;
+                answer_component(lines.clone(), &[], start, answer.response, email)?
+            };
+            if let Some(updated) = &one.ics {
+                lines = unfold_ical_lines(updated);
+            }
+            if one.ics.is_some() && !notes.contains(&one.note) {
+                notes.push(one.note.clone());
+            }
+            let ics = one.ics.clone();
+            let all = all.get_or_insert(one);
+            all.ics = ics.or_else(|| all.ics.take());
+        }
+        let Some(mut all) = all else {
+            return invalid("recurrence_id is missing");
+        };
+        if !notes.is_empty() {
+            all.note = notes.join("; ");
+        }
+        if ids.len() > 1 {
+            let _ = write!(all.note, ". The answer stands for {} dates", ids.len());
+        }
+        Ok(all)
+    }
+
     /// Answers an invitation for the user.
     pub async fn respond_to_event(
         &self,
@@ -980,38 +1050,19 @@ impl CaldavClient {
         answer: &Answer<'_>,
     ) -> Result<Event, CaldavError> {
         let email = answer.email.unwrap_or_default().trim();
-        if answer.recurrence_id.is_some() && answer.apply_to_series {
+        let more = answer.more_recurrence_ids.iter().map(String::as_str);
+        let ids: Vec<&str> = answer.recurrence_id.into_iter().chain(more).collect();
+        if !ids.is_empty() && answer.apply_to_series {
             return invalid("give either `recurrence_id` or apply_to_series=true, not both");
         }
         let (ics, current_etag, _) = self.get_event_raw(token, event_href).await?;
         let lines = unfold_ical_lines(&ics);
         refuse_nested_events(&lines)?;
-        let has_master = event_components(&lines)
-            .iter()
-            .any(|event| properties(event, "RECURRENCE-ID").is_empty());
-        let answered = match answer.recurrence_id {
-            None => answer_all(lines, answer, email)?,
-            Some(id) if !has_master => {
-                let start = lone_occurrence(&lines, id)?;
-                answer_component(lines, &[], start, answer.response, email)?
-            }
-            Some(id) => {
-                let occurrence = find_occurrence(&lines, id)?;
-                self.require_occurrence(token, event_href, &ics, &lines, &occurrence)
-                    .await?;
-                if let Some(start) = occurrence.position {
-                    answer_component(lines, &[], start, answer.response, email)?
-                } else {
-                    // Built from the series, so it has the same guests and answer.
-                    let alone = unfold_ical_lines(&alone(&occurrence.component));
-                    let mut answered = answer_component(alone, &lines, 1, answer.response, email)?;
-                    if answered.ics.is_some() {
-                        let component = event_lines(&unfold_ical_lines(&answered.event));
-                        answered.ics = Some(write_occurrence(lines, &occurrence, component));
-                    }
-                    answered
-                }
-            }
+        let answered = if ids.is_empty() {
+            answer_all(lines, answer, email)?
+        } else {
+            self.answer_dates(token, event_href, &ics, lines, &ids, answer)
+                .await?
         };
         // Before the PUT, so that nothing can fail once the write is done.
         let mut event = parse_ical_event(&answered.event, event_href)?;
@@ -1091,6 +1142,7 @@ mod tests {
         Answer {
             response,
             recurrence_id: None,
+            more_recurrence_ids: &[],
             apply_to_series,
             email: Some(BOB),
         }
@@ -1333,6 +1385,13 @@ mod tests {
             "the calendar server tells the guests about this change. Newly invited: \
              dan@kanjo.sg. No longer invited, and perhaps told so: carol@kanjo.sg"
         );
+        let both = [&before, &after].map(|ics| unfold_ical_lines(ics));
+        let refused = super::super::refuse_scheduling(&both, Some("alice@kanjo.sg"));
+        let refused = refused.unwrap_err().to_string();
+        assert!(
+            refused.contains(": bob@kanjo.sg, carol@kanjo.sg, dan@kanjo.sg."),
+            "{refused}"
+        );
         assert_eq!(
             note(None, &after).unwrap(),
             "the calendar server sends the guests an invitation"
@@ -1433,7 +1492,7 @@ mod tests {
         let note = exclusion_note(&lines, Some(BOB), |_| false).unwrap();
         assert!(note.contains("the user declines this date"), "{note}");
         let refused = |user| {
-            super::super::refuse_scheduling(&lines, user)
+            super::super::refuse_scheduling(std::slice::from_ref(&lines), user)
                 .unwrap_err()
                 .to_string()
         };
@@ -1791,7 +1850,7 @@ mod tests {
             .and(body_string_contains("PARTSTAT=DECLINED:mailto:Bob"))
             .and(body_string_contains("PARTSTAT=NEEDS-ACTION"))
             .respond_with(ResponseTemplate::new(204).insert_header("etag", "\"v2\""))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         let client = CaldavClient::new(&server.uri(), None).unwrap();
@@ -1803,6 +1862,19 @@ mod tests {
             .unwrap();
         assert_eq!(event.etag.as_deref(), Some("\"v2\""));
         assert_eq!(event.start.as_deref(), Some("2026-08-15T01:00:00Z"));
+        // With another date in the same write.
+        let more = ["2026-08-08T09:00".to_owned()];
+        wanted.more_recurrence_ids = &more;
+        let event = client
+            .respond_to_event("token", HREF, None, &wanted)
+            .await
+            .unwrap();
+        assert_eq!(event.start.as_deref(), Some("2026-08-15T01:00:00Z"));
+        let note = event.note.unwrap();
+        assert!(note.ends_with("The answer stands for 2 dates"), "{note}");
+        let sent = server.received_requests().await.unwrap();
+        let last = String::from_utf8(sent.last().unwrap().body.clone()).unwrap();
+        assert_eq!(last.matches("PARTSTAT=DECLINED").count(), 2, "{last}");
         server.verify().await;
     }
 }

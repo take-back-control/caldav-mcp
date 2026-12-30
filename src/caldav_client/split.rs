@@ -11,10 +11,10 @@ use reqwest::Method;
 use super::{
     CaldavClient, CaldavError, Event, EventPatch, MAX_WINDOW_DAYS, MOVED_START, Occurrence,
     RecurrenceDate, Temporal, alarms, alone, ask_guests_again, component_lines, date_like,
-    direct_event_properties, end_of_day, escape_ical, event_components, event_from_lines,
-    event_lines, find_occurrence, format_dav_utc, generate_uid, is_same_rule, is_until, last_day,
-    local_time, master_at, master_event_start, moved_end, normalize_etag, occurrence_property,
-    other_organizer, parameter_value, parse_ical_events, parse_input_temporal, patch_ics,
+    direct_event_properties, edited_dates, end_of_day, escape_ical, event_components,
+    event_from_lines, event_lines, find_occurrence, format_dav_utc, generate_uid, is_same_rule,
+    is_until, last_day, local_time, master_at, master_event_start, moved_end, normalize_etag,
+    occurrence_property, other_organizer, parameter_value, parse_input_temporal, patch_ics,
     properties, recurrence_dates, refuse_nested_events, refuse_scheduling, remove_overrides,
     render_temporal, replace_event_property, replace_property_at, series_occurrence,
     show_in_own_zone, split_property, stored_start, temporal_to_utc, touch_component,
@@ -73,7 +73,7 @@ impl CaldavClient {
         let occurrence = find_occurrence(&lines, recurrence_id)?;
         let series = Series::read(&lines, patch)?;
         if !allow_scheduling {
-            refuse_scheduling(&lines, patch.user.as_deref())?;
+            refuse_scheduling(std::slice::from_ref(&lines), patch.user.as_deref())?;
         }
         self.require_occurrence(token, event_href, &ics, &lines, &occurrence)
             .await?;
@@ -134,10 +134,7 @@ impl CaldavClient {
                 later: event.href,
             });
         }
-        event.edited_occurrences = parse_ical_events(&later, "")
-            .into_iter()
-            .filter_map(|event| event.recurrence_id_value)
-            .collect();
+        event.edited_occurrences = edited_dates(&later);
         show_in_own_zone(&mut event);
         let mut note = format!(
             "The series is now two: this one from {} on, and {event_href} with the dates before.",
@@ -1535,7 +1532,7 @@ mod tests {
                     let event = result.unwrap();
                     assert_ne!(event.href, href);
                     assert_eq!(event.etag.as_deref(), Some("\"n1\""));
-                    assert_eq!(event.edited_occurrences, ["20270223T093000"]);
+                    assert_eq!(event.edited_occurrences, ["20270223T013000Z"]);
                     assert!(event.note.unwrap().contains(href));
                 }
                 412 => assert!(matches!(result, Err(CaldavError::Conflict))),

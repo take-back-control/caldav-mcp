@@ -10,7 +10,7 @@ for services you run or own.
 
 | Tool | Access | What it does |
 |---|---|---|
-| `create_event` | write · additive · reaches others | Create an event in a calendar. With attendees it writes `ORGANIZER`, so they are invited by mail. `reminders` are minutes before the start; `show_as: "free"` keeps the time free. |
+| `create_event` | write · additive · reaches others | Create an event in a calendar. With attendees it writes `ORGANIZER`, so they are invited by mail. `reminders` are minutes before the start; `show_as: "free"` keeps the time free, `private: true` marks the event as private. |
 | `delete_event` | write · destructive · reaches others | Delete an event by href, optionally guarded by its ETag. For a recurring event this deletes the entire series. |
 | `delete_occurrence` | write · destructive · reaches others | Remove one occurrence from a recurring series in one conditional `PUT`. Refuses a start the series does not have, and by default an event whose guests might get mail; `send_scheduling_messages: true` proceeds. |
 | `free_busy` | read | Return busy event intervals across selected calendars for a time window. |
