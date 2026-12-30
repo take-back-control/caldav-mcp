@@ -2126,8 +2126,6 @@ fn exclude_occurrence(
     if !allow_scheduling {
         refuse_scheduling(&lines, user)?;
     }
-    // Before the edited date goes: it can have guests of its own.
-    let note = invitation::exclusion_note(&lines, user);
     let start = stored_start(&occurrence_property("EXDATE", &exdate));
     let own_start = properties(&direct_event_properties(&event_lines(&lines)), "DTSTART");
     let own_start = own_start.first().and_then(|line| split_property(line));
@@ -2177,6 +2175,8 @@ fn exclude_occurrence(
         },
         |start| is_excluded(&lines, start),
     );
+    // Before the edited date goes: it can have guests of its own.
+    let note = invitation::exclusion_note(&lines, user, is_target);
     let removed_override = remove_overrides(&mut lines, is_target);
     if already_excluded && !removed_override {
         return Ok(Exclusion {
@@ -2360,12 +2360,11 @@ fn no_such_occurrence(start: &str) -> CaldavError {
 
 /// `user` is the address of the sign-in.
 fn refuse_scheduling(lines: &[String], user: Option<&str>) -> Result<(), CaldavError> {
-    let attendees = invitation::other_organizer(lines, user)
-        .map_or_else(|| all_attendees(lines), |organizer| vec![organizer]);
-    if attendees.is_empty() || !invitation::may_mail(lines, user) {
+    let who = invitation::may_mail(lines, user);
+    if who.is_empty() {
         Ok(())
     } else {
-        Err(CaldavError::SchedulingRefused(attendees))
+        Err(CaldavError::SchedulingRefused(who))
     }
 }
 
@@ -2846,30 +2845,6 @@ fn refuse_unclear_override(
             date.value
         )))
     })
-}
-
-/// Every `ATTENDEE` in the object, master and overrides alike.
-///
-/// All of them, and assume all of them are mailed. `send_update_messages()`
-/// skips only `email.is_local`, and `is_local` is exact membership of the
-/// *authenticated account's own* address set — its addresses and its groups'
-/// — not the domains the server hosts. Another mailbox on the same Stalwart is
-/// not local to this account and does receive an iMIP. Naming too many is
-/// recoverable; naming too few puts mail in a stranger's inbox.
-fn all_attendees(lines: &[String]) -> Vec<String> {
-    let mut attendees = Vec::new();
-    for line in lines {
-        let Some((head, value)) = split_property(line) else {
-            continue;
-        };
-        if property_name(head).eq_ignore_ascii_case("ATTENDEE") {
-            let address = strip_mailto(&unescape_ical(value));
-            if !attendees.contains(&address) {
-                attendees.push(address);
-            }
-        }
-    }
-    attendees
 }
 
 /// The `RANGE` parameter on the override whose `RECURRENCE-ID` line is a target.
@@ -5382,7 +5357,7 @@ mod tests {
         let refused = client.update_event("token", href, None, &invites, false);
         assert!(matches!(
             refused.await,
-            Err(CaldavError::SchedulingRefused(who)) if who == ["amy@example.test"]
+            Err(CaldavError::SchedulingRefused(who)) if who == ["boss@example.test", "amy@example.test"]
         ));
         client.delete_event("token", href, None).await.unwrap();
 

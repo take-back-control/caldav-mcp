@@ -28,12 +28,12 @@ const MOST_YEARS: usize = 20;
 /// What the guests hear of the new series `later`, as the end of a note.
 fn guests_told(later: &str, user: Option<&str>) -> String {
     let lines = unfold_ical_lines(later);
-    if super::invitation::may_mail(&lines, user) {
-        let left_out = super::invitation::left_out(&event_components(&lines), &[]);
-        format!(" The guests are invited to the new one and have to answer again{left_out}.")
-    } else {
+    if super::invitation::may_mail(&lines, user).is_empty() {
         " The guests were not told, and what they had answered does not count for the new one."
             .to_owned()
+    } else {
+        let left_out = super::invitation::left_out(&event_components(&lines), &[]);
+        format!(" The guests are invited to the new one and have to answer again{left_out}.")
     }
 }
 
