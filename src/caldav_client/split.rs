@@ -414,6 +414,7 @@ impl Series {
             ("DESCRIPTION", patch.description.is_some()),
             ("LOCATION", patch.location.is_some()),
             ("STATUS", patch.status.is_some()),
+            ("TRANSP", patch.show_as.is_some()),
         ] {
             if patched {
                 replace_property_at(lines, at, name, properties(&master, name));

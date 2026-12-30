@@ -3944,6 +3944,11 @@ fn patch_overrides(
                 changed = true;
             }
         }
+        // Only the user's own calendar shows this, so it is no change for the guests.
+        let transp = |lines: &[String]| value(lines, "TRANSP").unwrap_or_else(|| "OPAQUE".into());
+        if patch.show_as.is_some() && transp(&own) == transp(before) {
+            replace_property_at(lines, start, "TRANSP", properties(&after, "TRANSP"));
+        }
         // An occurrence that still has the old length gets the new one.
         let edited = event_from_lines(&own, String::new());
         let read = |value: &str| parse_input_temporal(value, "UTC").ok();
@@ -5891,6 +5896,35 @@ mod tests {
         assert_eq!(instance.recurrence_id_value.as_deref(), Some("20260901"));
         assert!(instance.recurrence_id_tzid.is_none());
         assert!(instance.recurrence_id_range.is_none());
+    }
+
+    #[test]
+    fn free_or_busy_reaches_the_edited_dates_that_had_the_value_of_the_series() {
+        let date = |day: &str, more: &str| {
+            format!(
+                "BEGIN:VEVENT\r\nUID:s\r\nRECURRENCE-ID:{day}T090000Z\r\nDTSTART:{day}T090000Z\r\n\
+                 SEQUENCE:4\r\n{more}END:VEVENT\r\n"
+            )
+        };
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\nDTSTART:20260801T090000Z\r\n\
+             RRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\n{}{}END:VCALENDAR\r\n",
+            date("20260808", "TRANSP:OPAQUE\r\n"),
+            date("20260815", "TRANSP:TRANSPARENT\r\n"),
+        );
+        let to = |ics: &str, show_as| {
+            let patch = EventPatch {
+                show_as: Some(show_as),
+                ..EventPatch::default()
+            };
+            patch_ics(ics, &patch).unwrap()
+        };
+        let free = to(&ics, ShowAs::Free);
+        assert_eq!(free.matches("TRANSP:TRANSPARENT").count(), 3, "{free}");
+        // The guests hear of no change.
+        assert_eq!(free.matches("SEQUENCE:4").count(), 2, "{free}");
+        let busy = to(&ics, ShowAs::Busy);
+        assert_eq!(busy.matches("TRANSP:TRANSPARENT").count(), 1, "{busy}");
     }
 
     const OVERRIDE_FIRST_SERIES: &str = concat!(

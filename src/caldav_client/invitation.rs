@@ -1,6 +1,7 @@
 //! Answers to invitations. The user changes only the own `PARTSTAT`, and the
 //! calendar server sends the answer to the organizer (RFC 6638, 3.2.2.3).
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use chrono::{DateTime, Utc};
@@ -127,13 +128,13 @@ fn own_answer(event: &[String], email: &str) -> Option<&'static str> {
 
 /// Writes the answer into the `VEVENT` that begins at `start`. Everything else
 /// is the organizer's, `SEQUENCE` too.
-fn write_answer(lines: &mut Vec<String>, start: usize, email: &str, response: Response) {
+fn write_answer(lines: &mut Vec<String>, start: usize, email: &str, partstat: &str) {
     let event = direct_event_properties(&component_lines(lines, start));
     let guests = properties(&event, "ATTENDEE")
         .iter()
         .map(|line| {
             if is_own(line, email) {
-                with_parameters(line, &format!("PARTSTAT={}", response.partstat()))
+                with_parameters(line, &format!("PARTSTAT={partstat}"))
             } else {
                 line.clone()
             }
@@ -334,9 +335,10 @@ pub fn change_note(before: Option<&str>, after: &str, email: Option<&str>) -> Op
     let server_sends = split_property(&line)
         .and_then(|(head, _)| parameter_value(head, "SCHEDULE-AGENT"))
         .is_none_or(|agent| agent.eq_ignore_ascii_case("SERVER"));
+    let over = is_over(&new);
     let mut note = if !server_sends {
         "the guests were not told: this event tells the calendar server to send them nothing"
-    } else if is_over(&new) == Some(true) {
+    } else if over == Some(true) {
         "the guests were not told: the meeting is over"
     } else if before.is_none() {
         "the calendar server sends the guests an invitation"
@@ -344,6 +346,9 @@ pub fn change_note(before: Option<&str>, after: &str, email: Option<&str>) -> Op
         "the calendar server tells the guests about this change"
     }
     .to_owned();
+    if server_sends && over.is_none() {
+        note.push_str(", unless the last date of the series is over");
+    }
     let lost = lost_answers(&old, &new);
     if !lost.is_empty() {
         let more = lost.len().saturating_sub(NAMED_DATES);
@@ -361,11 +366,40 @@ pub fn change_note(before: Option<&str>, after: &str, email: Option<&str>) -> Op
     Some(note)
 }
 
-/// The guests who had answered `old` and are asked again in `new`.
+/// The guests who had answered `old` and are asked again in `new`, in the series or
+/// in one of its edited occurrences.
 fn lost_answers(old: &[Vec<String>], new: &[Vec<String>]) -> Vec<String> {
-    let (Some(old), Some(new)) = (old.first(), new.first()) else {
-        return Vec::new();
+    let id = |event: &Vec<String>| properties(event, "RECURRENCE-ID");
+    let split = |events: &[Vec<String>]| -> (Vec<Vec<String>>, Vec<Vec<String>>) {
+        events
+            .iter()
+            .cloned()
+            .partition(|event| id(event).is_empty())
     };
+    let ((old_series, old_dates), (new_series, new_dates)) = (split(old), split(new));
+    let mut pairs: Vec<_> = old_series.iter().zip(&new_series).collect();
+    let same: Vec<_> = old_dates
+        .iter()
+        .filter_map(|old| Some((old, new_dates.iter().find(|new| id(new) == id(old))?)))
+        .collect();
+    if same.is_empty() {
+        // They moved along with the series. When it was split, the last ones did.
+        pairs.extend(old_dates.iter().rev().zip(new_dates.iter().rev()));
+    } else {
+        pairs.extend(same);
+    }
+    let mut lost = Vec::new();
+    for (old, new) in pairs {
+        for one in lost_in(old, new) {
+            if !lost.contains(&one) {
+                lost.push(one);
+            }
+        }
+    }
+    lost
+}
+
+fn lost_in(old: &[String], new: &[String]) -> Vec<String> {
     let old = event_from_lines(old, String::new());
     let new = event_from_lines(new, String::new());
     let is = |one: &String, other: &String| one.eq_ignore_ascii_case(other);
@@ -385,6 +419,57 @@ fn lost_answers(old: &[Vec<String>], new: &[Vec<String>]) -> Vec<String> {
 /// The largest invitation that is taken from a mail.
 const MAX_INVITATION_BYTES: usize = 256 * 1024;
 
+/// Refuses a file whose parts do not end where they should, and one with more than
+/// events and time zones: the user hears of the event, not of a task beside it.
+fn refuse_odd_parts(lines: &[String]) -> Result<(), CaldavError> {
+    let mut open: Vec<String> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let (head, value) = split_property(line).unwrap_or_default();
+        let part = value.trim().to_ascii_uppercase();
+        if head.trim().eq_ignore_ascii_case("BEGIN") {
+            if open.len() == 1 && !["VEVENT", "VTIMEZONE"].contains(&part.as_str()) {
+                return invalid("invitation: it holds something else than an event");
+            }
+            open.push(part);
+        } else if head.trim().eq_ignore_ascii_case("END")
+            && (open.pop().as_ref() != Some(&part) || (open.is_empty() && index + 1 < lines.len()))
+        {
+            return invalid("invitation: this calendar file is damaged");
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a file whose events are not one meeting: the answer shows only one.
+fn refuse_several_meetings(lines: &[String]) -> Result<(), CaldavError> {
+    let events = event_components(lines);
+    if events.is_empty() {
+        return invalid("invitation: there is no event in it");
+    }
+    let uids: Vec<_> = events
+        .iter()
+        .map(|event| properties(event, "UID"))
+        .collect();
+    let dates: Vec<_> = events
+        .iter()
+        .map(|event| properties(event, "RECURRENCE-ID"))
+        .collect();
+    let organizers: HashSet<_> = events
+        .iter()
+        .flat_map(|event| properties(event, "ORGANIZER"))
+        .map(|line| address(&line).trim().to_lowercase())
+        .collect();
+    let one_meeting = uids[0].len() == 1
+        && uids.iter().all(|uid| *uid == uids[0])
+        && (1..dates.len()).all(|index| !dates[..index].contains(&dates[index]))
+        && organizers.len() <= 1;
+    if one_meeting {
+        Ok(())
+    } else {
+        invalid("invitation: it holds more than one event, or one without a UID")
+    }
+}
+
 /// An invitation from a mail as it is kept in a calendar: without the method,
 /// which only a message has, and without the sender's alarms.
 fn from_mail(ics: &str) -> Result<Vec<String>, CaldavError> {
@@ -402,6 +487,7 @@ fn from_mail(ics: &str) -> Result<Vec<String>, CaldavError> {
         );
     }
     refuse_nested_events(&lines)?;
+    refuse_odd_parts(&lines)?;
     let method = lines
         .iter()
         .filter_map(|line| split_property(line))
@@ -422,19 +508,8 @@ fn from_mail(ics: &str) -> Result<Vec<String>, CaldavError> {
         in_alarm &= !line.eq_ignore_ascii_case("END:VALARM");
         kept
     });
-    let uids: Vec<_> = event_components(&lines)
-        .iter()
-        .map(|event| properties(event, "UID").into_iter().next())
-        .collect();
-    match uids.first() {
-        None => invalid("invitation: there is no event in it"),
-        Some(Some(uid))
-            if uids.iter().flatten().filter(|one| *one == uid).count() == uids.len() =>
-        {
-            Ok(lines)
-        }
-        Some(_) => invalid("invitation: it holds more than one event, or one without a UID"),
-    }
+    refuse_several_meetings(&lines)?;
+    Ok(lines)
 }
 
 const UNCHANGED: &str = "the invitation already shows this answer, so nothing was changed or sent";
@@ -502,7 +577,7 @@ fn answer_all(
             kept.push(format!("{date} ({})", answered.to_ascii_lowercase()));
             continue;
         }
-        write_answer(&mut lines, starts[index], email, answer.response);
+        write_answer(&mut lines, starts[index], email, wanted);
         changed = true;
     }
     let mut note = if changed {
@@ -589,7 +664,7 @@ fn answer_component(
     let organizer = organizer(&event, email)?;
     let changed = own_answer(&event, email) != Some(response.partstat());
     if changed {
-        write_answer(&mut lines, start, email, response);
+        write_answer(&mut lines, start, email, response.partstat());
     }
     Ok(Answered {
         event: alone(&component_lines(&lines, start)),
@@ -618,13 +693,17 @@ impl CaldavClient {
                  `recurrence_id` works with the `event_href` of the answer",
             );
         }
-        let lines = from_mail(ics)?;
+        let mut lines = from_mail(ics)?;
+        let email = answer.email.unwrap_or_default().trim();
         // Refused before anything is stored.
-        answer_all(
-            lines.clone(),
-            answer,
-            answer.email.unwrap_or_default().trim(),
-        )?;
+        answer_all(lines.clone(), answer, email)?;
+        // The file can hold this answer already, and storing it tells nobody.
+        for start in starts(&lines).into_iter().rev() {
+            let event = direct_event_properties(&component_lines(&lines, start));
+            if own_answer(&event, email) == Some(answer.response.partstat()) {
+                write_answer(&mut lines, start, email, "NEEDS-ACTION");
+            }
+        }
         let calendar = match calendar_href {
             Some(href) => href.to_owned(),
             None => match self.list_calendars(token).await?.as_slice() {
@@ -1038,6 +1117,33 @@ mod tests {
         assert!(!note.contains("carol"), "{note}");
         let note = change_note(None, &before, Some(BOB)).unwrap();
         assert!(note.contains("invitation"), "{note}");
+        // An edited occurrence loses its answers with the series, wherever it stands.
+        let event = |ics: &str, date: &str| {
+            let lines = event_components(&unfold_ical_lines(ics)).remove(0);
+            format!(
+                "BEGIN:VEVENT\r\n{date}{}\r\nEND:VEVENT\r\n",
+                lines.join("\r\n")
+            )
+        };
+        let open = before.replace("ACCEPTED", "NEEDS-ACTION");
+        for (series, date) in [(&open, &before), (&before, &open)] {
+            let object = |series: &str, date: &str, at: &str| {
+                let date = event(date, &format!("RECURRENCE-ID:{at}T090000Z\r\n"));
+                format!(
+                    "BEGIN:VCALENDAR\r\n{date}{}END:VCALENDAR\r\n",
+                    event(series, "")
+                )
+            };
+            let old = object(series, date, "20970217");
+            for at in ["20970217", "20970218"] {
+                let note = change_note(Some(&old), &object(&open, &open, at), Some(BOB)).unwrap();
+                assert!(note.contains("carol@kanjo.sg (accepted)"), "{note}");
+            }
+        }
+        let over = before.replace("20970210", "20200210");
+        let over = over.replace("UID:m", "UID:m\r\nRRULE:FREQ=WEEKLY;UNTIL=20200301T090000Z");
+        let note = change_note(Some(&over), &over, Some(BOB)).unwrap();
+        assert!(note.contains("unless the last date"), "{note}");
         let silent = before.replace("ORGANIZER", "ORGANIZER;SCHEDULE-AGENT=CLIENT");
         for ics in [silent, before.replace("20970210", "20200210")] {
             let note = change_note(Some(&ics), &ics, Some(BOB)).unwrap();
@@ -1067,6 +1173,17 @@ mod tests {
             mailed("METHOD:CANCEL\r\n"),
             mailed("METHOD:REPLY\r\n"),
             two,
+            object(&event(GUESTS).repeat(2)),
+            object(
+                &(event(GUESTS)
+                    + &event(&format!(
+                        "RECURRENCE-ID:20970217T090000Z\r\n{}",
+                        GUESTS.replace("alice", "eve")
+                    ))),
+            ),
+            object(&(event(GUESTS) + "BEGIN:VTODO\r\nUID:t\r\nEND:VTODO\r\n")),
+            meeting(GUESTS).replace("END:VALARM\r\n", ""),
+            meeting(GUESTS) + &meeting(GUESTS),
             event(GUESTS).replace("UID:m\r\n", ""),
             object(&event(GUESTS).replace("UID:m\r\n", "")),
             object(""),
@@ -1120,6 +1237,19 @@ mod tests {
             ..answer(Response::Accept, false)
         };
         let refused = client.answer_mailed("t", calendar, &ics, &stranger).await;
+        assert!(refused.is_err());
+        server.verify().await;
+        // A file that has the answer already is stored without it.
+        server.reset().await;
+        let answered = ics.replace("PARTSTAT=NEEDS-ACTION", "PARTSTAT=ACCEPTED");
+        Mock::given(method("PUT"))
+            .and(body_string_contains("PARTSTAT=NEEDS-ACTION"))
+            .respond_with(ResponseTemplate::new(507))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let yes = answer(Response::Accept, false);
+        let refused = client.answer_mailed("t", calendar, &answered, &yes).await;
         assert!(refused.is_err());
         server.verify().await;
         let there = "<D:error xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:caldav'>\
