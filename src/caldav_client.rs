@@ -72,7 +72,30 @@ fn size_limit(body: &str) -> Option<u64> {
     rest.split_once('<')?.0.trim().parse().ok()
 }
 
+/// The refusal of an event whose UID the calendar already has (RFC 4791
+/// §5.3.2.1), which servers send with 403, 409 or 412.
+fn already_there(body: &str) -> Option<CaldavError> {
+    let xml = Document::parse(body).ok()?;
+    let named = |node: &Node<'_, '_>, name| node.tag_name().name() == name;
+    let conflict = xml
+        .descendants()
+        .find(|node| named(node, "no-uid-conflict"))?;
+    let href = conflict.descendants().find(|node| named(node, "href"));
+    let place = href
+        .and_then(|node| node.text())
+        .map(str::trim)
+        .filter(|href| href.starts_with('/') && href.len() <= 500)
+        .map_or_else(String::new, |href| format!(" as {href}"));
+    Some(CaldavError::InvalidInput(format!(
+        "this event is already in the calendar{place}, so nothing was saved or sent. Use its \
+         event_href to answer or change it"
+    )))
+}
+
 fn refused_write(body: &str) -> CaldavError {
+    if let Some(refusal) = already_there(body) {
+        return refusal;
+    }
     size_limit(body).map_or(CaldavError::Conflict, |limit| {
         CaldavError::InvalidInput(format!(
             "with this change the event is larger than the {} KB the calendar server allows, \
@@ -1058,7 +1081,9 @@ impl CaldavClient {
             StatusCode::OK | StatusCode::CREATED | StatusCode::NO_CONTENT => {}
             StatusCode::PRECONDITION_FAILED => return Err(refused_write(&response.body)),
             // RFC 4918 §9.7.1: 409 when the collection does not exist.
-            StatusCode::NOT_FOUND | StatusCode::CONFLICT => return Err(CaldavError::NotFound),
+            StatusCode::NOT_FOUND | StatusCode::CONFLICT => {
+                return Err(already_there(&response.body).unwrap_or(CaldavError::NotFound));
+            }
             StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => {
                 return Err(CaldavError::CreateUnconfirmed(href));
             }
@@ -1518,7 +1543,13 @@ impl CaldavClient {
                 return Err(CaldavError::Unauthorized);
             }
             if status == StatusCode::FORBIDDEN {
-                return Err(CaldavError::Forbidden);
+                let short = response.content_length().is_some_and(|size| size <= 8192);
+                let reason = if short {
+                    response.text().await?
+                } else {
+                    String::new()
+                };
+                return Err(already_there(&reason).unwrap_or(CaldavError::Forbidden));
             }
             if status.is_redirection() {
                 if redirect_count == MAX_REDIRECTS {

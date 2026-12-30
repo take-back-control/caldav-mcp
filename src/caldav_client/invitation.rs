@@ -619,7 +619,8 @@ impl CaldavClient {
             );
         }
         let lines = from_mail(ics)?;
-        let answered = answer_all(
+        // Refused before anything is stored.
+        answer_all(
             lines.clone(),
             answer,
             answer.email.unwrap_or_default().trim(),
@@ -631,17 +632,22 @@ impl CaldavClient {
                 _ => return invalid("calendar_href: the user has several calendars; name one"),
             },
         };
-        let whole = answered
-            .ics
-            .unwrap_or_else(|| format!("{}\r\n", lines.join("\r\n")));
-        // The sender chose the UID, so it names no file.
-        let created = self
+        // Two steps: a server tells the organizer about an answer that changes,
+        // and Stalwart about none that an event is stored with. The sender chose
+        // the UID, so it names no file.
+        let whole = format!("{}\r\n", lines.join("\r\n"));
+        let stored = self
             .create_object(token, &calendar, &generate_uid(), &whole)
             .await?;
-        let mut event = parse_ical_event(&answered.event, &created.href)?;
-        event.etag = created.etag;
-        event.note = Some(answered.note);
-        Ok(event)
+        self.respond_to_event(token, &stored.href, None, answer)
+            .await
+            .map_err(|error| {
+                CaldavError::InvalidInput(format!(
+                    "the invitation is now in the calendar as {}, but it is not known whether the \
+                     answer was saved: {error}. Read it, then answer with its event_href",
+                    stored.href
+                ))
+            })
     }
 
     /// Answers an invitation for the user.
@@ -1076,15 +1082,31 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("PUT"))
             .and(header("If-None-Match", "*"))
-            .and(body_string_contains(
-                "PARTSTAT=ACCEPTED:mailto:Bob@kanjo.sg",
-            ))
+            .and(body_string_contains("PARTSTAT=NEEDS-ACTION"))
             .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"1\""))
             .expect(1)
             .mount(&server)
             .await;
         let client = CaldavClient::new(&server.uri(), None).unwrap();
         let ics = meeting(GUESTS).replace("UID:m", "UID:../../x");
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ETag", "\"1\"")
+                    .set_body_raw(ics.clone(), "text/calendar"),
+            )
+            .mount(&server)
+            .await;
+        // The answer comes as a change, or the server does not send it.
+        Mock::given(method("PUT"))
+            .and(header("If-Match", "\"1\""))
+            .and(body_string_contains(
+                "PARTSTAT=ACCEPTED:mailto:Bob@kanjo.sg",
+            ))
+            .respond_with(ResponseTemplate::new(204).insert_header("ETag", "\"2\""))
+            .expect(1)
+            .mount(&server)
+            .await;
         let calendar = Some("/dav/cal/u/default/");
         let event = client
             .answer_mailed("t", calendar, &ics, &answer(Response::Accept, false))
@@ -1099,6 +1121,28 @@ mod tests {
         };
         let refused = client.answer_mailed("t", calendar, &ics, &stranger).await;
         assert!(refused.is_err());
+        server.verify().await;
+        let there = "<D:error xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:caldav'>\
+            <C:no-uid-conflict><D:href>/dav/cal/u/default/a.ics</D:href></C:no-uid-conflict>\
+            </D:error>";
+        for (body, said) in [
+            (
+                there,
+                "already in the calendar as /dav/cal/u/default/a.ics,",
+            ),
+            (&there.replace("/dav", "x"), "already in the calendar, so"),
+            ("no", "no permission"),
+        ] {
+            server.reset().await;
+            Mock::given(method("PUT"))
+                .respond_with(ResponseTemplate::new(403).set_body_string(body))
+                .mount(&server)
+                .await;
+            let again = answer(Response::Accept, false);
+            let refused = client.answer_mailed("t", calendar, &ics, &again).await;
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains(said), "{error}");
+        }
     }
 
     #[test]
