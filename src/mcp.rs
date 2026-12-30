@@ -777,9 +777,9 @@ struct DeleteOccurrenceResult {
     /// True when an override for this occurrence was removed in the same
     /// write.
     removed_override: bool,
-    /// Whether the guests hear of it.
+    /// Whether the guests, or the organizer of somebody else's meeting, hear of it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    note: Option<&'static str>,
+    note: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1228,7 +1228,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Change one occurrence of a recurring series, for example move a single meeting, and leave the others as they are; with `and_later`, change it and all later ones, which only the organizer of a meeting can do. What you leave out stays as it is. Refuses a start the series does not have. Refuses by default when guests might get mail, which cannot be recalled; send_scheduling_messages=true proceeds. Where `guests_not_mailed` is true it changes the event at once. Uses ETag concurrency control.",
+        description = "Change one occurrence of a recurring series, for example move a single meeting, and leave the others as they are; with `and_later`, change it and all later ones, which only the organizer of a meeting can do. What you leave out stays as it is. Refuses a start the series does not have. Refuses by default when guests might get mail, which cannot be recalled; send_scheduling_messages=true proceeds. In the user's own meeting with `guests_not_mailed` true it changes the event at once. Uses ETag concurrency control.",
         annotations(
             title = "Update occurrence",
             read_only_hint = false,
@@ -1390,7 +1390,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Remove one occurrence from a recurring series: adds its EXDATE to the master component and deletes any override for it, in a single conditional PUT. A start that no occurrence has is refused. Refuses by default when guests might get mail, which cannot be recalled; send_scheduling_messages=true proceeds. Where `guests_not_mailed` is true it removes the occurrence at once. `note` says whether the guests hear of it.",
+        description = "Remove one occurrence from a recurring series: adds its EXDATE to the master component and deletes any override for it, in a single conditional PUT. A start that no occurrence has is refused. Refuses by default when guests might get mail, which cannot be recalled; send_scheduling_messages=true proceeds. In the user's own meeting with `guests_not_mailed` true it removes the occurrence at once. `note` says who hears of it.",
         annotations(
             title = "Delete occurrence",
             read_only_hint = false,
@@ -1420,16 +1420,16 @@ impl CaldavMcpService {
                     &params.recurrence_id,
                     params.etag.as_deref(),
                     params.send_scheduling_messages,
+                    email_of(identity.as_ref()),
                 )
                 .await
                 .map_err(map_caldav_err)?;
-            let note = exclusion.guests_told();
             structured_result(&DeleteOccurrenceResult {
                 event_href: params.event_href,
                 exdate: exclusion.exdate,
                 already_excluded: exclusion.already_excluded,
                 removed_override: exclusion.removed_override,
-                note,
+                note: exclusion.note,
             })
         }
         .instrument(span.clone())

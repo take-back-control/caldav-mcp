@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use reqwest::Method;
 use reqwest::header::ETAG;
 use rmcp::schemars;
@@ -238,20 +238,10 @@ fn note(organizer: &Organizer, lines: &[String], series: &[String]) -> String {
 fn is_over(components: &[Vec<String>]) -> Option<bool> {
     let now = Utc::now();
     let ahead = components.iter().any(|lines| {
-        let event = event_from_lines(lines, String::new());
-        // The server reads a day or a time without a zone as UTC, not in the default
-        // zone, which can be 14 hours ahead.
-        let zoned = properties(lines, "DTSTART").iter().any(|line| {
-            split_property(line).is_some_and(|(head, value)| {
-                value.trim().ends_with('Z') || parameter_value(head, "TZID").is_some()
-            })
-        });
-        let since = if zoned {
-            now
-        } else {
-            now - TimeDelta::hours(14)
-        };
-        event.start.is_none() || overlaps(&event, since, DateTime::<Utc>::MAX_UTC)
+        crate::timezone::as_utc(|| {
+            let event = event_from_lines(lines, String::new());
+            event.start.is_none() || overlaps(&event, now, DateTime::<Utc>::MAX_UTC)
+        })
     });
     if ahead {
         Some(false)
@@ -281,7 +271,7 @@ pub fn deletion_note(ics: &str, email: Option<&str>) -> Option<String> {
         return None;
     }
     let server_sends = if own {
-        any_guest_mailed(&components)
+        mails_somebody(&components, email)
     } else {
         server_sends(&line)
     };
@@ -298,7 +288,10 @@ pub fn deletion_note(ics: &str, email: Option<&str>) -> Option<String> {
     };
     Some(if own {
         if server_sends && over != Some(true) {
-            format!("the calendar server tells the guests that the meeting is cancelled{unless}")
+            let left_out = left_out(&components, &[]);
+            format!(
+                "the calendar server tells the guests that the meeting is cancelled{unless}{left_out}"
+            )
         } else {
             "the guests were not told".to_owned()
         }
@@ -335,28 +328,131 @@ fn server_sends(line: &str) -> bool {
         .is_none_or(|agent| agent.eq_ignore_ascii_case("SERVER"))
 }
 
+/// Everybody invited except the organizer.
+fn guests(event: &[String]) -> Vec<String> {
+    let organizer = properties(event, "ORGANIZER").into_iter().next();
+    let organizer = organizer.as_deref().map(address).unwrap_or_default();
+    let mut guests = properties(event, "ATTENDEE");
+    guests.retain(|guest| !address(guest).eq_ignore_ascii_case(&organizer));
+    guests
+}
+
 /// Whether the event has guests and tells the server to send them nothing.
 /// Stalwart heeds that at the organizer for all of them and at each guest.
 pub fn guests_not_mailed(event: &[String]) -> bool {
+    let guests = guests(event);
     let organizer = properties(event, "ORGANIZER").into_iter().next();
-    let own = organizer.as_deref().map(address).unwrap_or_default();
-    let mut guests = properties(event, "ATTENDEE");
-    guests.retain(|guest| !address(guest).eq_ignore_ascii_case(&own));
     !guests.is_empty()
         && (organizer.is_some_and(|line| !server_sends(&line))
             || !guests.iter().any(|guest| server_sends(guest)))
 }
 
-fn any_guest_mailed(events: &[Vec<String>]) -> bool {
-    events
+/// Whether the server mails somebody about a change that the user with `email` makes.
+/// In another person's meeting that is the organizer, whatever the guests' lines say.
+fn mails_somebody(events: &[Vec<String>], email: &str) -> bool {
+    events.iter().any(|event| {
+        let organizer = properties(event, "ORGANIZER").into_iter().next();
+        let own = organizer.as_ref().is_none_or(|line| is_own(line, email));
+        organizer.is_none_or(|line| server_sends(&line))
+            && guests(event)
+                .iter()
+                .any(|guest| !own || server_sends(guest))
+    })
+}
+
+/// The organizer, if that is known to be somebody else than the user.
+pub fn other_organizer(lines: &[String], email: Option<&str>) -> Option<String> {
+    let email = email.map(str::trim).filter(|email| !email.is_empty())?;
+    let organizer = event_components(lines)
         .iter()
-        .any(|event| !properties(event, "ATTENDEE").is_empty() && !guests_not_mailed(event))
+        .find_map(|event| properties(event, "ORGANIZER").into_iter().next())?;
+    (!is_own(&organizer, email)).then(|| address(&organizer).trim().to_owned())
 }
 
 /// Whether the server may send mail about a change of this object. In doubt it may.
-pub fn may_mail_guests(lines: &[String]) -> bool {
+pub fn may_mail(lines: &[String], email: Option<&str>) -> bool {
     let events = event_components(lines);
-    is_over(&events) != Some(true) && any_guest_mailed(&events)
+    is_over(&events) != Some(true) && mails_somebody(&events, email.unwrap_or_default().trim())
+}
+
+/// The guests that the server is not to mail while it mails others, as the end of a
+/// note. What `new` says of a guest counts more than `old`.
+pub fn left_out(new: &[Vec<String>], old: &[Vec<String>]) -> String {
+    let lines = |events: &[Vec<String>]| -> Vec<String> {
+        events.iter().flat_map(|event| guests(event)).collect()
+    };
+    let (new, old) = (lines(new), lines(old));
+    let is = |one: &str, other: &str| address(one).eq_ignore_ascii_case(&address(other));
+    let gone = old
+        .iter()
+        .filter(|one| !new.iter().any(|line| is(line, one)));
+    let mut names: Vec<String> = Vec::new();
+    for line in new.iter().chain(gone).filter(|line| !server_sends(line)) {
+        let who = address(line).trim().to_owned();
+        let who = if is_plain(&who) {
+            who
+        } else {
+            "one guest".to_owned()
+        };
+        if !names.contains(&who) {
+            names.push(who);
+        }
+    }
+    if names.is_empty() {
+        return String::new();
+    }
+    let more = names.len().saturating_sub(NAMED_DATES);
+    names.truncate(NAMED_DATES);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    format!(
+        ". It sends nothing to these guests, as the event says: {}{more}",
+        names.join(", ")
+    )
+}
+
+/// Who hears that one date was taken out of the series `before`; `None` for an event
+/// without other people.
+pub fn exclusion_note(before: &[String], email: Option<&str>) -> Option<String> {
+    let email = email.unwrap_or_default().trim();
+    let events = event_components(before);
+    let organizer = events
+        .iter()
+        .find_map(|event| properties(event, "ORGANIZER").into_iter().next());
+    if !events.iter().any(|event| !guests(event).is_empty()) {
+        return None;
+    }
+    let over = is_over(&events);
+    let sends = over != Some(true) && mails_somebody(&events, email);
+    let unless = if over.is_none() {
+        ", unless the last date of the series is over"
+    } else {
+        ""
+    };
+    let Some(line) = organizer.filter(|line| !is_own(line, email)) else {
+        return Some(if sends {
+            let left_out = left_out(&events, &[]);
+            format!("the calendar server tells the guests{unless}{left_out}")
+        } else {
+            "the guests were not told".to_owned()
+        });
+    };
+    let organizer = organizer_name(&line);
+    // Stalwart declines the date for a guest, also for one who had not answered.
+    let coming = events
+        .iter()
+        .filter_map(|event| own_answer(event, email))
+        .any(|answer| ["ACCEPTED", "TENTATIVE", "NEEDS-ACTION"].contains(&answer));
+    Some(if !sends {
+        format!("{organizer} was not told")
+    } else if coming {
+        format!("the calendar server tells {organizer} that the user declines this date{unless}")
+    } else {
+        format!("it is not known whether {organizer} was told")
+    })
 }
 
 /// Who hears that the user created a meeting, or changed it from `before`;
@@ -383,7 +479,7 @@ pub fn change_note(
     if !others || !is_own(&line, email) {
         return None;
     }
-    let server_sends = any_guest_mailed(&new) || any_guest_mailed(&old);
+    let server_sends = mails_somebody(&new, email) || mails_somebody(&old, email);
     let over = series.map_or_else(
         || is_over(&new),
         |series| is_over(&event_components(&unfold_ical_lines(series))),
@@ -400,6 +496,9 @@ pub fn change_note(
     .to_owned();
     if server_sends && over.is_none() {
         note.push_str(", unless the last date of the series is over");
+    }
+    if server_sends && over != Some(true) {
+        note.push_str(&left_out(&new, &old));
     }
     let lost = lost_answers(&old, &new);
     if !lost.is_empty() {
@@ -864,6 +963,8 @@ mod tests {
     use wiremock::matchers::{body_string_contains, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    use chrono::TimeDelta;
+
     use super::*;
 
     const HREF: &str = "/dav/cal/u/default/m.ics";
@@ -1164,8 +1265,73 @@ mod tests {
         }
     }
 
+    /// Whose meeting it is decides who gets mail.
     #[test]
-    fn a_change_says_who_hears_of_it_and_whose_answer_is_lost() {
+    fn one_date_less_says_who_hears_of_it() {
+        let series = |organizer: &str, guests: &[&str]| {
+            let guests = guests.iter().fold(String::new(), |all, guest| {
+                all + "ATTENDEE;" + guest + "\r\n"
+            });
+            unfold_ical_lines(&format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\nDTSTART:20970210T090000Z\r\nRRULE:FREQ=WEEKLY\r\nORGANIZER{organizer}\r\n{guests}END:VEVENT\r\nEND:VCALENDAR\r\n"
+            ))
+        };
+        let (alice, bob) = (":mailto:alice@kanjo.sg", ":mailto:bob@kanjo.sg");
+        let (carol, dave) = ("CN=C:mailto:carol@kanjo.sg", "CN=D:mailto:dave@kanjo.sg");
+        let silent = "SCHEDULE-AGENT=NONE:mailto:carol@kanjo.sg";
+        let coming = "PARTSTAT=ACCEPTED:mailto:bob@kanjo.sg";
+        let quiet_me = "SCHEDULE-AGENT=CLIENT;PARTSTAT=ACCEPTED:mailto:bob@kanjo.sg";
+        let no_mail = ";SCHEDULE-AGENT=CLIENT:mailto:alice@kanjo.sg";
+        for (organizer, guests, mails, says) in [
+            (bob, vec![carol], true, "tells the guests"),
+            (bob, vec![silent], false, "the guests were not told"),
+            (
+                bob,
+                vec![silent, dave],
+                true,
+                "to these guests, as the event says: carol@kanjo.sg",
+            ),
+            (
+                alice,
+                vec![coming, carol],
+                true,
+                "tells the organizer (alice@kanjo.sg) that the user",
+            ),
+            (
+                alice,
+                vec![quiet_me, silent],
+                true,
+                "tells the organizer (alice@kanjo.sg)",
+            ),
+            (alice, vec![carol], true, "not known"),
+            (no_mail, vec![coming, carol], false, "was not told"),
+        ] {
+            let lines = series(organizer, &guests);
+            assert_eq!(may_mail(&lines, Some(BOB)), mails, "{organizer} {guests:?}");
+            let note = exclusion_note(&lines, Some(BOB)).unwrap();
+            assert!(note.contains(says), "{note}");
+        }
+        // A refusal names who would be told: in another person's meeting the organizer.
+        let lines = series(alice, &["CN=B:mailto:bob@kanjo.sg", carol]);
+        let note = exclusion_note(&lines, Some(BOB)).unwrap();
+        assert!(note.contains("the user declines this date"), "{note}");
+        let refused = |user| {
+            super::super::refuse_scheduling(&lines, user)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(refused(Some(BOB)).contains(": alice@kanjo.sg."));
+        assert!(refused(None).contains("carol@kanjo.sg"));
+        // The organizer as the only guest is nobody else.
+        let alone = series(bob, &["CN=B:mailto:bob@kanjo.sg"]);
+        assert!(!may_mail(&alone, Some(BOB)));
+        assert_eq!(exclusion_note(&alone, Some(BOB)), None);
+        // Without an address in the sign-in it may be anybody's meeting.
+        assert!(may_mail(&series(bob, &[silent]), None));
+    }
+
+    #[tokio::test]
+    async fn a_change_says_who_hears_of_it_and_whose_answer_is_lost() {
         let own = GUESTS.replace("CN=Alice:mailto:alice", "CN=Bob:mailto:bob");
         let before = meeting(&own);
         let after = before.replace("ACCEPTED", "NEEDS-ACTION");
@@ -1201,16 +1367,16 @@ mod tests {
             }
         }
         assert!(
-            may_mail_guests(&unfold_ical_lines(&before))
-                && !may_mail_guests(&unfold_ical_lines(&meeting("")))
+            may_mail(&unfold_ical_lines(&before), Some(BOB))
+                && !may_mail(&unfold_ical_lines(&meeting("")), Some(BOB))
         );
         let over = before.replace("20970210", "20200210");
-        assert!(!may_mail_guests(&unfold_ical_lines(&over)));
+        assert!(!may_mail(&unfold_ical_lines(&over), Some(BOB)));
         let over = over.replace("UID:m", "UID:m\r\nRRULE:FREQ=WEEKLY;UNTIL=20200301T090000Z");
         let note = change_note(Some(&over), &over, None, Some(BOB)).unwrap();
         assert!(note.contains("unless the last date"), "{note}");
         let silent = before.replace("ORGANIZER", "ORGANIZER;SCHEDULE-AGENT=CLIENT");
-        assert!(!may_mail_guests(&unfold_ical_lines(&silent)));
+        assert!(!may_mail(&unfold_ical_lines(&silent), Some(BOB)));
         assert!(guests_not_mailed(
             &event_components(&unfold_ical_lines(&silent))[0]
         ));
@@ -1230,14 +1396,27 @@ mod tests {
         ));
         let note = change_note(Some(&unmailed), &unmailed, None, Some(BOB)).unwrap();
         assert!(note.contains("not told"), "{note}");
-        // The server reads a day as UTC, so in Asia it may still send when the day is over.
-        let today = (Utc::now() - TimeDelta::hours(10))
-            .format("%Y%m%d")
-            .to_string();
-        let day = format!(
-            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART;VALUE=DATE:{today}\r\nORGANIZER:mailto:{BOB}\r\nATTENDEE:mailto:carol@kanjo.sg\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        let mixed = before.replacen(
+            "END:VEVENT",
+            "ATTENDEE;SCHEDULE-AGENT=NONE:mailto:erin@kanjo.sg\r\nEND:VEVENT",
+            1,
         );
-        assert!(may_mail_guests(&unfold_ical_lines(&day)));
+        let note = change_note(Some(&mixed), &mixed, None, Some(BOB)).unwrap();
+        assert!(note.contains("tells the guests"), "{note}");
+        assert!(note.ends_with("as the event says: erin@kanjo.sg"), "{note}");
+        // The server reads a day as UTC, so in Asia it may still send when the day is over.
+        for (days, sends) in [(0, true), (1, false)] {
+            let day = (Utc::now() - TimeDelta::days(days)).format("%Y%m%d");
+            let day = format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART;VALUE=DATE:{day}\r\nORGANIZER:mailto:{BOB}\r\nATTENDEE:mailto:carol@kanjo.sg\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            for zone in [chrono_tz::Asia::Singapore, chrono_tz::America::Los_Angeles] {
+                let mails = crate::timezone::in_zone(zone, async {
+                    may_mail(&unfold_ical_lines(&day), Some(BOB))
+                });
+                assert_eq!(mails.await, sends, "{zone}");
+            }
+        }
         // Nobody else, or somebody else's meeting.
         assert_eq!(change_note(None, &meeting(""), None, Some(BOB)), None);
         assert_eq!(change_note(None, &meeting(GUESTS), None, Some(BOB)), None);

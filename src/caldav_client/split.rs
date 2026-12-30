@@ -25,6 +25,18 @@ use super::{
 /// server.
 const MOST_YEARS: usize = 20;
 
+/// What the guests hear of the new series `later`, as the end of a note.
+fn guests_told(later: &str, user: Option<&str>) -> String {
+    let lines = unfold_ical_lines(later);
+    if super::invitation::may_mail(&lines, user) {
+        let left_out = super::invitation::left_out(&event_components(&lines), &[]);
+        format!(" The guests are invited to the new one and have to answer again{left_out}.")
+    } else {
+        " The guests were not told, and what they had answered does not count for the new one."
+            .to_owned()
+    }
+}
+
 impl CaldavClient {
     /// Changes the occurrence that starts at `recurrence_id` and all later ones.
     pub async fn update_from_occurrence(
@@ -55,7 +67,7 @@ impl CaldavClient {
         let occurrence = find_occurrence(&lines, recurrence_id)?;
         let series = Series::read(&lines, patch)?;
         if !allow_scheduling {
-            refuse_scheduling(&lines)?;
+            refuse_scheduling(&lines, patch.user.as_deref())?;
         }
         self.require_occurrence(token, event_href, &ics, &lines, &occurrence)
             .await?;
@@ -126,14 +138,7 @@ impl CaldavClient {
             event.start.as_deref().unwrap_or_default()
         );
         if event.organizer.is_some() && !event.attendees.is_empty() {
-            note.push_str(
-                if super::invitation::may_mail_guests(&unfold_ical_lines(&later)) {
-                    " The guests are invited to the new one and have to answer again."
-                } else {
-                    " The guests were not told, and what they had answered does not count for the \
-                 new one."
-                },
-            );
+            note.push_str(&guests_told(&later, patch.user.as_deref()));
         }
         event.note = Some(note);
         Ok(event)

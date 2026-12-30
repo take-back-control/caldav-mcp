@@ -41,6 +41,12 @@ pub async fn on_another_thread<T: Send + 'static>(
     tokio::task::spawn_blocking(move || CALL_TZ.sync_scope(zone, work)).await
 }
 
+/// Runs `work` with days, and times without a zone, read as UTC, as the calendar server
+/// reads them.
+pub fn as_utc<T>(work: impl FnOnce() -> T) -> T {
+    CALL_TZ.sync_scope("UTC", work)
+}
+
 /// The time zone the running call named, else the configured default, or `UTC`.
 pub fn default_timezone() -> &'static str {
     if let Ok(zone) = CALL_TZ.try_with(|zone| *zone) {

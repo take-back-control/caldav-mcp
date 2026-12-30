@@ -12,12 +12,12 @@ semantic versioning. Versions before 0.4.0 were not published here.
 - `list_events` and `search_events` take `series_once`, which shows each series once with its other starts in `also_on`.
 - `create_event`, `update_event` and `update_occurrence` say in `note` whether the guests are told, and whose earlier answer a new time took back.
 - `guests_not_mailed` marks a meeting whose guests get no mail about changes, because the event tells the calendar server so.
-- `delete_occurrence` says in `note` whether the guests hear of it.
+- `delete_occurrence` says in `note` whether the guests, or the organizer of somebody else's meeting, hear of it.
 - `update_event` takes `send_scheduling_messages`: `false` changes nothing if guests might get mail about it, and names them.
 
 ### Changed
 
-- `update_occurrence` and `delete_occurrence` no longer ask for `send_scheduling_messages` when the guests get no mail anyway.
+- `update_occurrence` and `delete_occurrence` no longer ask for `send_scheduling_messages` when nobody gets mail anyway.
 - When the reminders of a calendar cannot be read, its events are listed all the same and have `reminders_unknown`. Before, the whole list failed.
 - A very long list is read without holding up other requests.
 

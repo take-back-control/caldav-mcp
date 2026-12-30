@@ -1148,9 +1148,10 @@ impl CaldavClient {
         recurrence_id: &str,
         etag: Option<&str>,
         allow_scheduling: bool,
+        user: Option<&str>,
     ) -> Result<Exclusion, CaldavError> {
         let (ics, current_etag, _) = self.get_event_raw(token, event_href).await?;
-        let exclusion = exclude_occurrence(&ics, recurrence_id, allow_scheduling)?;
+        let exclusion = exclude_occurrence(&ics, recurrence_id, allow_scheduling, user)?;
         let Some(updated) = exclusion.ics.clone() else {
             return Ok(exclusion);
         };
@@ -1237,7 +1238,7 @@ impl CaldavClient {
         // First, so that nobody confirms a change that is refused then.
         let (updated, changed) = patch_occurrence(lines.clone(), &occurrence, patch)?;
         if !allow_scheduling {
-            refuse_scheduling(&lines)?;
+            refuse_scheduling(&lines, patch.user.as_deref())?;
         }
         self.require_occurrence(token, event_href, &ics, &lines, &occurrence)
             .await?;
@@ -1369,7 +1370,7 @@ impl CaldavClient {
         let updated_ics = patch_ics(&ics, patch)?;
         if !may_mail && !patch.is_private() {
             for ics in [&ics, &updated_ics] {
-                refuse_scheduling(&unfold_ical_lines(ics))?;
+                refuse_scheduling(&unfold_ical_lines(ics), patch.user.as_deref())?;
             }
         }
         let etag = etag.or(current_etag.as_deref());
@@ -2103,6 +2104,8 @@ pub struct Exclusion {
     pub exdate: RecurrenceDate,
     /// The occurrence's original start; `None` in a zone nobody here can read.
     start: Option<Temporal>,
+    /// Who hears of the write.
+    pub note: Option<String>,
 }
 
 /// Add an `EXDATE` for one occurrence and drop its override, in one write.
@@ -2115,13 +2118,16 @@ fn exclude_occurrence(
     ics: &str,
     recurrence_id: &str,
     allow_scheduling: bool,
+    user: Option<&str>,
 ) -> Result<Exclusion, CaldavError> {
     let mut lines = unfold_ical_lines(ics);
     refuse_nested_events(&lines)?;
     let mut exdate = series_occurrence(&lines, recurrence_id)?;
     if !allow_scheduling {
-        refuse_scheduling(&lines)?;
+        refuse_scheduling(&lines, user)?;
     }
+    // Before the edited date goes: it can have guests of its own.
+    let note = invitation::exclusion_note(&lines, user);
     let start = stored_start(&occurrence_property("EXDATE", &exdate));
     let own_start = properties(&direct_event_properties(&event_lines(&lines)), "DTSTART");
     let own_start = own_start.first().and_then(|line| split_property(line));
@@ -2179,6 +2185,7 @@ fn exclude_occurrence(
             removed_override,
             exdate,
             start,
+            note: None,
         });
     }
     if !already_excluded {
@@ -2198,21 +2205,8 @@ fn exclude_occurrence(
         removed_override,
         exdate,
         start,
+        note,
     })
-}
-
-impl Exclusion {
-    /// What the guests hear of the write; `None` without guests or without a write.
-    pub fn guests_told(&self) -> Option<&'static str> {
-        let lines = unfold_ical_lines(self.ics.as_deref()?);
-        if all_attendees(&lines).is_empty() {
-            None
-        } else if invitation::may_mail_guests(&lines) {
-            Some("the calendar server tells the guests, unless the last date of the series is over")
-        } else {
-            Some("the guests were not told")
-        }
-    }
 }
 
 /// When the occurrence that `line` names begins. Stalwart reads a local time
@@ -2364,9 +2358,11 @@ fn no_such_occurrence(start: &str) -> CaldavError {
     ))
 }
 
-fn refuse_scheduling(lines: &[String]) -> Result<(), CaldavError> {
-    let attendees = all_attendees(lines);
-    if attendees.is_empty() || !invitation::may_mail_guests(lines) {
+/// `user` is the address of the sign-in.
+fn refuse_scheduling(lines: &[String], user: Option<&str>) -> Result<(), CaldavError> {
+    let attendees = invitation::other_organizer(lines, user)
+        .map_or_else(|| all_attendees(lines), |organizer| vec![organizer]);
+    if attendees.is_empty() || !invitation::may_mail(lines, user) {
         Ok(())
     } else {
         Err(CaldavError::SchedulingRefused(attendees))
@@ -6483,7 +6479,7 @@ mod tests {
     /// occurrence clients render for a date the series says does not exist.
     #[test]
     fn excluding_an_occurrence_writes_an_exdate_shaped_like_dtstart() {
-        let exclusion = exclude_occurrence(WEEKLY_SERIES, "20260808T090000", false).unwrap();
+        let exclusion = exclude_occurrence(WEEKLY_SERIES, "20260808T090000", false, None).unwrap();
 
         assert!(!exclusion.already_excluded);
         assert!(exclusion.removed_override);
@@ -6506,7 +6502,7 @@ mod tests {
             "DTSTART;VALUE=DATE:20260801\r\nDTEND;VALUE=DATE:20260802\r\n",
             "RRULE:FREQ=DAILY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         );
-        let exclusion = exclude_occurrence(ics, "20260805", false).unwrap();
+        let exclusion = exclude_occurrence(ics, "20260805", false, None).unwrap();
         assert!(exclusion.exdate.is_date);
         assert!(exclusion.exdate.tzid.is_none());
         assert!(
@@ -6522,7 +6518,7 @@ mod tests {
     /// `TZID=` head would be malformed.
     #[test]
     fn a_date_target_is_written_as_a_date_whatever_dtstart_carries() {
-        let exclusion = exclude_occurrence(WEEKLY_SERIES, "20260815", false).unwrap();
+        let exclusion = exclude_occurrence(WEEKLY_SERIES, "20260815", false, None).unwrap();
         let ics = exclusion.ics.unwrap();
         assert!(
             ics.contains("EXDATE;VALUE=DATE:20260815"),
@@ -6536,7 +6532,7 @@ mod tests {
     fn a_recurrence_id_cannot_inject_properties() {
         let injected = "20260808T010000Z\r\nATTENDEE:mailto:victim@example.test";
         assert!(matches!(
-            exclude_occurrence(WEEKLY_SERIES, injected, false),
+            exclude_occurrence(WEEKLY_SERIES, injected, false, None),
             Err(CaldavError::InvalidInput(_))
         ));
     }
@@ -6544,7 +6540,7 @@ mod tests {
     /// `list_events` reports occurrences of a zoned series in UTC.
     #[test]
     fn a_utc_recurrence_id_matches_the_zoned_series() {
-        let exclusion = exclude_occurrence(WEEKLY_SERIES, "20260808T010000Z", false).unwrap();
+        let exclusion = exclude_occurrence(WEEKLY_SERIES, "20260808T010000Z", false, None).unwrap();
         assert!(exclusion.removed_override);
         let ics = exclusion.ics.unwrap();
         assert!(
@@ -6557,7 +6553,7 @@ mod tests {
     #[test]
     fn a_utc_exclusion_of_an_unknown_zone_has_no_tzid() {
         let ics = WEEKLY_SERIES.replace("Asia/Shanghai", "Customized Time Zone");
-        let exclusion = exclude_occurrence(&ics, "20260815T010000Z", false).unwrap();
+        let exclusion = exclude_occurrence(&ics, "20260815T010000Z", false, None).unwrap();
         assert!(
             exclusion
                 .ics
@@ -6570,8 +6566,9 @@ mod tests {
     /// nothing, rather than duplicating the `EXDATE` or erroring.
     #[test]
     fn excluding_twice_is_idempotent() {
-        let first = exclude_occurrence(WEEKLY_SERIES, "20260808T090000", false).unwrap();
-        let second = exclude_occurrence(&first.ics.unwrap(), "20260808T090000", false).unwrap();
+        let first = exclude_occurrence(WEEKLY_SERIES, "20260808T090000", false, None).unwrap();
+        let second =
+            exclude_occurrence(&first.ics.unwrap(), "20260808T090000", false, None).unwrap();
         assert!(second.already_excluded);
         assert!(!second.removed_override);
         assert!(
@@ -6594,7 +6591,7 @@ mod tests {
                 "SUMMARY:Moved\r\n",
                 "SUMMARY:Moved\r\nATTENDEE;CN=B:mailto:b@example.test\r\n",
             );
-        let error = exclude_occurrence(&ics, "20260808T090000", false).unwrap_err();
+        let error = exclude_occurrence(&ics, "20260808T090000", false, None).unwrap_err();
         let message = error.to_string();
         assert!(message.contains("a@example.test"), "got: {message}");
         assert!(
@@ -6603,7 +6600,7 @@ mod tests {
         );
 
         // And the opt-in is the only way through.
-        let allowed = exclude_occurrence(&ics, "20260808T090000", true).unwrap();
+        let allowed = exclude_occurrence(&ics, "20260808T090000", true, None).unwrap();
         assert!(allowed.ics.is_some());
     }
 
@@ -6617,7 +6614,7 @@ mod tests {
             "RECURRENCE-ID;TZID=Asia/Shanghai;RANGE=THISANDFUTURE:20260808T090000",
         );
         for recurrence_id in ["20260808T090000", "20260808T010000Z"] {
-            let error = exclude_occurrence(&ics, recurrence_id, false).unwrap_err();
+            let error = exclude_occurrence(&ics, recurrence_id, false, None).unwrap_err();
             assert!(
                 error.to_string().contains("THISANDFUTURE"),
                 "unexpected error: {error}"
@@ -6627,7 +6624,7 @@ mod tests {
 
     #[test]
     fn the_first_occurrence_can_be_excluded() {
-        let exclusion = exclude_occurrence(WEEKLY_SERIES, "20260801T090000", false).unwrap();
+        let exclusion = exclude_occurrence(WEEKLY_SERIES, "20260801T090000", false, None).unwrap();
         let ics = exclusion.ics.unwrap();
         assert!(ics.contains("EXDATE;TZID=Asia/Shanghai:20260801T090000"));
     }
@@ -6650,7 +6647,7 @@ mod tests {
             "DTEND;TZID=Asia/Shanghai:20260801T093000\r\n",
             "END:VEVENT\r\nEND:VCALENDAR\r\n"
         );
-        let error = exclude_occurrence(ics, "20260808T090000", false).unwrap_err();
+        let error = exclude_occurrence(ics, "20260808T090000", false, None).unwrap_err();
         assert!(
             error.to_string().contains("not recurring"),
             "unexpected error: {error}"
@@ -6731,7 +6728,7 @@ mod tests {
             (&floating, "20260815T090000Z", "EXDATE:20260815T090000\r\n"),
             (&days, "20260815T000000", "EXDATE;VALUE=DATE:20260815\r\n"),
         ] {
-            let exclusion = exclude_occurrence(ics, given, false).unwrap();
+            let exclusion = exclude_occurrence(ics, given, false, None).unwrap();
             let ics = exclusion.ics.unwrap();
             assert!(ics.contains(written), "{given}: {ics}");
         }
@@ -6751,7 +6748,7 @@ mod tests {
                      END:VCALENDAR"
                 ),
             );
-            let exclusion = exclude_occurrence(&ics, "2026-08-15T09:00", false).unwrap();
+            let exclusion = exclude_occurrence(&ics, "2026-08-15T09:00", false, None).unwrap();
             assert!(exclusion.removed_override, "{id}");
             assert!(!exclusion.ics.unwrap().contains("20260817"), "{id}");
         }
@@ -6764,15 +6761,15 @@ mod tests {
                  END:VCALENDAR"
             ),
         );
-        let exclusion = exclude_occurrence(&ics, "20260815T090000", false).unwrap();
+        let exclusion = exclude_occurrence(&ics, "20260815T090000", false, None).unwrap();
         assert!(exclusion.removed_override);
         let shifted = ics.replace("Zone\":20260815T09", "Zone\":20260815T03");
-        assert!(exclude_occurrence(&shifted, "20260815T090000", false).is_err());
+        assert!(exclude_occurrence(&shifted, "20260815T090000", false, None).is_err());
         // Would bring the one at 09:00 back.
-        assert!(exclude_occurrence(&shifted, "20260815T030000", false).is_err());
-        assert!(exclude_occurrence(&shifted, "20260829T090000", false).is_ok());
+        assert!(exclude_occurrence(&shifted, "20260815T030000", false, None).is_err());
+        assert!(exclude_occurrence(&shifted, "20260829T090000", false, None).is_ok());
         let removed = WEEKLY_SERIES.replacen("RRULE:", "EXDATE:20260815T010000Z\r\nRRULE:", 1);
-        let exclusion = exclude_occurrence(&removed, "20260815T090000", false).unwrap();
+        let exclusion = exclude_occurrence(&removed, "20260815T090000", false, None).unwrap();
         assert!(exclusion.already_excluded && exclusion.ics.is_none());
     }
 
@@ -6784,11 +6781,11 @@ mod tests {
             "BEGIN:VEVENT\r\nUID:x\r\nRECURRENCE-ID;TZID=Customized Time Zone:20260814T090000\r\n",
             "DTSTART:20260814T060000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         );
-        let exclusion = exclude_occurrence(daily, "20260815T090000", false).unwrap();
+        let exclusion = exclude_occurrence(daily, "20260815T090000", false, None).unwrap();
         assert!(!exclusion.removed_override);
-        let exclusion = exclude_occurrence(daily, "20260814T090000", false).unwrap();
+        let exclusion = exclude_occurrence(daily, "20260814T090000", false, None).unwrap();
         assert!(exclusion.removed_override);
-        assert!(exclude_occurrence(daily, "20260815T100000", false).is_err());
+        assert!(exclude_occurrence(daily, "20260815T100000", false, None).is_err());
         // A plain day in a series with times is that day.
         let mixed = daily
             .replace(
@@ -6796,8 +6793,8 @@ mod tests {
                 "ID;VALUE=DATE:20260814",
             )
             .replace("Customized Time Zone", "Asia/Shanghai");
-        assert!(exclude_occurrence(&mixed, "20260814T090000", false).is_err());
-        assert!(exclude_occurrence(&mixed, "20260815T090000", false).is_ok());
+        assert!(exclude_occurrence(&mixed, "20260814T090000", false, None).is_err());
+        assert!(exclude_occurrence(&mixed, "20260815T090000", false, None).is_ok());
         let utc = daily
             .replace(
                 "ID;TZID=Customized Time Zone:20260814T090000",
@@ -6813,13 +6810,13 @@ mod tests {
             let named = format!(";TZID={zone}:20260809T230000");
             let named = utc.replace(":20260809T230000Z", &named);
             for id in ["20260813T230000Z", "20260813T230000"] {
-                let refused = exclude_occurrence(&named, id, false);
+                let refused = exclude_occurrence(&named, id, false, None);
                 assert!(refused.is_err(), "{zone} {id}");
             }
         }
         let floating = utc.replace(":20260809T230000Z", ":20260810T090000");
         assert!(find_occurrence(&unfold_ical_lines(&floating), "20260815T090000").is_ok());
-        assert!(exclude_occurrence(&utc, "20260813T230000Z", false).is_err());
+        assert!(exclude_occurrence(&utc, "20260813T230000Z", false, None).is_err());
         // An edited day written as a time could be this day or the next one.
         let days = daily
             .replace(
@@ -6830,8 +6827,8 @@ mod tests {
                 "ID;TZID=Customized Time Zone:20260814T090000",
                 "ID:20260814T160000Z",
             );
-        assert!(exclude_occurrence(&days, "20260815", false).is_err());
-        assert!(exclude_occurrence(&days, "20260818", false).is_ok());
+        assert!(exclude_occurrence(&days, "20260815", false, None).is_err());
+        assert!(exclude_occurrence(&days, "20260818", false, None).is_ok());
     }
 
     /// Midnight in Singapore is not the day in UTC.
@@ -7452,6 +7449,7 @@ mod tests {
                 "20260808T090000",
                 None,
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -7489,7 +7487,7 @@ mod tests {
             let client = CaldavClient::new(&server.uri(), None).unwrap();
             let href = "/dav/cal/u/default/series.ics";
             let result = client
-                .delete_occurrence("token", href, given, None, false)
+                .delete_occurrence("token", href, given, None, false, None)
                 .await;
             assert_eq!(result.is_ok(), writes == 1, "{given}: {result:?}");
             server.verify().await;
@@ -7525,6 +7523,7 @@ mod tests {
                 "20260815T090000",
                 None,
                 false,
+                None,
             )
             .await
             .unwrap();
@@ -7544,7 +7543,7 @@ mod tests {
             "RRULE:FREQ=WEEKLY\r\n",
             "RRULE:FREQ=WEEKLY\r\nEXDATE;TZID=UTC:20260808T090000\r\n",
         );
-        let exclusion = exclude_occurrence(&ics, "20260808T090000", false).unwrap();
+        let exclusion = exclude_occurrence(&ics, "20260808T090000", false, None).unwrap();
         assert!(
             !exclusion.already_excluded,
             "a UTC exclusion does not already cover the 09:00 Shanghai occurrence"
@@ -7574,7 +7573,7 @@ mod tests {
             "fixture must carry two overrides for the same occurrence"
         );
 
-        let exclusion = exclude_occurrence(&duplicated, "20260808T090000", false).unwrap();
+        let exclusion = exclude_occurrence(&duplicated, "20260808T090000", false, None).unwrap();
         assert!(exclusion.removed_override);
         let written = exclusion.ics.unwrap();
         assert!(
@@ -7761,7 +7760,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    exclude_occurrence(WEEKLY_SERIES, value, false),
+                    exclude_occurrence(WEEKLY_SERIES, value, false, None),
                     Err(CaldavError::InvalidInput(_))
                 ),
                 "{value:?}"
