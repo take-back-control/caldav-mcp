@@ -46,7 +46,7 @@ const MAX_WINDOW_DAYS: i64 = 366;
 const MAX_SUMMARY_BYTES: usize = 1024;
 const MAX_DESCRIPTION_BYTES: usize = 256 * 1024;
 const MAX_LOCATION_BYTES: usize = 8 * 1024;
-pub use invitation::{Answer, Response, deletion_note};
+pub use invitation::{Answer, Response, change_note, deletion_note};
 
 const MOVED_START: &str = "cannot change the start of this series like this: it has removed, added or \
     edited occurrences (EXDATE, RDATE or RECURRENCE-ID), which would come back, stay at the old \
@@ -232,7 +232,8 @@ pub struct Event {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recurrence_id: Option<String>,
     /// `RECURRENCE-ID`'s value as the server wrote it, e.g.
-    /// `20260901T090000` or `20260901` for an all-day series.
+    /// `20260901T090000` or `20260901` for an all-day series. Lists give it in
+    /// UTC, a changed occurrence on its own clock; either form is taken.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recurrence_id_value: Option<String>,
     /// The `TZID` parameter on `RECURRENCE-ID`, absent for UTC and floating
@@ -268,7 +269,11 @@ pub struct Event {
     /// the new rule does not have; `delete_occurrence` removes one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub edited_occurrences: Vec<String>,
-    /// After a change: that it may have reached only the user's own copy.
+    /// With `series_once`: the starts of the other occurrences in the window that differ in
+    /// nothing else. Each is a `recurrence_id` for `update_occurrence` and `delete_occurrence`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also_on: Vec<String>,
+    /// After a change: who hears of it, and whose earlier answer it took back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -324,6 +329,26 @@ pub struct NewEvent {
     pub attendees: Vec<String>,
     pub recurrence_rule: Option<String>,
     pub reminders: Vec<i32>,
+    pub show_as: Option<ShowAs>,
+}
+
+/// Whether the user counts as busy during an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+#[schemars(crate = "rmcp::schemars")]
+pub enum ShowAs {
+    Busy,
+    Free,
+}
+
+impl ShowAs {
+    fn property(self) -> String {
+        let value = match self {
+            Self::Busy => "OPAQUE",
+            Self::Free => "TRANSPARENT",
+        };
+        format!("TRANSP:{value}")
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -339,6 +364,7 @@ pub struct EventPatch {
     pub recurrence_rule: Option<String>,
     /// Minutes before the start, all of them.
     pub reminders: Option<Vec<i32>>,
+    pub show_as: Option<ShowAs>,
     /// The address of the signed-in user.
     pub user: Option<String>,
 }
@@ -354,7 +380,7 @@ impl EventPatch {
             || self.recurrence_rule.is_some()
     }
 
-    /// Reminders are nobody else's business: they make no new version of a
+    /// Reminders and being free are nobody else's business: they make no new version of a
     /// meeting.
     const fn is_private(&self) -> bool {
         !self.changes_meeting() && self.summary.is_none() && self.description.is_none()
@@ -988,7 +1014,9 @@ impl CaldavClient {
         validate_timezone(&event.timezone)?;
         let uid = generate_uid();
         let ics = build_new_ics(&uid, event)?;
-        self.create_object(token, calendar_href, &uid, &ics).await
+        let mut created = self.create_object(token, calendar_href, &uid, &ics).await?;
+        created.note = change_note(None, &ics, event.organizer.as_deref());
+        Ok(created)
     }
 
     /// Writes a new calendar object with this `uid` into a calendar.
@@ -1186,7 +1214,7 @@ impl CaldavClient {
             .await?;
         // Before the PUT, so that nothing can fail once the write is done.
         let mut event = parse_ical_event(&changed, event_href)?;
-        event.note = own_copy_note(&before, &changed, patch);
+        event.note = note_of_change(&before, &changed, patch);
         let response = self
             .conditional_write(
                 token,
@@ -1325,7 +1353,7 @@ impl CaldavClient {
     ) -> Result<Event, CaldavError> {
         // Before the PUT, so that nothing can fail once the write is done.
         let mut event = parse_ical_event(updated_ics, event_href)?;
-        event.note = own_copy_note(ics, updated_ics, patch);
+        event.note = note_of_change(ics, updated_ics, patch);
         if patch.recurrence_rule.is_some() {
             event.edited_occurrences = parse_ical_events(updated_ics, "")
                 .into_iter()
@@ -1890,6 +1918,15 @@ pub fn show_in_own_zone(event: &mut Event) {
         .flatten()
     {
         show_in(time, zone);
+    }
+}
+
+/// The moment of a time that this server wrote, in seconds; a day counts from
+/// midnight UTC.
+pub fn moment(text: Option<&str>) -> Option<i64> {
+    match parse_input_temporal(text?, "UTC").ok()? {
+        Temporal::Date(day) => Some(day.and_hms_opt(0, 0, 0)?.and_utc().timestamp()),
+        Temporal::Instant(time) => Some(time.timestamp()),
     }
 }
 
@@ -3004,6 +3041,15 @@ fn guest_refusal(ics: &str, patch: &EventPatch) -> Option<CaldavError> {
     })
 }
 
+/// Who hears of a change, or that it reached only the user's own copy.
+fn note_of_change(before: &str, after: &str, patch: &EventPatch) -> Option<String> {
+    own_copy_note(before, after, patch).or_else(|| {
+        (!patch.is_private())
+            .then(|| change_note(Some(before), after, patch.user.as_deref()))
+            .flatten()
+    })
+}
+
 fn own_copy_note(before: &str, after: &str, patch: &EventPatch) -> Option<String> {
     let event = direct_event_properties(&event_lines(&unfold_ical_lines(before)));
     let organizer = other_organizer(&event, patch)?;
@@ -3182,6 +3228,7 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
                 .any(|name| property(name).is_some()),
         ),
         edited_occurrences: Vec::new(),
+        also_on: Vec::new(),
         note: None,
     }
 }
@@ -3252,6 +3299,7 @@ fn build_new_ics(uid: &str, event: &NewEvent) -> Result<String, CaldavError> {
     if let Some(rule) = &event.recurrence_rule {
         lines.push(recurrence_property(rule, Some(&start), &event.timezone)?);
     }
+    lines.extend(event.show_as.map(ShowAs::property));
     lines.extend(alarms::written(&event.reminders));
     lines.push("END:VEVENT".to_owned());
     lines.push("END:VCALENDAR".to_owned());
@@ -3336,6 +3384,9 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
     if let Some(reminders) = &patch.reminders {
         alarms::validate(reminders)?;
         alarms::replace(&mut lines, reminders)?;
+    }
+    if let Some(show_as) = patch.show_as {
+        replace_event_property(&mut lines, "TRANSP", vec![show_as.property()]);
     }
     if let Some(summary) = &patch.summary {
         replace_event_property(
@@ -4500,6 +4551,7 @@ mod tests {
             attendees: Vec::new(),
             recurrence_rule: None,
             reminders: Vec::new(),
+            show_as: None,
         };
         let ics = build_new_ics("test@local", &event).unwrap();
         assert!(ics.contains("DTSTART;VALUE=DATE:20260809"));
@@ -4519,6 +4571,7 @@ mod tests {
             attendees: Vec::new(),
             recurrence_rule: Some("FREQ=WEEKLY;BYDAY=MO".to_owned()),
             reminders: Vec::new(),
+            show_as: None,
         };
         let ics = build_new_ics("test@local", &event).unwrap();
         assert!(
@@ -5134,6 +5187,7 @@ mod tests {
                     attendees: Vec::new(),
                     recurrence_rule: None,
                     reminders: Vec::new(),
+                    show_as: None,
                 },
             )
             .await
@@ -5950,6 +6004,7 @@ mod tests {
             attendees: vec!["bob@example.org".to_owned()],
             recurrence_rule: None,
             reminders: Vec::new(),
+            show_as: None,
         }
     }
 

@@ -11,10 +11,11 @@ use serde::Deserialize;
 
 use super::{
     CaldavClient, CaldavError, Event, Temporal, alone, component_lines, direct_event_properties,
-    event_components, event_from_lines, event_lines, find_occurrence, format_dav_utc, ical_start,
-    is_start, overlaps, parameter_value, parse_ical_event, parse_ical_temporal, properties,
-    refuse_nested_events, render_temporal, replace_property_at, split_property, stored_start,
-    strip_mailto, unescape_ical, unfold_ical_lines, with_parameters, write_occurrence,
+    event_components, event_from_lines, event_lines, find_occurrence, format_dav_utc, generate_uid,
+    ical_start, is_start, overlaps, parameter_value, parse_ical_event, parse_ical_temporal,
+    properties, refuse_nested_events, render_temporal, replace_property_at, split_property,
+    stored_start, strip_mailto, unescape_ical, unfold_ical_lines, with_parameters,
+    write_occurrence,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
@@ -75,18 +76,21 @@ pub fn address(line: &str) -> String {
     parameter_value(head, "EMAIL").map_or(value, ToOwned::to_owned)
 }
 
+fn is_plain(address: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || ".+_-".contains(c);
+    address.len() <= 254
+        && address.split_once('@').is_some_and(|(name, domain)| {
+            let good = |part: &str| !part.is_empty() && part.chars().all(plain);
+            good(name) && good(domain)
+        })
+}
+
 /// The organizer for a note. The sender writes the address, so anything that is
 /// no plain address stays out of what this server says.
 fn organizer_name(line: &str) -> String {
     let address = address(line);
     let address = address.trim();
-    let plain = |c: char| c.is_ascii_alphanumeric() || ".+_-".contains(c);
-    let is_address = address.len() <= 254
-        && address.split_once('@').is_some_and(|(name, domain)| {
-            let good = |part: &str| !part.is_empty() && part.chars().all(plain);
-            good(name) && good(domain)
-        });
-    if is_address {
+    if is_plain(address) {
         format!("the organizer ({address})")
     } else {
         "the organizer".to_owned()
@@ -309,6 +313,130 @@ pub fn deletion_note(ics: &str, email: Option<&str>) -> Option<String> {
     })
 }
 
+/// Who hears that the user created a meeting, or changed it from `before`;
+/// `None` for an event without other people and for another organizer's.
+pub fn change_note(before: Option<&str>, after: &str, email: Option<&str>) -> Option<String> {
+    let email = email.unwrap_or_default().trim();
+    let old = before.map(|ics| event_components(&unfold_ical_lines(ics)));
+    let old = old.unwrap_or_default();
+    let new = event_components(&unfold_ical_lines(after));
+    let line = new
+        .iter()
+        .find_map(|event| properties(event, "ORGANIZER").into_iter().next())?;
+    let others = new.iter().chain(&old).any(|event| {
+        properties(event, "ATTENDEE")
+            .iter()
+            .any(|guest| !is_own(guest, email))
+    });
+    if !others || !is_own(&line, email) {
+        return None;
+    }
+    let server_sends = split_property(&line)
+        .and_then(|(head, _)| parameter_value(head, "SCHEDULE-AGENT"))
+        .is_none_or(|agent| agent.eq_ignore_ascii_case("SERVER"));
+    let mut note = if !server_sends {
+        "the guests were not told: this event tells the calendar server to send them nothing"
+    } else if is_over(&new) == Some(true) {
+        "the guests were not told: the meeting is over"
+    } else if before.is_none() {
+        "the calendar server sends the guests an invitation"
+    } else {
+        "the calendar server tells the guests about this change"
+    }
+    .to_owned();
+    let lost = lost_answers(&old, &new);
+    if !lost.is_empty() {
+        let more = lost.len().saturating_sub(NAMED_DATES);
+        let named: Vec<_> = lost.into_iter().take(NAMED_DATES).collect();
+        let _ = write!(
+            note,
+            ". The new time or rule took back what these guests had answered, and moving it back \
+             does not restore that: {}",
+            named.join(", ")
+        );
+        if more > 0 {
+            let _ = write!(note, " and {more} more");
+        }
+    }
+    Some(note)
+}
+
+/// The guests who had answered `old` and are asked again in `new`.
+fn lost_answers(old: &[Vec<String>], new: &[Vec<String>]) -> Vec<String> {
+    let (Some(old), Some(new)) = (old.first(), new.first()) else {
+        return Vec::new();
+    };
+    let old = event_from_lines(old, String::new());
+    let new = event_from_lines(new, String::new());
+    let is = |one: &String, other: &String| one.eq_ignore_ascii_case(other);
+    old.attendee_answers
+        .iter()
+        .filter(|(who, _)| {
+            new.attendees.iter().any(|guest| is(guest, who))
+                && !new.attendee_answers.keys().any(|guest| is(guest, who))
+        })
+        .map(|(who, answer)| {
+            let who = if is_plain(who) { who } else { "one guest" };
+            format!("{who} ({answer})")
+        })
+        .collect()
+}
+
+/// The largest invitation that is taken from a mail.
+const MAX_INVITATION_BYTES: usize = 256 * 1024;
+
+/// An invitation from a mail as it is kept in a calendar: without the method,
+/// which only a message has, and without the sender's alarms.
+fn from_mail(ics: &str) -> Result<Vec<String>, CaldavError> {
+    if ics.len() > MAX_INVITATION_BYTES {
+        return invalid("invitation: longer than 256 KB");
+    }
+    let mut lines = unfold_ical_lines(ics.trim());
+    let begins = |line: Option<&String>, with: &str| {
+        line.is_some_and(|line| line.trim().eq_ignore_ascii_case(with))
+    };
+    if !begins(lines.first(), "BEGIN:VCALENDAR") || !begins(lines.last(), "END:VCALENDAR") {
+        return invalid(
+            "invitation: not a whole calendar file. Give the text of the mail's text/calendar \
+             attachment, from BEGIN:VCALENDAR to END:VCALENDAR",
+        );
+    }
+    refuse_nested_events(&lines)?;
+    let method = lines
+        .iter()
+        .filter_map(|line| split_property(line))
+        .find(|(head, _)| head.eq_ignore_ascii_case("METHOD"))
+        .map(|(_, value)| value.trim().to_ascii_uppercase());
+    if method.as_deref().is_some_and(|method| method != "REQUEST") {
+        return invalid(
+            "invitation: this calendar file is no invitation but, for example, a cancellation or \
+             somebody's answer, so there is nothing to answer",
+        );
+    }
+    let mut in_alarm = false;
+    lines.retain(|line| {
+        let line = line.trim();
+        in_alarm |= line.eq_ignore_ascii_case("BEGIN:VALARM");
+        let kept = !in_alarm
+            && !split_property(line).is_some_and(|(head, _)| head.eq_ignore_ascii_case("METHOD"));
+        in_alarm &= !line.eq_ignore_ascii_case("END:VALARM");
+        kept
+    });
+    let uids: Vec<_> = event_components(&lines)
+        .iter()
+        .map(|event| properties(event, "UID").into_iter().next())
+        .collect();
+    match uids.first() {
+        None => invalid("invitation: there is no event in it"),
+        Some(Some(uid))
+            if uids.iter().flatten().filter(|one| *one == uid).count() == uids.len() =>
+        {
+            Ok(lines)
+        }
+        Some(_) => invalid("invitation: it holds more than one event, or one without a UID"),
+    }
+}
+
 const UNCHANGED: &str = "the invitation already shows this answer, so nothing was changed or sent";
 
 /// Answers the event or the whole series.
@@ -475,6 +603,47 @@ fn answer_component(
 }
 
 impl CaldavClient {
+    /// Answers an invitation that came by mail and is in no calendar yet, and
+    /// puts it into `calendar_href`.
+    pub async fn answer_mailed(
+        &self,
+        token: &str,
+        calendar_href: Option<&str>,
+        ics: &str,
+        answer: &Answer<'_>,
+    ) -> Result<Event, CaldavError> {
+        if answer.recurrence_id.is_some() {
+            return invalid(
+                "answer for the whole series first, with apply_to_series=true; then \
+                 `recurrence_id` works with the `event_href` of the answer",
+            );
+        }
+        let lines = from_mail(ics)?;
+        let answered = answer_all(
+            lines.clone(),
+            answer,
+            answer.email.unwrap_or_default().trim(),
+        )?;
+        let calendar = match calendar_href {
+            Some(href) => href.to_owned(),
+            None => match self.list_calendars(token).await?.as_slice() {
+                [only] => only.href.clone(),
+                _ => return invalid("calendar_href: the user has several calendars; name one"),
+            },
+        };
+        let whole = answered
+            .ics
+            .unwrap_or_else(|| format!("{}\r\n", lines.join("\r\n")));
+        // The sender chose the UID, so it names no file.
+        let created = self
+            .create_object(token, &calendar, &generate_uid(), &whole)
+            .await?;
+        let mut event = parse_ical_event(&answered.event, &created.href)?;
+        event.etag = created.etag;
+        event.note = Some(answered.note);
+        Ok(event)
+    }
+
     /// Answers an invitation for the user.
     pub async fn respond_to_event(
         &self,
@@ -849,6 +1018,87 @@ mod tests {
             let note = deletion_note(&ics, Some(BOB)).unwrap();
             assert_eq!(note.contains("refusal already"), known, "{note}");
         }
+    }
+
+    #[test]
+    fn a_change_says_who_hears_of_it_and_whose_answer_is_lost() {
+        let own = GUESTS.replace("CN=Alice:mailto:alice", "CN=Bob:mailto:bob");
+        let before = meeting(&own);
+        let after = before.replace("ACCEPTED", "NEEDS-ACTION");
+        let note = change_note(Some(&before), &after, Some(BOB)).unwrap();
+        assert!(note.contains("tells the guests"), "{note}");
+        assert!(note.contains("carol@kanjo.sg (accepted)"), "{note}");
+        let note = change_note(Some(&before), &before, Some(BOB)).unwrap();
+        assert!(!note.contains("carol"), "{note}");
+        let note = change_note(None, &before, Some(BOB)).unwrap();
+        assert!(note.contains("invitation"), "{note}");
+        let silent = before.replace("ORGANIZER", "ORGANIZER;SCHEDULE-AGENT=CLIENT");
+        for ics in [silent, before.replace("20970210", "20200210")] {
+            let note = change_note(Some(&ics), &ics, Some(BOB)).unwrap();
+            assert!(note.contains("not told"), "{note}");
+        }
+        // Nobody else, or somebody else's meeting.
+        assert_eq!(change_note(None, &meeting(""), Some(BOB)), None);
+        assert_eq!(change_note(None, &meeting(GUESTS), Some(BOB)), None);
+    }
+
+    #[test]
+    fn an_invitation_from_a_mail_is_checked_and_loses_method_and_alarms() {
+        let mailed = |method: &str| {
+            meeting(GUESTS).replace("VERSION:2.0\r\n", &format!("VERSION:2.0\r\n{method}"))
+        };
+        for method in ["", "METHOD:REQUEST\r\n", "method:request\r\n"] {
+            let lines = from_mail(&mailed(method)).unwrap().join("\n");
+            assert!(!lines.to_uppercase().contains("METHOD"), "{lines}");
+            assert!(
+                !lines.contains("ALARM") && !lines.contains("EMAIL"),
+                "{lines}"
+            );
+            assert!(lines.contains("UID:m") && lines.ends_with("END:VCALENDAR"));
+        }
+        let two = object(&(event(GUESTS) + &event(GUESTS).replace("UID:m", "UID:n")));
+        for wrong in [
+            mailed("METHOD:CANCEL\r\n"),
+            mailed("METHOD:REPLY\r\n"),
+            two,
+            event(GUESTS).replace("UID:m\r\n", ""),
+            object(&event(GUESTS).replace("UID:m\r\n", "")),
+            object(""),
+            meeting(GUESTS).replace("END:VCALENDAR", ""),
+            format!("{}{}", meeting(GUESTS), " ".repeat(MAX_INVITATION_BYTES)),
+        ] {
+            assert!(from_mail(&wrong).is_err(), "{wrong:.200}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mailed_invitation_is_stored_with_the_answer() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(header("If-None-Match", "*"))
+            .and(body_string_contains(
+                "PARTSTAT=ACCEPTED:mailto:Bob@kanjo.sg",
+            ))
+            .respond_with(ResponseTemplate::new(201).insert_header("ETag", "\"1\""))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = CaldavClient::new(&server.uri(), None).unwrap();
+        let ics = meeting(GUESTS).replace("UID:m", "UID:../../x");
+        let calendar = Some("/dav/cal/u/default/");
+        let event = client
+            .answer_mailed("t", calendar, &ics, &answer(Response::Accept, false))
+            .await
+            .unwrap();
+        assert!(!event.href.contains("..") && event.href.starts_with("/dav/cal/u/default/"));
+        assert!(event.note.unwrap().contains("alice@kanjo.sg"));
+        // Not invited, so nothing is stored.
+        let stranger = Answer {
+            email: Some("dora@kanjo.sg"),
+            ..answer(Response::Accept, false)
+        };
+        let refused = client.answer_mailed("t", calendar, &ics, &stranger).await;
+        assert!(refused.is_err());
     }
 
     #[test]

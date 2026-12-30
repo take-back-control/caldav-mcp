@@ -5,6 +5,13 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ## [Unreleased]
 
+### Added
+
+- `respond_to_event` answers an invitation that is only in a mail: give the text of its `text/calendar` attachment in `invitation`. It is put into the calendar with the answer.
+- `create_event`, `update_event` and `update_occurrence` take `show_as`: `free` for a note that blocks no time, such as a birthday.
+- `list_events` and `search_events` take `series_once`, which shows each series once with its other starts in `also_on`.
+- `create_event`, `update_event` and `update_occurrence` say in `note` whether the guests are told, and whose earlier answer a new time took back.
+
 ### Changed
 
 - When the reminders of a calendar cannot be read, its events are listed all the same and have `reminders_unknown`. Before, the whole list failed.

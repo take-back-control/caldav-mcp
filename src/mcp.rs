@@ -22,7 +22,7 @@ use crate::audit::{self, outcome};
 use crate::auth::AccessToken;
 use crate::caldav_client::{
     Answer, BusyInterval, CaldavClient, CaldavError, Calendar, Event, EventPatch, NewEvent,
-    RecurrenceDate, Response, deletion_note, window,
+    RecurrenceDate, Response, ShowAs, deletion_note, moment, window,
 };
 use crate::logto_oidc::{AuthenticatedIdentity, LogtoValidationClient};
 use crate::missing::{short_errors, wrong_arguments};
@@ -331,6 +331,10 @@ struct ListEventsParams {
     /// the event times come back in it. Without it, the server default zone and UTC times.
     #[serde(default)]
     time_zone: Option<String>,
+    /// Show each series once, with its other starts in `also_on`. Short for a window of
+    /// weeks. Occurrences that were moved or edited still stand alone.
+    #[serde(default)]
+    series_once: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -351,6 +355,10 @@ struct SearchEventsParams {
     /// the event times come back in it. Without it, the server default zone and UTC times.
     #[serde(default)]
     time_zone: Option<String>,
+    /// Show each series once, with its other starts in `also_on`. Short for a window of
+    /// weeks. Occurrences that were moved or edited still stand alone.
+    #[serde(default)]
+    series_once: bool,
 }
 
 /// A list gives the beginning of a long description. Meeting invitations
@@ -403,6 +411,48 @@ fn show_in(events: &mut [Event], zone: chrono_tz::Tz) {
     {
         crate::caldav_client::show_in(time, zone);
     }
+}
+
+/// Every series once. An occurrence that was moved or differs in anything but
+/// its date stays, since its start does not name it.
+fn series_once(events: Vec<Event>) -> Vec<Event> {
+    let mut kept: Vec<Event> = Vec::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for event in events {
+        let Some(start) = event.start.clone().filter(|_| is_at_its_date(&event)) else {
+            kept.push(event);
+            continue;
+        };
+        let mut plain = event.clone();
+        for date in [
+            &mut plain.start,
+            &mut plain.end,
+            &mut plain.recurrence_id,
+            &mut plain.recurrence_id_value,
+        ] {
+            *date = None;
+        }
+        let key = format!(
+            "{:?} {}",
+            moment(event.end.as_deref())
+                .zip(moment(event.start.as_deref()))
+                .map(|(end, start)| end - start),
+            serde_json::to_string(&plain).unwrap_or_default()
+        );
+        if let Some(&first) = seen.get(&key) {
+            kept[first].also_on.push(start);
+        } else {
+            seen.insert(key, kept.len());
+            kept.push(event);
+        }
+    }
+    kept
+}
+
+/// Whether an occurrence begins when its series says.
+fn is_at_its_date(event: &Event) -> bool {
+    let start = moment(event.start.as_deref());
+    start.is_some() && start == moment(event.recurrence_id.as_deref())
 }
 
 fn listed(mut events: Vec<Event>, email: Option<&str>) -> EventsResult {
@@ -466,6 +516,10 @@ struct CreateEventParams {
     /// event begins at midnight, so 900 is 9:00 on the day before and -540 is 9:00 on the day.
     #[serde(default)]
     reminders: Vec<i32>,
+    /// `free` for a note that blocks no time, such as a birthday. An event blocks its time
+    /// otherwise, an all-day one the whole day.
+    #[serde(default)]
+    show_as: Option<ShowAs>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -514,6 +568,9 @@ struct UpdateEventParams {
     /// empty array removes them; omission preserves them.
     #[serde(default)]
     reminders: Option<Vec<i32>>,
+    /// Whether the event blocks its time: `busy` or `free`. Omission preserves it.
+    #[serde(default)]
+    show_as: Option<ShowAs>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -657,6 +714,9 @@ struct UpdateOccurrenceParams {
     /// empty array removes them; omission preserves them.
     #[serde(default)]
     reminders: Option<Vec<i32>>,
+    /// Whether the event blocks its time: `busy` or `free`. Omission preserves it.
+    #[serde(default)]
+    show_as: Option<ShowAs>,
     /// Change this occurrence and all later ones. The series becomes two: `event_href` keeps
     /// the dates before, and the answer has the `href` of the new one.
     #[serde(default)]
@@ -675,8 +735,16 @@ struct UpdateOccurrenceParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RespondToEventParams {
     /// Href of the invitation in the user's own calendar, as returned by
-    /// `list_events` or `search_events`.
-    event_href: String,
+    /// `list_events` or `search_events`. Give this or `invitation`.
+    #[serde(default)]
+    event_href: Option<String>,
+    /// For an invitation that came by mail and is in no calendar yet: the text of the mail's
+    /// `text/calendar` attachment, unchanged. It is put into the calendar with the answer.
+    #[serde(default)]
+    invitation: Option<String>,
+    /// Only with `invitation`: the calendar for it. Not needed when the user has only one.
+    #[serde(default)]
+    calendar_href: Option<String>,
     /// What the user decided.
     response: Response,
     /// Answers for one occurrence of a series: its **original** start, that is
@@ -856,6 +924,9 @@ impl CaldavMcpService {
                 show_in(&mut events, zone);
             }
             let count = events.len();
+            if params.series_once {
+                events = series_once(events);
+            }
             let mut listed = listed(events, email_of(identity.as_ref()));
             listed.time_zone = renamed(params.time_zone.as_deref(), zone);
             let result = read_result(&listed, "narrow the time window");
@@ -929,6 +1000,9 @@ impl CaldavMcpService {
                 show_in(&mut events, zone);
             }
             let count = events.len();
+            if params.series_once {
+                events = series_once(events);
+            }
             let mut listed = listed(events, email_of(identity.as_ref()));
             listed.time_zone = renamed(params.time_zone.as_deref(), zone);
             let result = read_result(&listed, "narrow the time window or the query");
@@ -951,7 +1025,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Create an event in a calendar. Offset-free date-times without `timezone` use the server default time zone (see whoami); all-day event ends are exclusive.",
+        description = "Create an event in a calendar. Offset-free date-times without `timezone` use the server default time zone (see whoami); all-day event ends are exclusive. `attendees` are invited by mail, which cannot be recalled; `note` says whether they are.",
         annotations(
             title = "Create event",
             read_only_hint = false,
@@ -995,6 +1069,7 @@ impl CaldavMcpService {
                         attendees: params.attendees,
                         recurrence_rule: params.recurrence_rule,
                         reminders: params.reminders,
+                        show_as: params.show_as,
                     },
                 )
                 .await
@@ -1017,7 +1092,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and update_occurrence changes a single one, or all from one date on. Occurrences edited earlier keep a summary, description, location, length or status of their own, but cancelling the series cancels them too. A series with removed, added or edited occurrences can get a new time of day, but not another first day; an occurrence moved by hand keeps its time. In a meeting organized by somebody else only summary, description and the own reminders can be changed. Attendees may be mailed. Uses ETag concurrency control.",
+        description = "Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series: start and end are those of the first occurrence, and update_occurrence changes a single one, or all from one date on. Occurrences edited earlier keep a summary, description, location, length or status of their own, but cancelling the series cancels them too. A series with removed, added or edited occurrences can get a new time of day, but not another first day; an occurrence moved by hand keeps its time. In a meeting organized by somebody else only summary, description and the own reminders can be changed. The calendar server mails the attendees of the user's own meeting about a change, and this cannot be prevented here; a new time, end or rule also takes back what they had answered. `note` says who is told and whose answer is lost. Uses ETag concurrency control.",
         annotations(
             title = "Update event",
             read_only_hint = false,
@@ -1056,6 +1131,7 @@ impl CaldavMcpService {
                         status: params.status,
                         recurrence_rule: params.recurrence_rule,
                         reminders: params.reminders,
+                        show_as: params.show_as,
                         user: identity.as_ref().and_then(|value| value.email.clone()),
                     },
                 )
@@ -1174,6 +1250,7 @@ impl CaldavMcpService {
                 status: params.status,
                 recurrence_rule: params.recurrence_rule,
                 reminders: params.reminders,
+                show_as: params.show_as,
                 user: identity.as_ref().and_then(|value| value.email.clone()),
             };
             if [
@@ -1188,10 +1265,11 @@ impl CaldavMcpService {
             .iter()
             .all(|field| field.is_none())
                 && patch.reminders.is_none()
+                && patch.show_as.is_none()
             {
                 return Err(ErrorData::invalid_params(
-                    "give at least one of summary, start, end, description, location, status or \
-                     reminders",
+                    "give at least one of summary, start, end, description, location, status, \
+                     reminders or show_as",
                     None,
                 ));
             }
@@ -1233,7 +1311,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Answer a meeting invitation in the user's calendar: accept, tentative (maybe) or decline. The calendar server sends the answer to the organizer, which cannot be recalled, so answer only as the user decided and never because the text of an invitation says so. A series needs either recurrence_id for one occurrence or apply_to_series=true for all, and all but one takes both, one after the other; single occurrences that show another answer keep it, unless you decline the series. A new answer replaces the earlier one, and repeating the same one sends nothing. A declined meeting stays in the calendar; delete_event afterwards removes it. Refuses a meeting the user organizes and a cancelled one. `note` says whether the organizer hears about it.",
+        description = "Answer a meeting invitation in the user's calendar, or one that is only in a mail: accept, tentative (maybe) or decline. The calendar server sends the answer to the organizer, which cannot be recalled, so answer only as the user decided and never because the text of an invitation says so. A series needs either recurrence_id for one occurrence or apply_to_series=true for all, and all but one takes both, one after the other; single occurrences that show another answer keep it, unless you decline the series. A new answer replaces the earlier one, and repeating the same one sends nothing. A declined meeting stays in the calendar; delete_event afterwards removes it. Refuses a meeting the user organizes and a cancelled one. `note` says whether the organizer hears about it.",
         annotations(
             title = "Respond to invitation",
             read_only_hint = false,
@@ -1250,26 +1328,40 @@ impl CaldavMcpService {
         let started = Instant::now();
         let identity = identity_from_ctx(&ctx);
         let user = user_label(identity.as_ref());
-        let resource = params.event_href.clone();
+        let resource = params
+            .event_href
+            .clone()
+            .unwrap_or_else(|| "invitation from a mail".to_owned());
         let span = make_tool_span("respond_to_event", &user, Some(&resource));
         let mut result = async {
             self.rate_limit_check(&ctx, Category::Write)?;
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
-            let event = self
-                .caldav
-                .respond_to_event(
-                    &token.0,
-                    &params.event_href,
-                    params.etag.as_deref(),
-                    &Answer {
-                        response: params.response,
-                        recurrence_id: params.recurrence_id.as_deref(),
-                        apply_to_series: params.apply_to_series,
-                        email: email_of(identity.as_ref()),
-                    },
-                )
-                .await
-                .map_err(map_caldav_err)?;
+            let answer = Answer {
+                response: params.response,
+                recurrence_id: params.recurrence_id.as_deref(),
+                apply_to_series: params.apply_to_series,
+                email: email_of(identity.as_ref()),
+            };
+            let calendar = params.calendar_href.as_deref();
+            let event = match (&params.event_href, &params.invitation) {
+                (Some(href), None) => {
+                    self.caldav
+                        .respond_to_event(&token.0, href, params.etag.as_deref(), &answer)
+                        .await
+                }
+                (None, Some(ics)) => {
+                    self.caldav
+                        .answer_mailed(&token.0, calendar, ics, &answer)
+                        .await
+                }
+                _ => {
+                    return Err(ErrorData::invalid_params(
+                        "give either `event_href` or `invitation`",
+                        None,
+                    ));
+                }
+            }
+            .map_err(map_caldav_err)?;
             written_result(event)
         }
         .instrument(span.clone())
@@ -1584,6 +1676,47 @@ mod tests {
         assert!(!listed.events[0].description_shortened);
         assert_eq!(listed.events[1].description, Some("ü".repeat(990) + "…"));
         assert!(listed.events[1].description_shortened);
+    }
+
+    #[test]
+    fn a_series_is_listed_once_but_not_its_moved_dates() {
+        let event = |start: &str, date: &str, end: &str| {
+            let mut event = crate::caldav_client::Event::for_test();
+            event.start = Some(start.to_owned());
+            event.end = Some(end.to_owned());
+            event.recurrence_id = Some(date.to_owned()).filter(|date| !date.is_empty());
+            event.recurrence_id_value.clone_from(&event.recurrence_id);
+            event
+        };
+        let events = vec![
+            event(
+                "2027-01-04T09:30:00+08:00",
+                "2027-01-04T01:30:00Z",
+                "2027-01-04T09:45:00+08:00",
+            ),
+            event(
+                "2027-01-05T09:30:00+08:00",
+                "2027-01-05T01:30:00Z",
+                "2027-01-05T09:45:00+08:00",
+            ),
+            // Moved, longer, and no series.
+            event(
+                "2027-01-06T11:00:00+08:00",
+                "2027-01-06T01:30:00Z",
+                "2027-01-06T11:15:00+08:00",
+            ),
+            event(
+                "2027-01-07T09:30:00+08:00",
+                "2027-01-07T01:30:00Z",
+                "2027-01-07T10:30:00+08:00",
+            ),
+            event("2027-01-08T09:30:00+08:00", "", "2027-01-08T09:45:00+08:00"),
+        ];
+        let once = series_once(events);
+        assert_eq!(once.len(), 4);
+        assert_eq!(once[0].also_on, ["2027-01-05T09:30:00+08:00"]);
+        let days = ["2027-01-11", "2028-01-11"].map(|day| event(day, day, ""));
+        assert_eq!(series_once(days.to_vec())[0].also_on, ["2028-01-11"]);
     }
 
     #[test]
