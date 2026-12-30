@@ -1508,9 +1508,6 @@ impl CaldavClient {
                 continue;
             }
             let headers = response.headers().clone();
-            if status.is_success() && upstream::is_web_page(&headers) {
-                return Err(CaldavError::WebPage);
-            }
             if response
                 .content_length()
                 .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
@@ -1538,6 +1535,10 @@ impl CaldavClient {
                 }
                 let Some(chunk) = chunk else { break };
                 bytes.extend_from_slice(&chunk);
+            }
+            // An empty answer is no page, whatever its label.
+            if status.is_success() && !bytes.is_empty() && upstream::is_web_page(&headers) {
+                return Err(CaldavError::WebPage);
             }
             let body = String::from_utf8(bytes).map_err(|_| CaldavError::InvalidEncoding)?;
             // Without this, a wrong answer to a query reads as an empty calendar.
@@ -7032,6 +7033,33 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, CaldavError::SchedulingRefused(_)));
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_answer_is_no_web_page() {
+        // Without a length, as some proxies send it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for page in ["", "<html>"] {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n{page}"
+                );
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let client = CaldavClient::new(&origin, None).unwrap();
+        let ask = async || {
+            let url = client.path_url("/dav/cal/u/a.ics").unwrap();
+            client
+                .dav_request("token", Method::DELETE, url, None, "text/plain", &[])
+                .await
+        };
+        assert!(ask().await.unwrap().status.is_success());
+        assert!(matches!(ask().await, Err(CaldavError::WebPage)));
     }
 
     #[tokio::test]

@@ -12,6 +12,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ### Fixed
 
+- A change that the server confirms with an empty answer labelled as a web page is no longer reported as an error.
 - `update_occurrence` can move a series to another day from a date on whose time was changed before. Before, it refused.
 
 ## [0.7.0] - 2026-12-30
