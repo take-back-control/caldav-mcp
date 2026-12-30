@@ -2379,7 +2379,7 @@ fn changed_from_earlier_on(ics: &str, start: &Temporal) -> bool {
         })
 }
 
-/// `value` written the way `like` is.
+/// `value` written the way `like` is, or in UTC where that would be ambiguous.
 fn date_like(like: &RecurrenceDate, value: &Temporal) -> Result<RecurrenceDate, CaldavError> {
     let value = match value {
         Temporal::Date(value) => value.format("%Y%m%d").to_string(),
@@ -2389,10 +2389,16 @@ fn date_like(like: &RecurrenceDate, value: &Temporal) -> Result<RecurrenceDate, 
                 .tzid
                 .as_deref()
                 .unwrap_or_else(|| crate::timezone::default_timezone());
-            value
-                .with_timezone(&parse_timezone(zone)?)
-                .format("%Y%m%dT%H%M%S")
-                .to_string()
+            let local = value.with_timezone(&parse_timezone(zone)?).naive_local();
+            // When clocks go back, a local time comes twice and would mean the first.
+            if like.tzid.is_some() && local_to_utc(local, zone)? != *value {
+                return Ok(RecurrenceDate {
+                    value: format_dav_utc(*value),
+                    tzid: None,
+                    ..like.clone()
+                });
+            }
+            local.format("%Y%m%dT%H%M%S").to_string()
         }
     };
     Ok(RecurrenceDate {
@@ -2906,7 +2912,8 @@ fn ask_again(attendee: &str) -> String {
     with_parameters(attendee, "PARTSTAT=NEEDS-ACTION;RSVP=TRUE")
 }
 
-/// An `ATTENDEE` with `answer` in place of its `PARTSTAT` and `RSVP`.
+/// An `ATTENDEE` with `answer` in place of its `PARTSTAT` and `RSVP`, and
+/// without what the server noted about the last one.
 fn with_parameters(attendee: &str, answer: &str) -> String {
     let Some((head, value)) = split_property(attendee) else {
         return attendee.to_owned();
@@ -2919,7 +2926,9 @@ fn with_parameters(attendee: &str, answer: &str) -> String {
         })
         .filter(|parameter| {
             let name = parameter.split('=').next().unwrap_or_default();
-            !name.eq_ignore_ascii_case("PARTSTAT") && !name.eq_ignore_ascii_case("RSVP")
+            !["PARTSTAT", "RSVP", "SCHEDULE-STATUS"]
+                .iter()
+                .any(|dropped| name.eq_ignore_ascii_case(dropped))
         })
         .collect();
     format!("{};{answer}:{value}", kept.join(";"))

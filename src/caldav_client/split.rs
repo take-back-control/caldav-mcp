@@ -10,12 +10,12 @@ use reqwest::Method;
 
 use super::{
     CaldavClient, CaldavError, Event, EventPatch, MAX_WINDOW_DAYS, MOVED_START, Occurrence,
-    RecurrenceDate, Temporal, alarms, ask_guests_again, date_like, direct_event_properties,
-    end_of_day, escape_ical, event_components, event_from_lines, event_lines, find_occurrence,
-    format_dav_utc, generate_uid, is_until, last_day, local_time, master_at, master_event_start,
-    moved_end, normalize_etag, occurrence_property, other_organizer, parameter_value,
-    parse_ical_events, parse_input_temporal, patch_ics, properties, recurrence_dates,
-    refuse_nested_events, refuse_scheduling, remove_overrides, render_temporal,
+    RecurrenceDate, Temporal, alarms, ask_again, ask_guests_again, date_like,
+    direct_event_properties, end_of_day, escape_ical, event_components, event_from_lines,
+    event_lines, find_occurrence, format_dav_utc, generate_uid, is_until, last_day, local_time,
+    master_at, master_event_start, moved_end, normalize_etag, occurrence_property, other_organizer,
+    parameter_value, parse_ical_events, parse_input_temporal, patch_ics, properties,
+    recurrence_dates, refuse_nested_events, refuse_scheduling, remove_overrides, render_temporal,
     replace_event_property, replace_property_at, series_occurrence, show_in_own_zone,
     split_property, stored_start, temporal_to_utc, touch_component, unfold_ical_lines,
     varies_in_a_day,
@@ -81,8 +81,18 @@ impl CaldavClient {
             }
             _ => None,
         };
+        if !self
+            .has_earlier(token, event_href, &lines, &series, &cut)
+            .await?
+        {
+            // Every date before was removed, so there is nothing to divide.
+            let changed = series.later(&lines, &cut, &occurrence, rest, None, patch)?;
+            return self
+                .write_change(token, event_href, etag, &ics, &changed, patch)
+                .await;
+        }
         let uid = generate_uid();
-        let later = series.later(&lines, &cut, &occurrence, rest, &uid, patch)?;
+        let later = series.later(&lines, &cut, &occurrence, rest, Some(&uid), patch)?;
         let earlier = series.earlier(lines.clone(), &cut);
 
         // The new part first: if the second step fails, no date is lost.
@@ -133,14 +143,76 @@ impl CaldavClient {
         occurrence: &Occurrence,
     ) -> Result<u32, CaldavError> {
         let until = moment(&occurrence.start);
-        let mut listed = Vec::new();
+        let listed = self
+            .listed_before(
+                token,
+                event_href,
+                series,
+                until,
+                occurrence.uid.as_deref(),
+                false,
+            )
+            .await?
+            .ok_or_else(|| {
+                CaldavError::InvalidInput(format!(
+                    "this series began more than {MOST_YEARS} years before that date, so its \
+                     remaining dates cannot be counted; send recurrence_rule for the new part"
+                ))
+            })?;
+        Ok(series.used(lines, &listed, until))
+    }
+
+    /// Whether any date before `cut` is left.
+    async fn has_earlier(
+        &self,
+        token: &str,
+        event_href: &str,
+        lines: &[String],
+        series: &Series,
+        cut: &Cut,
+    ) -> Result<bool, CaldavError> {
+        let is_earlier = |line: &String| cut.is_later(line) == Some(false);
+        let removed = recurrence_dates(&event_lines(lines), "EXDATE");
+        if !removed
+            .iter()
+            .any(|date| is_earlier(&occurrence_property("EXDATE", date)))
+            || recurrence_ids(lines).iter().any(is_earlier)
+        {
+            return Ok(true);
+        }
+        let uid = event_from_lines(&event_lines(lines), String::new()).uid;
+        let listed = self
+            .listed_before(
+                token,
+                event_href,
+                series,
+                moment(&cut.start),
+                uid.as_deref(),
+                true,
+            )
+            .await?;
+        Ok(listed.is_none_or(|listed| !listed.is_empty()))
+    }
+
+    /// The dates before `until` that the server lists, or with `any` at least
+    /// one of them. None if the series began too long ago.
+    async fn listed_before(
+        &self,
+        token: &str,
+        event_href: &str,
+        series: &Series,
+        until: DateTime<Utc>,
+        uid: Option<&str>,
+        any: bool,
+    ) -> Result<Option<Vec<DateTime<Utc>>>, CaldavError> {
         let calendar = event_href
             .trim_end_matches('/')
             .rsplit_once('/')
             .map_or("", |(calendar, _)| calendar);
+        let mut listed = Vec::new();
         let mut from = series.first;
         for _ in 0..MOST_YEARS {
-            if from >= until {
+            if from >= until || (any && !listed.is_empty()) {
                 break;
             }
             let to = until.min(from + TimeDelta::days(MAX_WINDOW_DAYS));
@@ -151,20 +223,16 @@ impl CaldavClient {
             listed.extend(
                 events
                     .iter()
-                    .filter(|event| event.uid == occurrence.uid)
+                    .filter(|event| event.uid.as_deref() == uid)
                     .filter_map(|event| event.recurrence_id.as_ref().or(event.start.as_ref()))
                     .filter_map(|start| parse_input_temporal(start, "UTC").ok())
-                    .map(|start| moment(&start)),
+                    .map(|start| moment(&start))
+                    .filter(|start| *start < until),
             );
             from = to;
         }
-        if from < until {
-            return Err(CaldavError::InvalidInput(format!(
-                "this series began more than {MOST_YEARS} years before that date, so its \
-                 remaining dates cannot be counted; send recurrence_rule for the new part"
-            )));
-        }
-        Ok(series.used(lines, &listed, until))
+        let whole = from >= until || (any && !listed.is_empty());
+        Ok(whole.then_some(listed))
     }
 }
 
@@ -344,14 +412,15 @@ impl Series {
         format!("{}\r\n", lines.join("\r\n"))
     }
 
-    /// A new series from `cut` on, with the changes of `patch`.
+    /// The series from `cut` on, with the changes of `patch`: a new one, or
+    /// without `uid` still the same.
     fn later(
         &self,
         lines: &[String],
         cut: &Cut,
         occurrence: &Occurrence,
         rest: Option<u32>,
-        uid: &str,
+        uid: Option<&str>,
         patch: &EventPatch,
     ) -> Result<String, CaldavError> {
         let mut lines = lines.to_vec();
@@ -382,7 +451,9 @@ impl Series {
         replace_event_property(&mut lines, "RRULE", vec![rule]);
         // Backwards, so that an edit does not move the components still to come.
         for at in (0..lines.len()).rev() {
-            if lines[at].eq_ignore_ascii_case("BEGIN:VEVENT") {
+            if let Some(uid) = uid
+                && lines[at].eq_ignore_ascii_case("BEGIN:VEVENT")
+            {
                 let uid = format!("UID:{}", escape_ical(uid));
                 replace_property_at(&mut lines, at, "UID", vec![uid]);
                 replace_property_at(&mut lines, at, "SEQUENCE", Vec::new());
@@ -549,34 +620,54 @@ fn like_series(
     Ok(())
 }
 
+/// What a component says besides its times and its history. Every alarm is one
+/// text. The guests are asked again after the change, so their answers do not count.
+fn content(component: &[String]) -> Vec<String> {
+    let mut content = Vec::new();
+    let mut alarm: Option<Vec<String>> = None;
+    for line in component {
+        let name = line.split([':', ';']).next().unwrap_or_default();
+        let is = |names: &[&str]| names.iter().any(|other| name.eq_ignore_ascii_case(other));
+        if let Some(lines) = &mut alarm {
+            if line.eq_ignore_ascii_case("END:VALARM") {
+                lines.sort_unstable();
+                content.push(lines.join("\r\n"));
+                alarm = None;
+            } else if !is(&["UID", "X-WR-ALARMUID", "ACKNOWLEDGED"]) {
+                lines.push(line.clone());
+            }
+        } else if line.eq_ignore_ascii_case("BEGIN:VALARM") {
+            alarm = Some(vec!["VALARM".to_owned()]);
+        } else if is(&["ATTENDEE"]) {
+            content.push(ask_again(line));
+        } else if !is(&[
+            "RECURRENCE-ID",
+            "DTSTART",
+            "DTEND",
+            "RRULE",
+            "EXDATE",
+            "DTSTAMP",
+        ]) && !is(&["SEQUENCE", "CREATED", "LAST-MODIFIED"])
+            && !line.eq_ignore_ascii_case("BEGIN:VEVENT")
+            && !line.eq_ignore_ascii_case("END:VEVENT")
+        {
+            content.push(line.clone());
+        }
+    }
+    content.sort_unstable();
+    content
+}
+
 /// Removes the edited date at `at`, whose times are those of the series again,
 /// if nothing of its own is left. It would keep the series from another day.
 fn remove_if_like_series(lines: &mut Vec<String>, at: usize) {
-    let own = |component: &[String]| {
-        let mut own: Vec<String> = component
-            .iter()
-            .filter(|line| {
-                let name = line.split([':', ';']).next().unwrap_or_default();
-                let name = name.to_ascii_uppercase();
-                !matches!(
-                    name.as_str(),
-                    "RECURRENCE-ID" | "DTSTART" | "DTEND" | "RRULE" | "EXDATE" | "DTSTAMP"
-                ) && !matches!(name.as_str(), "SEQUENCE" | "CREATED" | "LAST-MODIFIED")
-                    && !line.eq_ignore_ascii_case("BEGIN:VEVENT")
-                    && !line.eq_ignore_ascii_case("END:VEVENT")
-            })
-            .cloned()
-            .collect();
-        own.sort_unstable();
-        own
-    };
     let Some(length) = lines[at..]
         .iter()
         .position(|line| line.eq_ignore_ascii_case("END:VEVENT"))
     else {
         return;
     };
-    if own(&lines[at..=at + length]) == own(&event_lines(lines)) {
+    if content(&lines[at..=at + length]) == content(&event_lines(lines)) {
         lines.splice(at..=at + length, []);
     }
 }
@@ -732,7 +823,7 @@ mod tests {
             start: occurrence.start.clone(),
         };
         cut.refuse_unclear(&lines, &series)?;
-        let later = series.later(&lines, &cut, &occurrence, rest, "new", patch)?;
+        let later = series.later(&lines, &cut, &occurrence, rest, Some("new"), patch)?;
         Ok((series.earlier(lines, &cut), later))
     }
 
@@ -977,6 +1068,113 @@ mod tests {
             assert!(halves(&own, id, None, &patch).is_err());
         }
         assert!(halves(SERIES, id, None, &patch).is_err());
+    }
+
+    #[test]
+    fn answers_and_marks_of_an_alarm_are_nothing_of_its_own() {
+        let alarm = |uid: u8, action: &str, minutes: u8| {
+            format!(
+                "BEGIN:VALARM\r\nUID:{uid}\r\nACTION:{action}\r\nTRIGGER:-PT{minutes}M\r\nEND:VALARM\r\n"
+            )
+        };
+        let event = |answer: &str, alarms: &str| {
+            unfold_ical_lines(&format!(
+                "BEGIN:VEVENT\r\nSUMMARY:A\r\nATTENDEE;PARTSTAT={answer}:mailto:b@x.test\r\n{alarms}END:VEVENT"
+            ))
+        };
+        let series = event(
+            "ACCEPTED",
+            &(alarm(1, "AUDIO", 10) + &alarm(2, "DISPLAY", 60)),
+        );
+        let same = alarm(4, "DISPLAY", 60) + &alarm(3, "AUDIO", 10);
+        let same = event("NEEDS-ACTION;RSVP=TRUE;SCHEDULE-STATUS=1.2", &same);
+        assert_eq!(content(&series), content(&same));
+        let other = event(
+            "ACCEPTED",
+            &(alarm(1, "AUDIO", 60) + &alarm(2, "DISPLAY", 10)),
+        );
+        assert_ne!(content(&series), content(&other));
+    }
+
+    #[test]
+    fn a_split_in_the_night_the_clocks_go_back_keeps_the_length() {
+        let night = |start: &str, end: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:n\r\nSUMMARY:Night\r\n\
+                 DTSTART;TZID=Europe/Berlin:{start}\r\nDTEND;TZID=Europe/Berlin:{end}\r\n\
+                 RRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let patch = EventPatch {
+            summary: Some("New".to_owned()),
+            ..EventPatch::default()
+        };
+        for (series, id, start, end) in [
+            (
+                night("20271009T220000", "20271010T030000"),
+                "20271030T220000",
+                "2027-10-30T20:00:00Z",
+                "2027-10-31T01:00:00Z",
+            ),
+            (
+                night("20271010T023000", "20271010T031500"),
+                "20271031T023000",
+                "2027-10-31T00:30:00Z",
+                "2027-10-31T01:15:00Z",
+            ),
+        ] {
+            let (_, later) = halves(&series, id, None, &patch).unwrap();
+            let new = parse_ical_event(&later, "").unwrap();
+            assert_eq!(new.start.as_deref(), Some(start), "{later}");
+            assert_eq!(new.end.as_deref(), Some(end), "{later}");
+        }
+    }
+
+    /// 12 January was removed too, and the change begins with 26 January.
+    #[tokio::test]
+    async fn without_a_date_before_the_series_stays_one() {
+        let edited = SERIES
+            .find("BEGIN:VEVENT\r\nUID:series\r\nRECURRENCE-ID")
+            .unwrap();
+        let end = SERIES.find("END:VEVENT\r\n").unwrap() + 12;
+        let series = SERIES
+            .replacen(&SERIES[edited..end], "", 1)
+            .replace("20270119T093000\r\n", "20270119T093000,20270112T093000\r\n");
+        let server = MockServer::start().await;
+        let get = ResponseTemplate::new(200)
+            .insert_header("etag", "\"v1\"")
+            .set_body_string(series);
+        Mock::given(method("GET"))
+            .respond_with(get)
+            .mount(&server)
+            .await;
+        let listed = expanded().replace("20270112T", "20270126T");
+        Mock::given(method("REPORT"))
+            .respond_with(ResponseTemplate::new(207).set_body_string(listed))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(wiremock::matchers::header("if-match", "\"v1\""))
+            .and(body_string_contains("COUNT=8"))
+            .and(body_string_contains("UID:series"))
+            .and(body_string_contains("SUMMARY:New"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let patch = EventPatch {
+            summary: Some("New".to_owned()),
+            ..EventPatch::default()
+        };
+        let href = "/dav/cal/u/default/series.ics";
+        let event = CaldavClient::new(&server.uri(), None)
+            .unwrap()
+            .update_from_occurrence("t", href, "20270126T093000", None, true, &patch)
+            .await
+            .unwrap();
+        assert_eq!(event.href, href);
+        assert_eq!(event.start.as_deref(), Some("2027-01-26T01:30:00Z"));
+        assert!(event.note.is_none());
     }
 
     #[test]
