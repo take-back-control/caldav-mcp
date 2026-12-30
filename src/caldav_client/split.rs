@@ -126,7 +126,14 @@ impl CaldavClient {
             event.start.as_deref().unwrap_or_default()
         );
         if event.organizer.is_some() && !event.attendees.is_empty() {
-            note.push_str(" The guests are invited to the new one and have to answer again.");
+            note.push_str(
+                if super::invitation::may_mail_guests(&unfold_ical_lines(&later)) {
+                    " The guests are invited to the new one and have to answer again."
+                } else {
+                    " The guests were not told, and what they had answered does not count for the \
+                 new one."
+                },
+            );
         }
         event.note = Some(note);
         Ok(event)

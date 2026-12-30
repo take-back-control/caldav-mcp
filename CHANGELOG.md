@@ -12,6 +12,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 - `list_events` and `search_events` take `series_once`, which shows each series once with its other starts in `also_on`.
 - `create_event`, `update_event` and `update_occurrence` say in `note` whether the guests are told, and whose earlier answer a new time took back.
 - `guests_not_mailed` marks a meeting whose guests get no mail about changes, because the event tells the calendar server so.
+- `delete_occurrence` says in `note` whether the guests hear of it.
 - `update_event` takes `send_scheduling_messages`: `false` changes nothing if guests might get mail about it, and names them.
 
 ### Changed

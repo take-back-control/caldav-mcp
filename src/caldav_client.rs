@@ -1042,7 +1042,7 @@ impl CaldavClient {
         let uid = generate_uid();
         let ics = build_new_ics(&uid, event)?;
         let mut created = self.create_object(token, calendar_href, &uid, &ics).await?;
-        created.note = change_note(None, &ics, event.organizer.as_deref());
+        created.note = change_note(None, &ics, None, event.organizer.as_deref());
         Ok(created)
     }
 
@@ -1243,7 +1243,7 @@ impl CaldavClient {
             .await?;
         // Before the PUT, so that nothing can fail once the write is done.
         let mut event = parse_ical_event(&changed, event_href)?;
-        event.note = note_of_change(&before, &changed, patch);
+        event.note = note_of_change(&before, &changed, Some(&updated), patch);
         let response = self
             .conditional_write(
                 token,
@@ -1388,7 +1388,7 @@ impl CaldavClient {
     ) -> Result<Event, CaldavError> {
         // Before the PUT, so that nothing can fail once the write is done.
         let mut event = parse_ical_event(updated_ics, event_href)?;
-        event.note = note_of_change(ics, updated_ics, patch);
+        event.note = note_of_change(ics, updated_ics, None, patch);
         if patch.recurrence_rule.is_some() {
             event.edited_occurrences = parse_ical_events(updated_ics, "")
                 .into_iter()
@@ -2199,6 +2199,20 @@ fn exclude_occurrence(
         exdate,
         start,
     })
+}
+
+impl Exclusion {
+    /// What the guests hear of the write; `None` without guests or without a write.
+    pub fn guests_told(&self) -> Option<&'static str> {
+        let lines = unfold_ical_lines(self.ics.as_deref()?);
+        if all_attendees(&lines).is_empty() {
+            None
+        } else if invitation::may_mail_guests(&lines) {
+            Some("the calendar server tells the guests, unless the last date of the series is over")
+        } else {
+            Some("the guests were not told")
+        }
+    }
 }
 
 /// When the occurrence that `line` names begins. Stalwart reads a local time
@@ -3085,10 +3099,15 @@ fn guest_refusal(ics: &str, patch: &EventPatch) -> Option<CaldavError> {
 }
 
 /// Who hears of a change, or that it reached only the user's own copy.
-fn note_of_change(before: &str, after: &str, patch: &EventPatch) -> Option<String> {
+fn note_of_change(
+    before: &str,
+    after: &str,
+    series: Option<&str>,
+    patch: &EventPatch,
+) -> Option<String> {
     own_copy_note(before, after, patch).or_else(|| {
         (!patch.is_private())
-            .then(|| change_note(Some(before), after, patch.user.as_deref()))
+            .then(|| change_note(Some(before), after, series, patch.user.as_deref()))
             .flatten()
     })
 }

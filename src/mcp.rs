@@ -676,9 +676,8 @@ struct DeleteOccurrenceParams {
     /// before writing.
     #[serde(default)]
     etag: Option<String>,
-    /// Proceed even though the event has attendees, accepting that the server
-    /// will send them calendar mail that cannot be recalled. Defaults to
-    /// false, which refuses and names them.
+    /// Proceed even though guests may get calendar mail, which cannot be
+    /// recalled. Defaults to false, which refuses and names them.
     #[serde(default)]
     send_scheduling_messages: bool,
 }
@@ -733,9 +732,8 @@ struct UpdateOccurrenceParams {
     /// Needed when another `start` day does not fit BYDAY or BYMONTHDAY in the old rule.
     #[serde(default)]
     recurrence_rule: Option<String>,
-    /// Proceed even though the event has attendees, accepting that the server
-    /// will send them calendar mail that cannot be recalled. Defaults to
-    /// false, which refuses and names them.
+    /// Proceed even though guests may get calendar mail, which cannot be
+    /// recalled. Defaults to false, which refuses and names them.
     #[serde(default)]
     send_scheduling_messages: bool,
 }
@@ -779,6 +777,9 @@ struct DeleteOccurrenceResult {
     /// True when an override for this occurrence was removed in the same
     /// write.
     removed_override: bool,
+    /// Whether the guests hear of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'static str>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1227,7 +1228,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Change one occurrence of a recurring series, for example move a single meeting, and leave the others as they are; with `and_later`, change it and all later ones, which only the organizer of a meeting can do. What you leave out stays as it is. Refuses a start the series does not have. Refuses by default when the event has attendees, because the resulting calendar mail cannot be recalled; send_scheduling_messages=true proceeds and mails them. Uses ETag concurrency control.",
+        description = "Change one occurrence of a recurring series, for example move a single meeting, and leave the others as they are; with `and_later`, change it and all later ones, which only the organizer of a meeting can do. What you leave out stays as it is. Refuses a start the series does not have. Refuses by default when guests might get mail, which cannot be recalled; send_scheduling_messages=true proceeds. Where `guests_not_mailed` is true it changes the event at once. Uses ETag concurrency control.",
         annotations(
             title = "Update occurrence",
             read_only_hint = false,
@@ -1389,7 +1390,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Remove one occurrence from a recurring series: adds its EXDATE to the master component and deletes any override for it, in a single conditional PUT. A start that no occurrence has is refused. Refuses by default when the event has attendees, because the resulting calendar mail cannot be recalled and CalDAV offers no way to suppress it for this kind of write; send_scheduling_messages=true proceeds and mails them.",
+        description = "Remove one occurrence from a recurring series: adds its EXDATE to the master component and deletes any override for it, in a single conditional PUT. A start that no occurrence has is refused. Refuses by default when guests might get mail, which cannot be recalled; send_scheduling_messages=true proceeds. Where `guests_not_mailed` is true it removes the occurrence at once. `note` says whether the guests hear of it.",
         annotations(
             title = "Delete occurrence",
             read_only_hint = false,
@@ -1422,11 +1423,13 @@ impl CaldavMcpService {
                 )
                 .await
                 .map_err(map_caldav_err)?;
+            let note = exclusion.guests_told();
             structured_result(&DeleteOccurrenceResult {
                 event_href: params.event_href,
                 exdate: exclusion.exdate,
                 already_excluded: exclusion.already_excluded,
                 removed_override: exclusion.removed_override,
+                note,
             })
         }
         .instrument(span.clone())

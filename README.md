@@ -12,7 +12,7 @@ for services you run or own.
 |---|---|---|
 | `create_event` | write · additive · reaches others | Create an event in a calendar. With attendees it writes `ORGANIZER`, so they are invited by mail. `reminders` are minutes before the start; `show_as: "free"` keeps the time free. |
 | `delete_event` | write · destructive · reaches others | Delete an event by href, optionally guarded by its ETag. For a recurring event this deletes the entire series. |
-| `delete_occurrence` | write · destructive · reaches others | Remove one occurrence from a recurring series in one conditional `PUT`. Refuses a start the series does not have, and by default an event with attendees; `send_scheduling_messages: true` proceeds and mails them. |
+| `delete_occurrence` | write · destructive · reaches others | Remove one occurrence from a recurring series in one conditional `PUT`. Refuses a start the series does not have, and by default an event whose guests might get mail; `send_scheduling_messages: true` proceeds. |
 | `free_busy` | read | Return busy event intervals across selected calendars for a time window. |
 | `get_event_raw` | read | Fetch a calendar object as stored, with its ETag and every VEVENT it contains. A very long one is cut unless `full` is set. |
 | `list_calendars` | read | List every VEVENT-capable calendar belonging to the authenticated user. |
@@ -20,7 +20,7 @@ for services you run or own.
 | `respond_to_event` | write · destructive · reaches others | Accept, tentatively accept or decline an invitation, for one event, one occurrence or a whole series, also one that is only in a mail (`invitation`). The calendar server sends the answer to the organizer. |
 | `search_events` | read | Search event text in one calendar or in all. |
 | `update_event` | write · destructive · reaches others | Patch an existing event while preserving unmodified iCalendar properties and alarms. For a recurring event this changes the entire series; occurrences edited earlier keep a title, text, place, length or status of their own, but cancelling cancels them too. |
-| `update_occurrence` | write · destructive · reaches others | Change one occurrence of a recurring series and leave the others as they are. With `and_later` it changes that one and all later ones: the series becomes two, and a counted one keeps its number of dates. Refuses a start the series does not have, and by default an event with attendees; `send_scheduling_messages: true` proceeds and mails them. |
+| `update_occurrence` | write · destructive · reaches others | Change one occurrence of a recurring series and leave the others as they are. With `and_later` it changes that one and all later ones: the series becomes two, and a counted one keeps its number of dates. Refuses a start the series does not have, and by default an event whose guests might get mail; `send_scheduling_messages: true` proceeds. |
 | `whoami` | read | Verify the authenticated Logto identity against Stalwart CalDAV and return the principal and calendar-home hrefs. |
 
 *Access* comes from each tool's MCP annotations (`readOnlyHint`, `destructiveHint`,
