@@ -76,6 +76,29 @@ impl CaldavMcpService {
         Self::caldav_router().list_all()
     }
 
+    /// The address of the sign-in, unless `calendar` is somebody else's: that copy does not
+    /// know what the user answered.
+    async fn own_email<'a>(
+        &self,
+        token: &str,
+        calendar: Option<&str>,
+        identity: Option<&'a AuthenticatedIdentity>,
+    ) -> Result<Option<&'a str>, ErrorData> {
+        let email = email_of(identity)
+            .map(str::trim)
+            .filter(|email| !email.is_empty());
+        if let (Some(_), Some(calendar)) = (email, calendar)
+            && !self
+                .caldav
+                .is_own(token, calendar)
+                .await
+                .map_err(map_caldav_err)?
+        {
+            return Ok(None);
+        }
+        Ok(email)
+    }
+
     fn rate_limit_check(
         &self,
         ctx: &RequestContext<RoleServer>,
@@ -336,7 +359,8 @@ struct ListEventsParams {
     /// weeks. Occurrences that were moved or edited still stand alone.
     #[serde(default)]
     series_once: bool,
-    /// Only the invitations that wait for the user's answer.
+    /// Only the invitations that wait for the user's answer: those to the address of the
+    /// sign-in, in the user's own calendars.
     #[serde(default)]
     only_unanswered: bool,
 }
@@ -961,28 +985,38 @@ impl CaldavMcpService {
         let (mut result, count) = async {
             self.rate_limit_check(&ctx, Category::Read)?;
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let calendar = params.calendar_href.as_deref();
             let (zone, named) = zone_or_default(params.time_zone.as_deref())?;
             let mut events = crate::timezone::in_zone(zone, async {
                 let (start, end) =
                     window(params.start, params.end, 0, 7).map_err(map_caldav_err)?;
                 self.caldav
-                    .list_events(&token.0, params.calendar_href.as_deref(), &start, &end)
+                    .list_events(&token.0, calendar, &start, &end)
                     .await
                     .map_err(map_caldav_err)
             })
             .await?;
+            let email = self
+                .own_email(&token.0, calendar, identity.as_ref())
+                .await?;
+            if params.only_unanswered && email.is_none() {
+                return Err(ErrorData::invalid_params(
+                    "only_unanswered needs a sign-in with an address, and one of the user's own \
+                     calendars",
+                    None,
+                ));
+            }
             if named {
                 show_in(&mut events, zone);
             }
             if params.only_unanswered {
-                let email = email_of(identity.as_ref()).unwrap_or_default().trim();
-                events.retain(|event| event.waits_for(email));
+                events.retain(|event| email.is_some_and(|email| event.waits_for(email)));
             }
             let count = events.len();
             if params.series_once {
                 events = series_once(events);
             }
-            let mut listed = listed(events, email_of(identity.as_ref()));
+            let mut listed = listed(events, email);
             listed.time_zone = renamed(params.time_zone.as_deref(), zone);
             let result = read_result(&listed, "narrow the time window");
             Ok::<_, ErrorData>((result, count))
@@ -1035,6 +1069,7 @@ impl CaldavMcpService {
                 ));
             }
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let calendar = params.calendar_href.as_deref();
             let (zone, named) = zone_or_default(params.time_zone.as_deref())?;
             let mut events = crate::timezone::in_zone(zone, async {
                 let (start, end) =
@@ -1051,6 +1086,9 @@ impl CaldavMcpService {
                     .map_err(map_caldav_err)
             })
             .await?;
+            let email = self
+                .own_email(&token.0, calendar, identity.as_ref())
+                .await?;
             if named {
                 show_in(&mut events, zone);
             }
@@ -1058,7 +1096,7 @@ impl CaldavMcpService {
             if params.series_once {
                 events = series_once(events);
             }
-            let mut listed = listed(events, email_of(identity.as_ref()));
+            let mut listed = listed(events, email);
             listed.time_zone = renamed(params.time_zone.as_deref(), zone);
             let result = read_result(&listed, "narrow the time window or the query");
             Ok::<_, ErrorData>((result, count))

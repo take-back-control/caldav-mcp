@@ -1540,9 +1540,10 @@ impl CaldavClient {
     }
 
     /// Whether the calendar is one of the user, not one that somebody shares.
-    async fn is_own(&self, token: &str, calendar_href: &str) -> Result<bool, CaldavError> {
+    pub async fn is_own(&self, token: &str, calendar_href: &str) -> Result<bool, CaldavError> {
         let home = self.discover(token).await?.calendar_home_href;
-        Ok(calendar_href.starts_with(&home))
+        let (home, calendar) = (self.resolve_href(&home)?, self.resolve_href(calendar_href)?);
+        Ok(calendar.path().starts_with(home.path()))
     }
 
     pub fn evict(&self, token: &str) {

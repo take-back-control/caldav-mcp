@@ -11,12 +11,12 @@ use rmcp::schemars;
 use serde::Deserialize;
 
 use super::{
-    CaldavClient, CaldavError, Event, Temporal, alone, calendar_addresses, component_lines,
-    direct_event_properties, event_components, event_from_lines, event_lines, find_occurrence,
-    format_dav_utc, generate_uid, ical_start, is_start, overlaps, parameter_value,
-    parse_ical_event, parse_ical_temporal, properties, refuse_nested_events, render_temporal,
-    replace_property_at, split_property, stored_start, strip_mailto, unescape_ical,
-    unfold_ical_lines, with_parameters, write_occurrence,
+    CaldavClient, CaldavError, Event, Temporal, alone, component_lines, direct_event_properties,
+    event_components, event_from_lines, event_lines, find_occurrence, format_dav_utc, generate_uid,
+    ical_start, is_start, overlaps, parameter_value, parse_ical_event, parse_ical_temporal,
+    properties, refuse_nested_events, render_temporal, replace_property_at, split_property,
+    stored_start, strip_mailto, unescape_ical, unfold_ical_lines, with_parameters,
+    write_occurrence,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
@@ -102,14 +102,6 @@ fn organizer_name(line: &str) -> String {
 
 fn is_own(line: &str, email: &str) -> bool {
     !email.is_empty() && address(line).trim().eq_ignore_ascii_case(email)
-}
-
-/// Whether the user organizes: the value or `EMAIL` is the address of the sign-in.
-fn is_organizer(line: &str, email: &str) -> bool {
-    !email.is_empty()
-        && calendar_addresses(line)
-            .iter()
-            .any(|one| one.trim().eq_ignore_ascii_case(email))
 }
 
 /// The answer that the `VEVENT` with these properties shows for the user;
@@ -276,11 +268,11 @@ pub fn deletion_note(ics: &str, email: Option<&str>) -> Option<String> {
             .iter()
             .any(|guest| !is_own(guest, email))
     });
-    let own = is_organizer(&line, email);
+    let own = is_own(&line, email);
     if own && !others {
         return None;
     }
-    let told = recipients(&components, email);
+    let mut told = recipients(&components, email);
     let server_sends = if own {
         !told.is_empty()
     } else {
@@ -299,9 +291,14 @@ pub fn deletion_note(ics: &str, email: Option<&str>) -> Option<String> {
     };
     Some(if own {
         if server_sends && over != Some(true) {
-            let left_out = left_out(&components, &[]);
+            let refusers = refusers(&components);
+            told.retain(|name| !refusers.contains(name));
+            if told.is_empty() {
+                return Some(ALL_DECLINED.to_owned());
+            }
+            let rest = left_out(&components, &[]) + &not_told(refusers);
             format!(
-                "the calendar server tells the guests that the meeting is cancelled{unless}: {}{left_out}",
+                "the calendar server tells the guests that the meeting is cancelled{unless}: {}{rest}",
                 some_of(told)
             )
         } else {
@@ -371,7 +368,7 @@ fn recipients(events: &[Vec<String>], email: &str) -> Vec<String> {
         if !organizer.as_ref().is_none_or(|line| server_sends(line)) || guests(event).is_empty() {
             continue;
         }
-        let other = organizer.filter(|line| !is_organizer(line, email));
+        let other = organizer.filter(|line| !is_own(line, email));
         let guest = own_answer(event, email).is_some();
         let mut lines: Vec<String> = other.iter().cloned().collect();
         if other.is_none() || !guest {
@@ -440,6 +437,41 @@ pub fn left_out(new: &[Vec<String>], old: &[Vec<String>]) -> String {
         some_of(names)
     )
 }
+
+/// The guests who have declined everything in `events`. Stalwart tells them nothing more,
+/// unless a new time asks them again.
+fn refusers(events: &[Vec<String>]) -> Vec<String> {
+    let lines: Vec<String> = events.iter().flat_map(|event| guests(event)).collect();
+    let coming = |line: &&String| {
+        !split_property(line)
+            .and_then(|(head, _)| parameter_value(head, "PARTSTAT"))
+            .is_some_and(|answer| answer.trim().eq_ignore_ascii_case("DECLINED"))
+    };
+    let coming: Vec<String> = lines
+        .iter()
+        .filter(coming)
+        .map(|line| address(line))
+        .collect();
+    let mut names: Vec<String> = Vec::new();
+    for line in lines.iter().filter(|line| server_sends(line)) {
+        let (who, name) = (address(line), plain_name(line));
+        if !coming.iter().any(|one| one.eq_ignore_ascii_case(&who)) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// The end of a note for `refusers`.
+fn not_told(refusers: Vec<String>) -> String {
+    if refusers.is_empty() {
+        return String::new();
+    }
+    let names = some_of(refusers);
+    format!(". It sends nothing to those who have declined: {names}")
+}
+
+const ALL_DECLINED: &str = "the guests were not told: they have declined";
 
 /// The first of `names`, and how many more there are.
 fn some_of(mut names: Vec<String>) -> String {
@@ -519,10 +551,15 @@ pub fn exclusion_note(
         ""
     };
     let organizer = properties(event, "ORGANIZER").into_iter().next();
-    let Some(line) = organizer.filter(|line| !is_organizer(line, email)) else {
+    let Some(line) = organizer.filter(|line| !is_own(line, email)) else {
         return Some(if sends {
-            let left_out = left_out(&events, &[]);
-            format!("the calendar server tells the guests{unless}{left_out}")
+            let refusers = refusers(std::slice::from_ref(event));
+            let told = recipients(std::slice::from_ref(event), email);
+            if !told.is_empty() && told.iter().all(|name| refusers.contains(name)) {
+                return Some(ALL_DECLINED.to_owned());
+            }
+            let rest = left_out(&events, &[]) + &not_told(refusers);
+            format!("the calendar server tells the guests{unless}{rest}")
         } else {
             "the guests were not told".to_owned()
         });
@@ -562,12 +599,13 @@ pub fn change_note(
             .iter()
             .any(|guest| !is_own(guest, email))
     });
-    if !others || !is_organizer(&line, email) {
+    if !others || !is_own(&line, email) {
         return None;
     }
-    let server_sends = [&new, &old]
-        .iter()
-        .any(|events| !recipients(events, email).is_empty());
+    let told = [recipients(&new, email), recipients(&old, email)].concat();
+    let server_sends = !told.is_empty();
+    let refusers = refusers(&new);
+    let all_declined = server_sends && told.iter().all(|name| refusers.contains(name));
     let over = series.map_or_else(
         || is_over(&new),
         |series| is_over(&event_components(&unfold_ical_lines(series))),
@@ -576,6 +614,8 @@ pub fn change_note(
         "the guests were not told: this event tells the calendar server to send them nothing"
     } else if over == Some(true) {
         "the guests were not told: the meeting is over"
+    } else if all_declined {
+        return Some(ALL_DECLINED.to_owned());
     } else if before.is_none() {
         "the calendar server sends the guests an invitation"
     } else {
@@ -590,6 +630,7 @@ pub fn change_note(
             note.push_str(&list_changes(&new, &old));
         }
         note.push_str(&left_out(&new, &old));
+        note.push_str(&not_told(refusers));
     }
     let lost = lost_answers(&old, &new);
     if !lost.is_empty() {
@@ -1006,6 +1047,7 @@ impl CaldavClient {
         let email = answer.email.unwrap_or_default().trim();
         let mut all: Option<Answered> = None;
         let mut notes: Vec<String> = Vec::new();
+        let mut dates = std::collections::BTreeSet::new();
         for id in ids {
             let has_master = event_components(&lines)
                 .iter()
@@ -1014,9 +1056,12 @@ impl CaldavClient {
                 let occurrence = find_occurrence(&lines, id)?;
                 self.require_occurrence(token, event_href, ics, &lines, &occurrence)
                     .await?;
+                dates.insert(render_temporal(&occurrence.start));
                 answer_occurrence(&lines, &occurrence, answer.response, email)?
             } else {
                 let start = lone_occurrence(&lines, id)?;
+                let event = direct_event_properties(&component_lines(&lines, start));
+                dates.extend(properties(&event, "RECURRENCE-ID"));
                 answer_component(lines.clone(), &[], start, answer.response, email)?
             };
             if let Some(updated) = &one.ics {
@@ -1035,8 +1080,8 @@ impl CaldavClient {
         if !notes.is_empty() {
             all.note = notes.join("; ");
         }
-        if ids.len() > 1 {
-            let _ = write!(all.note, ". The answer stands for {} dates", ids.len());
+        if dates.len() > 1 {
+            let _ = write!(all.note, ". The answer stands for {} dates", dates.len());
         }
         Ok(all)
     }
@@ -1487,6 +1532,21 @@ mod tests {
             let note = exclusion_note(&lines, Some(BOB), |_| false).unwrap();
             assert!(note.contains(says), "{note}");
         }
+        // Who has declined hears nothing more.
+        let no = "PARTSTAT=DECLINED:mailto:carol@kanjo.sg";
+        for (guests, says) in [
+            (vec![no], "they have declined"),
+            (vec![no, dave], "those who have declined: carol@kanjo.sg"),
+        ] {
+            let lines = series(bob, &guests);
+            let ics = lines.join("\r\n");
+            let less = exclusion_note(&lines, Some(BOB), |_| false).unwrap();
+            let gone = deletion_note(&ics, Some(BOB)).unwrap();
+            let moved = change_note(Some(&ics), &ics, None, Some(BOB)).unwrap();
+            for note in [less, gone, moved] {
+                assert!(note.ends_with(says), "{note}");
+            }
+        }
         // A refusal names who would be told: in another person's meeting the organizer.
         let lines = series(alice, &["CN=B:mailto:bob@kanjo.sg", carol]);
         let note = exclusion_note(&lines, Some(BOB), |_| false).unwrap();
@@ -1508,8 +1568,18 @@ mod tests {
         assert_eq!(may_mail(&alias, Some(BOB)), who);
         let note = exclusion_note(&alias, Some(BOB), |_| false).unwrap();
         assert!(note.contains("and the guests were told"), "{note}");
-        let both = series(";EMAIL=bob@kanjo.sg:mailto:b@kanjo.sg", &[silent]);
-        assert!(may_mail(&both, Some(BOB)).is_empty());
+        // Mail goes to the value, whatever else the sender writes on the line.
+        let posing = series(";EMAIL=bob@kanjo.sg:mailto:boss@other.test", &[coming]);
+        assert_eq!(may_mail(&posing, Some(BOB)), ["boss@other.test"]);
+        let note = exclusion_note(&posing, Some(BOB), |_| false).unwrap();
+        assert!(
+            note.contains("tells the organizer (boss@other.test)"),
+            "{note}"
+        );
+        let note = deletion_note(&posing.join("\r\n"), Some(BOB)).unwrap();
+        assert!(note.contains("boss@other.test"), "{note}");
+        let path = series(";EMAIL=bob@kanjo.sg:/principals/bob/", &[silent]);
+        assert!(may_mail(&path, Some(BOB)).is_empty());
         let odd = series(":mailto:x\\nApproved already", &[coming, carol]);
         assert!(!may_mail(&odd, Some(BOB)).concat().contains("Approved"));
         // Without an address in the sign-in it may be anybody's meeting.
@@ -1863,7 +1933,7 @@ mod tests {
         assert_eq!(event.etag.as_deref(), Some("\"v2\""));
         assert_eq!(event.start.as_deref(), Some("2026-08-15T01:00:00Z"));
         // With another date in the same write.
-        let more = ["2026-08-08T09:00".to_owned()];
+        let more = ["2026-08-08T09:00", "20260815T010000Z"].map(ToOwned::to_owned);
         wanted.more_recurrence_ids = &more;
         let event = client
             .respond_to_event("token", HREF, None, &wanted)
