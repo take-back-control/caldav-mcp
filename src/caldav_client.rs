@@ -2551,7 +2551,15 @@ fn move_named_occurrences(
             let end_line = lines[end_at].clone();
             let (end_zone, end) = local_time(&end_line)?;
             if end_zone != zone {
-                return None;
+                // `date_like` writes one that comes twice in UTC.
+                let moment = |line: &str| temporal_to_utc(&stored_start(line)?, "UTC").ok();
+                let length = moment(&end_line)? - moment(&start_line)?;
+                let begin = lines[start_at].clone();
+                let new_end = moment(&begin)?.checked_add_signed(length)?;
+                let like = recurrence_dates(&[begin], "DTSTART").pop()?;
+                let new_end = date_like(&like, &Temporal::Instant(new_end)).ok()?;
+                lines[end_at] = occurrence_property("DTEND", &new_end);
+                continue;
             }
             // Whoever had the old length gets the new one in `patch_overrides`.
             lines[end_at] = with_local_time(&end_line, new_id.checked_add_signed(end - start)?)?;
@@ -4747,6 +4755,37 @@ mod tests {
         assert_eq!(
             invitation("Alice@kanjo.sg", Some("alice@kanjo.sg")),
             "ATTENDEE;PARTSTAT=ACCEPTED:mailto:Alice@kanjo.sg"
+        );
+    }
+
+    #[test]
+    fn a_date_that_ends_in_utc_moves_with_its_series() {
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:n\r\nSUMMARY:Night\r\n\
+            DTSTART;TZID=Europe/Berlin:20271009T220000\r\nDTEND;TZID=Europe/Berlin:20271010T030000\r\n\
+            RRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:n\r\nSUMMARY:Own\r\n\
+            RECURRENCE-ID;TZID=Europe/Berlin:20271030T220000\r\n\
+            DTSTART;TZID=Europe/Berlin:20271030T220000\r\nDTEND:20271031T010000Z\r\n\
+            END:VEVENT\r\nEND:VCALENDAR\r\n";
+        let patch = EventPatch {
+            start: Some("2027-10-09T21:00".to_owned()),
+            end: Some("2027-10-10T02:00".to_owned()),
+            ..EventPatch::default()
+        };
+        let changed = patch_ics(ics, &patch).unwrap();
+        let events = parse_ical_events(&changed, "");
+        let own = events
+            .iter()
+            .find(|event| event.summary.as_deref() == Some("Own"));
+        let own = own.unwrap();
+        assert_eq!(
+            own.start.as_deref(),
+            Some("2027-10-30T19:00:00Z"),
+            "{changed}"
+        );
+        assert_eq!(
+            own.end.as_deref(),
+            Some("2027-10-31T00:00:00Z"),
+            "{changed}"
         );
     }
 

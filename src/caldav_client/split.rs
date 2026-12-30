@@ -10,15 +10,15 @@ use reqwest::Method;
 
 use super::{
     CaldavClient, CaldavError, Event, EventPatch, MAX_WINDOW_DAYS, MOVED_START, Occurrence,
-    RecurrenceDate, Temporal, alarms, ask_again, ask_guests_again, date_like,
+    RecurrenceDate, Temporal, alarms, alone, ask_guests_again, component_lines, date_like,
     direct_event_properties, end_of_day, escape_ical, event_components, event_from_lines,
-    event_lines, find_occurrence, format_dav_utc, generate_uid, is_until, last_day, local_time,
-    master_at, master_event_start, moved_end, normalize_etag, occurrence_property, other_organizer,
-    parameter_value, parse_ical_events, parse_input_temporal, patch_ics, properties,
-    recurrence_dates, refuse_nested_events, refuse_scheduling, remove_overrides, render_temporal,
-    replace_event_property, replace_property_at, series_occurrence, show_in_own_zone,
-    split_property, stored_start, temporal_to_utc, touch_component, unfold_ical_lines,
-    varies_in_a_day,
+    event_lines, find_occurrence, format_dav_utc, generate_uid, is_same_rule, is_until, last_day,
+    local_time, master_at, master_event_start, moved_end, normalize_etag, occurrence_property,
+    other_organizer, parameter_value, parse_ical_events, parse_input_temporal, patch_ics,
+    properties, recurrence_dates, refuse_nested_events, refuse_scheduling, remove_overrides,
+    render_temporal, replace_event_property, replace_property_at, series_occurrence,
+    show_in_own_zone, split_property, stored_start, temporal_to_utc, touch_component,
+    unfold_ical_lines, varies_in_a_day, with_parameters,
 };
 
 /// A series can hardly begin longer ago, and each year is one question to the
@@ -190,8 +190,13 @@ impl CaldavClient {
                 uid.as_deref(),
                 true,
             )
-            .await?;
-        Ok(listed.is_none_or(|listed| !listed.is_empty()))
+            .await;
+        match listed {
+            Ok(listed) => Ok(listed.is_none_or(|listed| !listed.is_empty())),
+            // Too much to read, so there may be one.
+            Err(CaldavError::ResultCapExceeded(_) | CaldavError::ResponseTooLarge) => Ok(true),
+            Err(error) => Err(error),
+        }
     }
 
     /// The dates before `until` that the server lists, or with `any` at least
@@ -378,11 +383,94 @@ impl Series {
         patch: &EventPatch,
     ) -> Result<String, CaldavError> {
         let mut lines = lines.to_vec();
-        like_series(&mut lines, cut, occurrence, patch)?;
+        self.like_series(&mut lines, cut, occurrence, patch, false)?;
         let before = format!("{}\r\n", lines.join("\r\n"));
         let changed = patch_ics(&before, patch)?;
         self.refuse_other_day(&before, &changed, patch)?;
         self.with_last_date(&before, changed, patch)
+    }
+
+    /// The date that the change begins with loses what was its own, as far as the
+    /// change is about it. A later one keeps it. `new` is for a new series, whose
+    /// guests are all asked.
+    fn like_series(
+        &self,
+        lines: &mut Vec<String>,
+        cut: &Cut,
+        occurrence: &Occurrence,
+        patch: &EventPatch,
+        new: bool,
+    ) -> Result<(), CaldavError> {
+        let Some(at) = occurrence.position else {
+            return Ok(());
+        };
+        let has_new_time = patch.start.is_some() || patch.end.is_some();
+        if has_new_time {
+            put_back(lines, at, cut, occurrence, patch)?;
+        }
+        let master = direct_event_properties(&event_lines(lines));
+        for (name, patched) in [
+            ("SUMMARY", patch.summary.is_some()),
+            ("DESCRIPTION", patch.description.is_some()),
+            ("LOCATION", patch.location.is_some()),
+            ("STATUS", patch.status.is_some()),
+        ] {
+            if patched {
+                replace_property_at(lines, at, name, properties(&master, name));
+            }
+        }
+        if patch.reminders.is_some() {
+            alarms::like_series(lines, at)?;
+        }
+        // It would keep the series from another day.
+        // An `EXDATE` for the same date would remove it altogether.
+        let removed = recurrence_dates(&event_lines(lines), "EXDATE");
+        let is_removed = removed.iter().any(|date| {
+            let line = occurrence_property("EXDATE", date);
+            stored_start(&line).as_ref() == Some(&cut.start)
+        });
+        if has_new_time && !is_removed && self.is_like_series(lines, at, patch, new) {
+            let length = component_lines(lines, at).len();
+            lines.splice(at..=at + length + 1, []);
+        }
+        Ok(())
+    }
+
+    /// Whether the edited date at `at`, whose times are those of the series again,
+    /// has nothing of its own. An answer counts if the change does not ask again.
+    fn is_like_series(&self, lines: &[String], at: usize, patch: &EventPatch, new: bool) -> bool {
+        let Some(master) = master_event_start(lines) else {
+            return false;
+        };
+        let asks = new || self.asks_again(&component_lines(lines, at), patch);
+        let of = |start: usize| {
+            let mut event = vec!["BEGIN:VEVENT".to_owned()];
+            event.extend(component_lines(lines, start));
+            event.push("END:VEVENT".to_owned());
+            if asks {
+                ask_guests_again(&mut event, 0, patch);
+            }
+            content(&event)
+        };
+        of(at) == of(master)
+    }
+
+    /// Whether `patch` gives the series, which `date` is like, another time or rule.
+    fn asks_again(&self, date: &[String], patch: &EventPatch) -> bool {
+        let rule = patch.recurrence_rule.as_deref();
+        if rule.is_some_and(|rule| !is_same_rule(rule, &self.rule)) {
+            return true;
+        }
+        let times = |ics: &str| {
+            let event = event_from_lines(&event_lines(&unfold_ical_lines(ics)), String::new());
+            (event.start, event.end)
+        };
+        let before = alone(date);
+        let patch = EventPatch {
+            recurrence_rule: None,
+            ..patch.clone()
+        };
+        patch_ics(&before, &patch).is_ok_and(|after| times(&before) != times(&after))
     }
 
     /// The series up to the date before `cut`.
@@ -424,7 +512,7 @@ impl Series {
         patch: &EventPatch,
     ) -> Result<String, CaldavError> {
         let mut lines = lines.to_vec();
-        like_series(&mut lines, cut, occurrence, patch)?;
+        self.like_series(&mut lines, cut, occurrence, patch, uid.is_some())?;
         let is_later = |line: &str| cut.is_later(line) == Some(true);
         keep_removed_dates(&mut lines, is_later);
         remove_overrides(&mut lines, |line| !is_later(line));
@@ -586,42 +674,8 @@ fn instant(zone: chrono_tz::Tz, time: NaiveDateTime) -> Option<DateTime<Utc>> {
         .map(|at| at.to_utc())
 }
 
-/// The date that the change begins with loses what was its own, as far as the
-/// change is about it. A later one keeps it.
-fn like_series(
-    lines: &mut Vec<String>,
-    cut: &Cut,
-    occurrence: &Occurrence,
-    patch: &EventPatch,
-) -> Result<(), CaldavError> {
-    let Some(at) = occurrence.position else {
-        return Ok(());
-    };
-    if patch.start.is_some() || patch.end.is_some() {
-        put_back(lines, at, cut, occurrence, patch)?;
-    }
-    let master = direct_event_properties(&event_lines(lines));
-    for (name, patched) in [
-        ("SUMMARY", patch.summary.is_some()),
-        ("DESCRIPTION", patch.description.is_some()),
-        ("LOCATION", patch.location.is_some()),
-        ("STATUS", patch.status.is_some()),
-    ] {
-        if patched {
-            replace_property_at(lines, at, name, properties(&master, name));
-        }
-    }
-    if patch.reminders.is_some() {
-        alarms::like_series(lines, at)?;
-    }
-    if patch.start.is_some() || patch.end.is_some() {
-        remove_if_like_series(lines, at);
-    }
-    Ok(())
-}
-
 /// What a component says besides its times and its history. Every alarm is one
-/// text. The guests are asked again after the change, so their answers do not count.
+/// text.
 fn content(component: &[String]) -> Vec<String> {
     let mut content = Vec::new();
     let mut alarm: Option<Vec<String>> = None;
@@ -639,7 +693,10 @@ fn content(component: &[String]) -> Vec<String> {
         } else if line.eq_ignore_ascii_case("BEGIN:VALARM") {
             alarm = Some(vec!["VALARM".to_owned()]);
         } else if is(&["ATTENDEE"]) {
-            content.push(ask_again(line));
+            let answer =
+                split_property(line).and_then(|(head, _)| parameter_value(head, "PARTSTAT"));
+            let answer = format!("PARTSTAT={}", answer.unwrap_or("NEEDS-ACTION"));
+            content.push(with_parameters(line, &answer.to_ascii_uppercase()));
         } else if !is(&[
             "RECURRENCE-ID",
             "DTSTART",
@@ -656,20 +713,6 @@ fn content(component: &[String]) -> Vec<String> {
     }
     content.sort_unstable();
     content
-}
-
-/// Removes the edited date at `at`, whose times are those of the series again,
-/// if nothing of its own is left. It would keep the series from another day.
-fn remove_if_like_series(lines: &mut Vec<String>, at: usize) {
-    let Some(length) = lines[at..]
-        .iter()
-        .position(|line| line.eq_ignore_ascii_case("END:VEVENT"))
-    else {
-        return;
-    };
-    if content(&lines[at..=at + length]) == content(&event_lines(lines)) {
-        lines.splice(at..=at + length, []);
-    }
 }
 
 /// A date that was moved earlier gets the times of the series again: the new
@@ -1071,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn answers_and_marks_of_an_alarm_are_nothing_of_its_own() {
+    fn marks_of_guests_and_alarms_are_nothing_of_its_own() {
         let alarm = |uid: u8, action: &str, minutes: u8| {
             format!(
                 "BEGIN:VALARM\r\nUID:{uid}\r\nACTION:{action}\r\nTRIGGER:-PT{minutes}M\r\nEND:VALARM\r\n"
@@ -1087,13 +1130,61 @@ mod tests {
             &(alarm(1, "AUDIO", 10) + &alarm(2, "DISPLAY", 60)),
         );
         let same = alarm(4, "DISPLAY", 60) + &alarm(3, "AUDIO", 10);
-        let same = event("NEEDS-ACTION;RSVP=TRUE;SCHEDULE-STATUS=1.2", &same);
+        let same = event("accepted;RSVP=TRUE;SCHEDULE-STATUS=1.2", &same);
         assert_eq!(content(&series), content(&same));
         let other = event(
             "ACCEPTED",
             &(alarm(1, "AUDIO", 60) + &alarm(2, "DISPLAY", 10)),
         );
         assert_ne!(content(&series), content(&other));
+    }
+
+    /// The guest declined 12 January only, which has the time of the series.
+    #[test]
+    fn an_answer_counts_unless_the_guests_are_asked_again() {
+        let guests = |answer: &str| {
+            format!(
+                "SUMMARY:A\r\nORGANIZER:mailto:a@x.test\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:a@x.test\r\n\
+                 ATTENDEE;PARTSTAT={answer}:mailto:b@x.test\r\n"
+            )
+        };
+        let time = "DTSTART:20270112T013000Z\r\nDTEND:20270112T014500Z\r\n";
+        let series = |rest: &str, own: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\n{time}RRULE:FREQ=WEEKLY\r\n{rest}END:VEVENT\r\n\
+                 BEGIN:VEVENT\r\nUID:a\r\nRECURRENCE-ID:20270112T013000Z\r\n{time}{own}END:VEVENT\r\n\
+                 END:VCALENDAR\r\n"
+            )
+        };
+        let ics = series(&guests("ACCEPTED"), &guests("DECLINED"));
+        let id = "20270112T013000Z";
+        let mut patch = at("2027-01-12T01:30:00Z", Some("2027-01-12T01:45:00Z"));
+        patch.summary = Some("New".to_owned());
+        patch.user = Some("a@x.test".to_owned());
+        let changed = whole(&ics, id, &patch).unwrap();
+        assert!(changed.contains("PARTSTAT=DECLINED"), "{changed}");
+        // Another day: everybody is asked again.
+        let mut patch = at("2027-01-13T01:30:00Z", Some("2027-01-13T01:45:00Z"));
+        patch.user = Some("a@x.test".to_owned());
+        let changed = whole(&ics, id, &patch).unwrap();
+        assert!(!changed.contains("RECURRENCE-ID"), "{changed}");
+        assert!(!changed.contains("PARTSTAT=DECLINED"), "{changed}");
+        // The date is also marked as removed, by another program.
+        let both = ics.replace(
+            "RRULE:FREQ=WEEKLY",
+            "EXDATE:20270112T013000Z\r\nRRULE:FREQ=WEEKLY",
+        );
+        let mut same_day = at("2027-01-12T02:30:00Z", Some("2027-01-12T02:45:00Z"));
+        same_day.user = Some("a@x.test".to_owned());
+        let changed = whole(&both, id, &same_day).unwrap();
+        assert!(changed.contains("RECURRENCE-ID"), "{changed}");
+        // Nobody asks the organizer, or guests without one.
+        let organizer = guests("ACCEPTED").replacen("PARTSTAT=ACCEPTED", "PARTSTAT=DECLINED", 1);
+        let ics = series(&guests("ACCEPTED"), &organizer);
+        assert!(whole(&ics, id, &patch).is_err());
+        let nobody = |text: String| text.replace("ORGANIZER:mailto:a@x.test\r\n", "");
+        let ics = series(&nobody(guests("ACCEPTED")), &nobody(guests("DECLINED")));
+        assert!(whole(&ics, id, &patch).is_err());
     }
 
     #[test]

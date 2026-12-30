@@ -15,6 +15,7 @@ semantic versioning. Versions before 0.4.0 were not published here.
 - A change that the server confirms with an empty answer labelled as a web page is no longer reported as an error.
 - `update_occurrence` can move a series to another day from a date on whose time was changed before, also in a meeting whose guests have answered. Before, it refused.
 - A series that is changed from a date on in the night the clocks go back keeps its length. Before, the event became an hour shorter.
+- A series that ends in the night the clocks go back can still get another time of day after one of its dates was edited.
 - When every date before the named one was removed, `update_occurrence` with `and_later` changes the series itself. Before, an empty one stayed behind.
 
 ## [0.7.0] - 2026-12-30
