@@ -162,8 +162,8 @@ pub enum CaldavError {
     /// that would also silence every later legitimate update. So the operation
     /// refuses and names everyone it would have written to.
     #[error(
-        "this event has attendees, so the write would send them calendar mail that cannot be \
-         recalled: {}. Assume every one of them is written to — the only address Stalwart \
+        "other people take part in this event, so the write would send calendar mail that cannot \
+         be recalled to its guests or its organizer: {}. Assume every one of them is written to — the only address Stalwart \
          suppresses is the authenticated account's own. Pass send_scheduling_messages=true to \
          proceed",
         .0.join(", ")
@@ -300,12 +300,26 @@ pub struct Event {
     /// nothing else. Each is a `recurrence_id` for `update_occurrence` and `delete_occurrence`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub also_on: Vec<String>,
+    /// How many more such starts there are, up to the end of the window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub also_on_more: Option<usize>,
     /// After a change: who hears of it, and whose earlier answer it took back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
 
 impl Event {
+    /// Whether this is an invitation that the user with this address has not answered.
+    /// One that was cancelled needs no answer.
+    pub fn waits_for(&self, email: &str) -> bool {
+        let email = email.trim();
+        let is_user = |address: &String| address.eq_ignore_ascii_case(email);
+        self.attendees.iter().any(is_user)
+            && !self.attendee_answers.keys().any(is_user)
+            && self.organizer.as_ref().is_some_and(|who| !is_user(who))
+            && self.status.as_deref() != Some("CANCELLED")
+    }
+
     fn is_declined_by(&self, email: &str) -> bool {
         self.attendee_answers
             .iter()
@@ -331,6 +345,9 @@ pub struct BusyInterval {
     pub calendar_href: String,
     pub event_href: String,
     pub summary: Option<String>,
+    /// An invitation that the user has not answered.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unanswered: bool,
     /// As in [`Event`].
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub suspicious: bool,
@@ -1463,8 +1480,11 @@ impl CaldavClient {
         while let Some((calendar_href, events)) = queries.next().await {
             let events = events?;
             // Bob's answer says nothing about the time of Carol, whose calendar he reads.
-            let declined = email.filter(|email| events.iter().any(|e| e.is_declined_by(email)));
-            let email = match declined {
+            let concerned = email.filter(|email| {
+                let concerns = |e: &Event| e.is_declined_by(email) || e.waits_for(email);
+                events.iter().any(concerns)
+            });
+            let email = match concerned {
                 Some(email) if self.is_own(token, &calendar_href).await? => Some(email),
                 _ => None,
             };
@@ -1475,6 +1495,7 @@ impl CaldavClient {
                 {
                     continue;
                 }
+                let unanswered = email.is_some_and(|email| event.waits_for(email));
                 let Some(start) = event.start else { continue };
                 // Without a readable start the end is unknown, but the event
                 // must not look like free time.
@@ -1489,6 +1510,7 @@ impl CaldavClient {
                     calendar_href: calendar_href.clone(),
                     event_href: event.href,
                     summary: event.summary,
+                    unanswered,
                     suspicious: event.suspicious,
                 });
             }
@@ -2354,7 +2376,8 @@ fn is_same_rule(one: &str, other: &str) -> bool {
 fn no_such_occurrence(start: &str) -> CaldavError {
     CaldavError::InvalidInput(format!(
         "the series has no occurrence that starts at {start}; take `recurrence_id_value` from \
-         list_events"
+         list_events. If it was listed before, the organizer may have moved or divided the series \
+         since: list it again"
     ))
 }
 
@@ -3169,12 +3192,8 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
     let direct_lines = direct_event_properties(lines);
     let lines = direct_lines.as_slice();
     let property = |name: &str| -> Option<(&str, &str)> {
-        lines.iter().find_map(|line| {
-            let (head, value) = split_property(line)?;
-            property_name(head)
-                .eq_ignore_ascii_case(name)
-                .then_some((head, value))
-        })
+        let line = lines.iter().find(|line| is_property(line, name))?;
+        split_property(line)
     };
     let parsed =
         |name: &str| property(name).and_then(|(head, value)| parse_ical_temporal(head, value));
@@ -3202,10 +3221,7 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
     let organizer = property("ORGANIZER").map(|(_, value)| strip_mailto(value));
     let attendees: Vec<String> = lines
         .iter()
-        .filter(|line| {
-            split_property(line)
-                .is_some_and(|(head, _)| property_name(head).eq_ignore_ascii_case("ATTENDEE"))
-        })
+        .filter(|line| is_property(line, "ATTENDEE"))
         .map(|line| invitation::address(line))
         .collect();
     let suspicious = [&summary, &description, &location, &organizer]
@@ -3215,10 +3231,11 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
         .any(|text| crate::suspicious::is_suspicious(text))
         || property("ORGANIZER").is_some_and(|(head, _)| crate::suspicious::is_suspicious(head))
         // `EMAIL` can stand for a value that is no address.
-        || lines.iter().filter_map(|line| split_property(line)).any(|(head, value)| {
-            property_name(head).eq_ignore_ascii_case("ATTENDEE")
-                && crate::suspicious::is_suspicious(&unescape_ical(value))
-        });
+        || lines
+            .iter()
+            .filter(|line| is_property(line, "ATTENDEE"))
+            .filter_map(|line| split_property(line))
+            .any(|(_, value)| crate::suspicious::is_suspicious(&unescape_ical(value)));
     Event {
         href,
         calendar: None,
@@ -3263,6 +3280,7 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
         ),
         edited_occurrences: Vec::new(),
         also_on: Vec::new(),
+        also_on_more: None,
         note: None,
     }
 }
@@ -3882,10 +3900,7 @@ fn touch_component(lines: &mut Vec<String>, start: usize) {
 fn properties(lines: &[String], name: &str) -> Vec<String> {
     lines
         .iter()
-        .filter(|line| {
-            split_property(line)
-                .is_some_and(|(head, _)| property_name(head).eq_ignore_ascii_case(name))
-        })
+        .filter(|line| is_property(line, name))
         .cloned()
         .collect()
 }
@@ -4028,6 +4043,19 @@ fn split_property(line: &str) -> Option<(&str, &str)> {
     })
     // An unclosed quote must not hide an attendee from the scheduling guard.
     .or_else(|| line.split_once(':'))
+}
+
+/// Whether [`split_property`] finds the property `name` on `line`. Reading an event asks
+/// this of every line many times over, so it looks no further than it must.
+fn is_property(line: &str, name: &str) -> bool {
+    let line = line.as_bytes();
+    line.get(..name.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(name.as_bytes()))
+        && match line.get(name.len()) {
+            Some(b':') => true,
+            Some(b';') => line.contains(&b':'),
+            _ => false,
+        }
 }
 
 fn property_name(head: &str) -> &str {
@@ -5314,6 +5342,27 @@ mod tests {
         server.verify().await;
     }
 
+    #[test]
+    fn a_property_is_found_as_by_splitting_the_line() {
+        for line in [
+            "ATTENDEE:mailto:a@example.test",
+            "attendee;CN=\"a:b;c\":mailto:a@example.test",
+            "ATTENDEE;CN=\"open:mailto:a@example.test",
+            "ATTENDEE;CN=none",
+            "ATTENDEE",
+            "ATTENDEES:x",
+            "ATTENDEE\":x",
+            "X-ATTENDEE:x",
+            "ÄTTENDEE:x",
+            ":x",
+            "",
+        ] {
+            let split = split_property(line)
+                .is_some_and(|(head, _)| property_name(head).eq_ignore_ascii_case("ATTENDEE"));
+            assert_eq!(is_property(line, "ATTENDEE"), split, "{line}");
+        }
+    }
+
     /// Exchange invitations may name zones of their own and quote them.
     #[tokio::test]
     async fn an_unknown_tzid_does_not_block_read_update_or_delete() {
@@ -5437,6 +5486,28 @@ mod tests {
                 assert_eq!((error.is_none(), not_found), (exists, !exists), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn an_invitation_waits_until_the_user_answers() {
+        let waits = |who: &str, answer: &str, rest: &str| {
+            let ics = format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART:20970105T090000Z\r\n\
+                 ORGANIZER:mailto:alice@kanjo.sg\r\n\
+                 ATTENDEE;PARTSTAT={answer}:mailto:Bob@kanjo.sg\r\n{rest}\
+                 END:VEVENT\r\nEND:VCALENDAR\r\n"
+            );
+            parse_ical_events(&ics, "")[0].waits_for(who)
+        };
+        assert!(waits(" bob@kanjo.sg", "NEEDS-ACTION", ""));
+        assert!(!waits("bob@kanjo.sg", "TENTATIVE", ""));
+        assert!(!waits(
+            "bob@kanjo.sg",
+            "NEEDS-ACTION",
+            "STATUS:CANCELLED\r\n"
+        ));
+        assert!(!waits("alice@kanjo.sg", "NEEDS-ACTION", ""));
+        assert!(!waits("", "NEEDS-ACTION", ""));
     }
 
     #[tokio::test]

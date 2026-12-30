@@ -9,14 +9,17 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 - `respond_to_event` answers an invitation that is only in a mail: give the text of its `text/calendar` attachment in `invitation`. It is put into the calendar with the answer.
 - `create_event`, `update_event` and `update_occurrence` take `show_as`: `free` for a note that blocks no time, such as a birthday.
-- `list_events` and `search_events` take `series_once`, which shows each series once with its other starts in `also_on`.
-- `create_event`, `update_event` and `update_occurrence` say in `note` whether the guests are told, and whose earlier answer a new time took back.
+- `list_events` and `search_events` take `series_once`, which shows each series once with its next 30 other starts in `also_on`.
+- `list_events` takes `only_unanswered`, for the invitations that wait for an answer. `free_busy` marks them with `unanswered`.
+- `create_event`, `update_event` and `update_occurrence` say in `note` whether the guests are told, who was newly invited or taken off the list, and whose earlier answer a new time took back.
 - `guests_not_mailed` marks a meeting whose guests get no mail about changes, because the event tells the calendar server so.
 - `delete_occurrence` says in `note` whether the guests, or the organizer of somebody else's meeting, hear of it.
 - `update_event` takes `send_scheduling_messages`: `false` changes nothing if guests might get mail about it, and names them.
 
 ### Changed
 
+- `get_event_raw` gives the times in `components` on the clock of the event, no longer in UTC.
+- Lists of events are read faster.
 - `update_occurrence` and `delete_occurrence` no longer ask for `send_scheduling_messages` when nobody gets mail anyway.
 - When the reminders of a calendar cannot be read, its events are listed all the same and have `reminders_unknown`. Before, the whole list failed.
 - A very long list is read without holding up other requests.

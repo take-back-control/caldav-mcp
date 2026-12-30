@@ -278,8 +278,9 @@ pub fn deletion_note(ics: &str, email: Option<&str>) -> Option<String> {
     if own && !others {
         return None;
     }
+    let told = recipients(&components, email);
     let server_sends = if own {
-        !recipients(&components, email).is_empty()
+        !told.is_empty()
     } else {
         server_sends(&line)
     };
@@ -298,7 +299,8 @@ pub fn deletion_note(ics: &str, email: Option<&str>) -> Option<String> {
         if server_sends && over != Some(true) {
             let left_out = left_out(&components, &[]);
             format!(
-                "the calendar server tells the guests that the meeting is cancelled{unless}{left_out}"
+                "the calendar server tells the guests that the meeting is cancelled{unless}: {}{left_out}",
+                some_of(told)
             )
         } else {
             "the guests were not told".to_owned()
@@ -349,10 +351,12 @@ fn guests(event: &[String]) -> Vec<String> {
 /// Stalwart heeds that at the organizer for all of them and at each guest.
 pub fn guests_not_mailed(event: &[String]) -> bool {
     let guests = guests(event);
+    if guests.is_empty() {
+        return false;
+    }
     let organizer = properties(event, "ORGANIZER").into_iter().next();
-    !guests.is_empty()
-        && (organizer.is_some_and(|line| !server_sends(&line))
-            || !guests.iter().any(|guest| server_sends(guest)))
+    organizer.is_some_and(|line| !server_sends(&line))
+        || !guests.iter().any(|guest| server_sends(guest))
 }
 
 /// Whom the server mails about a change that the user with `email` makes: the guests of
@@ -429,17 +433,63 @@ pub fn left_out(new: &[Vec<String>], old: &[Vec<String>]) -> String {
     if names.is_empty() {
         return String::new();
     }
+    format!(
+        ". It sends nothing to these guests, as the event says: {}",
+        some_of(names)
+    )
+}
+
+/// The first of `names`, and how many more there are.
+fn some_of(mut names: Vec<String>) -> String {
     let more = names.len().saturating_sub(NAMED_DATES);
     names.truncate(NAMED_DATES);
-    let more = if more > 0 {
-        format!(" and {more} more")
+    let names = names.join(", ");
+    if more > 0 {
+        format!("{names} and {more} more")
     } else {
-        String::new()
+        names
+    }
+}
+
+/// Who came onto the guest list and who was taken off it, as the end of a note.
+fn list_changes(new: &[Vec<String>], old: &[Vec<String>]) -> String {
+    let only = |events: &[Vec<String>], others: &[Vec<String>]| -> Vec<String> {
+        let others: Vec<String> = others.iter().flat_map(|event| guests(event)).collect();
+        let known = |line: &String| {
+            let is = |other: &String| address(other).eq_ignore_ascii_case(&address(line));
+            others.iter().any(is)
+        };
+        let mut names: Vec<String> = Vec::new();
+        for line in events.iter().flat_map(|event| guests(event)) {
+            let name = plain_name(&line);
+            if server_sends(&line) && !known(&line) && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
     };
-    format!(
-        ". It sends nothing to these guests, as the event says: {}{more}",
-        names.join(", ")
-    )
+    let mut text = String::new();
+    let (added, gone) = (only(new, old), only(old, new));
+    if !added.is_empty() {
+        let _ = write!(text, ". Newly invited: {}", some_of(added));
+    }
+    if !gone.is_empty() {
+        let _ = write!(
+            text,
+            ". No longer invited, and perhaps told so: {}",
+            some_of(gone)
+        );
+    }
+    text
+}
+
+/// Whose answers do not count for the new part of a divided series, as the end of a note.
+pub fn answers_before(old: &[Vec<String>], later: &[Vec<String>]) -> String {
+    let lost = lost_answers(old, later);
+    if lost.is_empty() {
+        return String::new();
+    }
+    format!(" Answers so far: {}.", some_of(lost))
 }
 
 /// Who hears that one date was taken out of the series `before`; `None` for an event
@@ -534,21 +584,19 @@ pub fn change_note(
         note.push_str(", unless the last date of the series is over");
     }
     if server_sends && over != Some(true) {
+        if before.is_some() {
+            note.push_str(&list_changes(&new, &old));
+        }
         note.push_str(&left_out(&new, &old));
     }
     let lost = lost_answers(&old, &new);
     if !lost.is_empty() {
-        let more = lost.len().saturating_sub(NAMED_DATES);
-        let named: Vec<_> = lost.into_iter().take(NAMED_DATES).collect();
         let _ = write!(
             note,
             ". The new time or rule took back what these guests had answered, and moving it back \
              does not restore that: {}",
-            named.join(", ")
+            some_of(lost)
         );
-        if more > 0 {
-            let _ = write!(note, " and {more} more");
-        }
     }
     Some(note)
 }
@@ -1265,6 +1313,35 @@ mod tests {
         let path = path.replace("mailto:alice@kanjo.sg", "/principals/1");
         let answered = all(&meeting(&path), Response::Accept, false).unwrap();
         assert!(answered.note.contains("boss@kanjo.sg"));
+    }
+
+    #[test]
+    fn a_note_names_who_came_and_who_went() {
+        let meeting = |guests: &str| {
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART:20970105T090000Z\r\n\
+                 DTEND:20970105T100000Z\r\nORGANIZER:mailto:alice@kanjo.sg\r\n{guests}\
+                 END:VEVENT\r\nEND:VCALENDAR\r\n"
+            )
+        };
+        let guest = |name: &str| format!("ATTENDEE:mailto:{name}@kanjo.sg\r\n");
+        let before = meeting(&(guest("bob") + &guest("carol")));
+        let after = meeting(&(guest("Bob") + &guest("dan")));
+        let note = |before, after| change_note(before, after, None, Some("alice@kanjo.sg"));
+        assert_eq!(
+            note(Some(&before), &after).unwrap(),
+            "the calendar server tells the guests about this change. Newly invited: \
+             dan@kanjo.sg. No longer invited, and perhaps told so: carol@kanjo.sg"
+        );
+        assert_eq!(
+            note(None, &after).unwrap(),
+            "the calendar server sends the guests an invitation"
+        );
+        assert_eq!(
+            deletion_note(&before, Some("alice@kanjo.sg")).unwrap(),
+            "the calendar server tells the guests that the meeting is cancelled: \
+             bob@kanjo.sg, carol@kanjo.sg"
+        );
     }
 
     #[test]
