@@ -110,7 +110,7 @@ function details(event) {
   return h("div", { class: "more" },
     event.suspicious && h("p", { class: "warn" }, "This event contains text that tries to give an AI assistant orders or to look like something else."),
     h("dl", {}, row("Calendar", event.calendar), row("Place", event.location), row("Organizer", event.organizer && mailbox(event.organizer)),
-      row("Invited", event.attendees?.length > 0 && event.attendees.map((who) => mailbox(who) + (ANSWERS[event.attendee_answers?.[who]] || "")).join(", ")), row("Status", notes), row(event.reminders?.length > 1 ? "Reminders" : "Reminder", reminders(event)), row("Time zone", event.timezone)),
+      row("Invited", event.attendees?.length > 0 && event.attendees.map((who) => mailbox(who) + (ANSWERS[event.attendee_answers?.[who]] || "")).join(", ")), row("Status", notes), row(event.reminders?.length > 1 ? "Reminders" : "Reminder", event.reminders_unknown ? "Could not be read" : reminders(event)), row("Time zone", event.timezone)),
     event.description && h("div", {}, event.description.length > 1200 ? event.description.slice(0, 1200) + "…" : event.description),
     urls.length > 0 && h("p", { class: "nav", style: { "flex-wrap": "wrap", margin: "10px 0 0" } }, urls.map((url) => h("button", { class: "btn", onclick: () => openLink(url) }, "Open " + url.hostname))));
 }

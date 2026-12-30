@@ -33,6 +33,14 @@ pub async fn in_zone<T>(zone: Tz, call: impl Future<Output = T>) -> T {
     CALL_TZ.scope(zone.name(), call).await
 }
 
+/// Runs `work` on a thread for long work, in the time zone of the running call.
+pub async fn on_another_thread<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let zone = default_timezone();
+    tokio::task::spawn_blocking(move || CALL_TZ.sync_scope(zone, work)).await
+}
+
 /// The time zone the running call named, else the configured default, or `UTC`.
 pub fn default_timezone() -> &'static str {
     if let Ok(zone) = CALL_TZ.try_with(|zone| *zone) {

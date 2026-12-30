@@ -224,6 +224,9 @@ pub struct Event {
     /// Minutes before the start; below zero after it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reminders: Vec<i64>,
+    /// The reminders could not be read just now; there may be some.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reminders_unknown: bool,
     /// `RECURRENCE-ID` in RFC 3339 form, for display. `update_occurrence` and
     /// `delete_occurrence` take `recurrence_id_value`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -699,7 +702,7 @@ impl CaldavClient {
             )
             .await?;
         Self::require_success(&response)?;
-        parse_events_xml(&response.body)
+        parse_events(response.body).await
     }
 
     /// Stalwart expands an all-day event to midnight UTC, which reads as 02:00
@@ -743,7 +746,7 @@ impl CaldavClient {
                 )
                 .await?;
             Self::require_success(&response)?;
-            for event in parse_events_xml(&response.body)? {
+            for event in parse_events(response.body).await? {
                 stored.entry(event.href.clone()).or_default().push(event);
             }
         }
@@ -792,11 +795,47 @@ impl CaldavClient {
             )
             .await?;
         Self::require_success(&response)?;
-        parse_events_xml(&response.body)
+        parse_events(response.body).await
+    }
+
+    /// As [`Self::events_with_reminders`], for the window a caller asked for.
+    async fn stored_reminders(
+        &self,
+        token: &str,
+        calendar_href: &str,
+        start: &str,
+        end: &str,
+    ) -> Result<Vec<Event>, CaldavError> {
+        let (start, end) = asked_window(start, end)?;
+        let (from, to) = with_utc_clock(start, end)?;
+        let found = self
+            .events_with_reminders(token, calendar_href, from, to)
+            .await;
+        // As in `query_events`: too much only because more was asked for.
+        if (from, to) == (start, end)
+            || !matches!(
+                found,
+                Err(CaldavError::ResultCapExceeded(_) | CaldavError::ResponseTooLarge)
+            )
+        {
+            return found;
+        }
+        let mut found = Vec::new();
+        for (from, to) in [(start, end), (from, start), (end, to)] {
+            if from < to {
+                found.append(
+                    &mut self
+                        .events_with_reminders(token, calendar_href, from, to)
+                        .await?,
+                );
+            }
+        }
+        Ok(found)
     }
 
     /// The expansion has no reminders, so this asks for the stored events that
-    /// have one, and for no more of them than their times.
+    /// have one, and for no more of them than their times. Without an answer
+    /// the events say that their reminders are not known.
     async fn add_reminders(
         &self,
         token: &str,
@@ -808,29 +847,19 @@ impl CaldavClient {
         if events.is_empty() {
             return Ok(());
         }
-        let (start, end) = asked_window(start, end)?;
-        let (from, to) = with_utc_clock(start, end)?;
         let reminding = match self
-            .events_with_reminders(token, calendar_href, from, to)
+            .stored_reminders(token, calendar_href, start, end)
             .await
         {
-            // As in `query_events`: too much only because more was asked for.
-            Err(CaldavError::ResultCapExceeded(_) | CaldavError::ResponseTooLarge)
-                if (from, to) != (start, end) =>
-            {
-                let mut found = Vec::new();
-                for (from, to) in [(start, end), (from, start), (end, to)] {
-                    if from < to {
-                        found.append(
-                            &mut self
-                                .events_with_reminders(token, calendar_href, from, to)
-                                .await?,
-                        );
-                    }
+            Ok(reminding) => reminding,
+            Err(CaldavError::Unauthorized) => return Err(CaldavError::Unauthorized),
+            Err(error) => {
+                tracing::warn!(%error, "the reminders of a calendar could not be read");
+                for event in events {
+                    event.reminders_unknown = true;
                 }
-                found
+                return Ok(());
             }
-            reminding => reminding?,
         };
         let mut stored: HashMap<String, Vec<Event>> = HashMap::new();
         for event in reminding {
@@ -1770,6 +1799,16 @@ const fn ensure_within_result_cap(count: usize, remedy: &'static str) -> Result<
     Ok(())
 }
 
+/// A long answer is read on another thread, so that other requests do not wait.
+async fn parse_events(xml: String) -> Result<Vec<Event>, CaldavError> {
+    if xml.len() < LONG_ANSWER {
+        return parse_events_xml(&xml);
+    }
+    crate::timezone::on_another_thread(move || parse_events_xml(&xml))
+        .await
+        .unwrap_or_else(|error| Err(CaldavError::Xml(error.to_string())))
+}
+
 fn parse_events_xml(xml: &str) -> Result<Vec<Event>, CaldavError> {
     let xml = strip_illegal_xml_chars(xml);
     let document = Document::parse(&xml).map_err(|e| CaldavError::Xml(e.to_string()))?;
@@ -1797,6 +1836,9 @@ fn parse_events_xml(xml: &str) -> Result<Vec<Event>, CaldavError> {
     events.sort_by(|left, right| left.start.cmp(&right.start));
     Ok(events)
 }
+
+/// Read in a few milliseconds.
+const LONG_ANSWER: usize = 256 * 1024;
 
 const UTC_MIDNIGHT: &str = "T00:00:00Z";
 
@@ -3084,6 +3126,7 @@ fn event_from_lines(lines: &[String], href: String) -> Event {
         href,
         calendar: None,
         description_shortened: false,
+        reminders_unknown: false,
         suspicious,
         etag: None,
         uid: property("UID").map(|(_, value)| unescape_ical(value)),
@@ -6989,6 +7032,55 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, CaldavError::SchedulingRefused(_)));
         server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_list_without_its_reminders_says_so() {
+        let server = MockServer::start().await;
+        let object = "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
+             <d:response><d:href>/dav/cal/u/a.ics</d:href><d:propstat><d:prop><c:calendar-data>\
+             BEGIN:VCALENDAR\nBEGIN:VEVENT\nDTSTART:20270601T090000Z\nEND:VEVENT\nEND:VCALENDAR\n\
+             </c:calendar-data></d:prop></d:propstat></d:response></d:multistatus>";
+        for (asked, answer) in [
+            ("VALARM", ResponseTemplate::new(500)),
+            (
+                "c:expand",
+                ResponseTemplate::new(207).set_body_string(object),
+            ),
+        ] {
+            Mock::given(method("REPORT"))
+                .and(body_string_contains(asked))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+        }
+        let events = CaldavClient::new(&server.uri(), None)
+            .unwrap()
+            .list_events("token", Some("/dav/cal/u/"), "2027-06-01", "2027-06-02")
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].reminders_unknown);
+    }
+
+    #[tokio::test]
+    async fn a_long_answer_is_read_in_the_zone_of_the_call() {
+        let notes = "x".repeat(LONG_ANSWER);
+        let xml = format!(
+            "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:response>\
+             <d:href>/a.ics</d:href><d:propstat><d:prop><c:calendar-data>BEGIN:VCALENDAR\n\
+             BEGIN:VEVENT\nDTSTART:20270601T090000\nDESCRIPTION:{notes}\nEND:VEVENT\nEND:VCALENDAR\n\
+             </c:calendar-data></d:prop></d:propstat></d:response></d:multistatus>"
+        );
+        let zone = chrono_tz::Asia::Singapore;
+        let direct = crate::timezone::in_zone(zone, async { parse_events_xml(&xml) })
+            .await
+            .unwrap();
+        let read = crate::timezone::in_zone(zone, parse_events(xml.clone()))
+            .await
+            .unwrap();
+        assert_eq!(read[0].start, direct[0].start);
+        assert_eq!(read.len(), 1);
     }
 
     /// As Stalwart 1.2.4 answers: every instance at midnight UTC, whether it

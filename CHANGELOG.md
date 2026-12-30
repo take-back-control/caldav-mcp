@@ -5,6 +5,11 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 ## [Unreleased]
 
+### Changed
+
+- When the reminders of a calendar cannot be read, its events are listed all the same and have `reminders_unknown`. Before, the whole list failed.
+- A very long list is read without holding up other requests.
+
 ### Fixed
 
 - `update_occurrence` can move a series to another day from a date on whose time was changed before. Before, it refused.
