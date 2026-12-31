@@ -22,6 +22,8 @@ semantic versioning. Versions before 0.4.0 were not published here.
 
 - `recurrence_id_value` has the same form after a change as in lists.
 - `get_event_raw` gives the times in `components` on the clock of the event, no longer in UTC.
+- `create_event`, `update_event` and `update_occurrence` call the time zone `time_zone`, like the tools that read. `timezone` still works.
+- `create_event` says how guests of a series with moved dates get only one invitation.
 - Lists of events are read faster.
 - `update_occurrence` and `delete_occurrence` no longer ask for `send_scheduling_messages` when nobody gets mail anyway.
 - When the reminders of a calendar cannot be read, its events are listed all the same and have `reminders_unknown`. Before, the whole list failed.

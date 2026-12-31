@@ -2516,7 +2516,7 @@ fn master_at(
 fn unreadable_start() -> CaldavError {
     CaldavError::InvalidInput(
         "cannot read the start of this series; its time zone may be unknown. Give the series a \
-         known one first: update_event with its `start`, `end` and `timezone`"
+         known one first: update_event with its `start`, `end` and `time_zone`"
             .to_owned(),
     )
 }
@@ -3491,7 +3491,7 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
     } {
         return Err(CaldavError::InvalidInput(
             "cannot read the stored start or end of this event; its time zone may be unknown. \
-             To change it, send `start`, `end` and `timezone` together"
+             To change it, send `start`, `end` and `time_zone` together"
                 .to_owned(),
         ));
     }
@@ -8403,7 +8403,7 @@ mod tests {
             };
             let error = patch_ics(ics, &patch).unwrap_err().to_string();
             assert!(
-                error.contains("send `start`, `end` and `timezone`"),
+                error.contains("send `start`, `end` and `time_zone`"),
                 "{error}"
             );
         }

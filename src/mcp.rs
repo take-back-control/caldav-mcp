@@ -518,6 +518,8 @@ fn listed(mut events: Vec<Event>, email: Option<&str>) -> EventsResult {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+// Strict, so that the earlier `timezone` passes the check of the names.
+#[serde(deny_unknown_fields)]
 struct CreateEventParams {
     /// Calendar href returned by `list_calendars`.
     calendar_href: String,
@@ -531,7 +533,7 @@ struct CreateEventParams {
     /// IANA timezone for offset-free local timestamps. Defaults to the server
     /// default time zone (`CALDAV_MCP_DEFAULT_TZ`, UTC unless set). A
     /// recurring event repeats at the local time of this zone.
-    #[serde(default = "default_timezone")]
+    #[serde(rename = "time_zone", alias = "timezone", default = "default_timezone")]
     timezone: String,
     /// Notes for the event, as plain text.
     #[serde(default)]
@@ -562,6 +564,8 @@ struct CreateEventParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+// Strict, so that the earlier `timezone` passes the check of the names.
+#[serde(deny_unknown_fields)]
 struct UpdateEventParams {
     /// Event href returned by `list_events` or `search_events`.
     event_href: String,
@@ -582,9 +586,9 @@ struct UpdateEventParams {
     /// stored with the event. All-day events and events stored in UTC or with
     /// an unknown zone name use the server default. A
     /// recurring event repeats at the local time of this zone; to move an
-    /// existing series to another zone, send `start` and `end` too. `timezone`
+    /// existing series to another zone, send `start` and `end` too. `time_zone`
     /// alone changes nothing.
-    #[serde(default)]
+    #[serde(default, rename = "time_zone", alias = "timezone")]
     timezone: Option<String>,
     /// Empty string clears the field; omission preserves it.
     #[serde(default)]
@@ -743,6 +747,8 @@ struct DeleteOccurrenceParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+// Strict, so that the earlier `timezone` passes the check of the names.
+#[serde(deny_unknown_fields)]
 struct UpdateOccurrenceParams {
     /// Href of the event, as returned in `href` by `list_events`.
     event_href: String,
@@ -765,7 +771,7 @@ struct UpdateOccurrenceParams {
     end: Option<String>,
     /// IANA timezone for offset-free `start` and `end`. Defaults to the zone
     /// of the series.
-    #[serde(default)]
+    #[serde(default, rename = "time_zone", alias = "timezone")]
     timezone: Option<String>,
     /// Empty string clears the field.
     #[serde(default)]
@@ -1119,7 +1125,7 @@ impl CaldavMcpService {
     }
 
     #[tool(
-        description = "Create an event in a calendar. Offset-free date-times without `timezone` use the server default time zone (see whoami); all-day event ends are exclusive. `attendees` are invited by mail, which cannot be recalled; `note` says whether they are.",
+        description = "Create an event in a calendar. Offset-free date-times without `time_zone` use the server default time zone (see whoami); all-day event ends are exclusive. `attendees` are invited by mail, which cannot be recalled; `note` says whether they are. For a series with moved or left out dates, add the attendees with update_event once the dates are right: then they get one invitation.",
         annotations(
             title = "Create event",
             read_only_hint = false,
@@ -1788,6 +1794,45 @@ impl ServerHandler for CaldavMcpService {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_time_zone_has_one_name_and_the_earlier_one_works() {
+        let tool = |name: &str| CaldavMcpService::caldav_router().get(name).cloned();
+        for (name, fields) in [
+            (
+                "create_event",
+                vec!["calendar_href", "summary", "start", "end"],
+            ),
+            ("update_event", vec!["event_href"]),
+            ("update_occurrence", vec!["event_href", "recurrence_id"]),
+        ] {
+            let tool = tool(name).unwrap();
+            let shown = &tool.input_schema["properties"];
+            assert!(shown.get("time_zone").is_some() && shown.get("timezone").is_none());
+            let mut given = serde_json::Map::new();
+            for field in fields {
+                given.insert(field.to_owned(), "x".into());
+            }
+            given.insert("timezone".to_owned(), "Asia/Singapore".into());
+            assert!(crate::missing::wrong_arguments(Some(&tool), Some(&given)).is_none());
+            let zone = match name {
+                "create_event" => {
+                    let read: CreateEventParams = serde_json::from_value(given.into()).unwrap();
+                    Some(read.timezone)
+                }
+                "update_event" => {
+                    let read: UpdateEventParams = serde_json::from_value(given.into()).unwrap();
+                    read.timezone
+                }
+                _ => {
+                    let read: UpdateOccurrenceParams =
+                        serde_json::from_value(given.into()).unwrap();
+                    read.timezone
+                }
+            };
+            assert_eq!(zone.as_deref(), Some("Asia/Singapore"));
+        }
+    }
 
     #[test]
     fn a_list_shortens_long_descriptions_between_words() {
