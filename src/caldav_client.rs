@@ -3016,27 +3016,11 @@ fn event_components(lines: &[String]) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// The addresses of an `ORGANIZER` or `ATTENDEE`: its value, and `EMAIL`,
-/// which some servers add to a value that is no address.
-fn calendar_addresses(line: &str) -> Vec<String> {
-    let Some((head, value)) = split_property(line) else {
-        return Vec::new();
-    };
-    parameter_value(head, "EMAIL")
-        .into_iter()
-        .map(ToOwned::to_owned)
-        .chain([strip_mailto(&unescape_ical(value))])
-        .collect()
-}
-
 /// Who organizes `event`, unless that is the signed-in user.
 fn other_organizer(event: &[String], patch: &EventPatch) -> Option<String> {
-    let addresses = calendar_addresses(properties(event, "ORGANIZER").first()?);
+    let organizer = invitation::address(properties(event, "ORGANIZER").first()?);
     let user = patch.user.as_deref().unwrap_or_default().trim();
-    if addresses.iter().any(|one| one.eq_ignore_ascii_case(user)) {
-        return None;
-    }
-    addresses.into_iter().next()
+    (!organizer.eq_ignore_ascii_case(user)).then_some(organizer)
 }
 
 /// Without `RSVP` some calendar programs show the guest no way to answer. `user`
@@ -3083,19 +3067,13 @@ fn ask_guests_again(lines: &mut Vec<String>, start: usize, patch: &EventPatch) {
     let event = direct_event_properties(&component_lines(lines, start));
     let guests = properties(&event, "ATTENDEE");
     let organizer = properties(&event, "ORGANIZER");
-    let Some(organizer) = organizer.first().map(|line| calendar_addresses(line)) else {
+    let Some(organizer) = organizer.first().map(|line| invitation::address(line)) else {
         return;
     };
     if guests.is_empty() || other_organizer(&event, patch).is_some() {
         return;
     }
-    let is_organizer = |line: &String| {
-        calendar_addresses(line).iter().any(|one| {
-            organizer
-                .iter()
-                .any(|other| other.eq_ignore_ascii_case(one))
-        })
-    };
+    let is_organizer = |line: &String| invitation::address(line).eq_ignore_ascii_case(&organizer);
     let asked = guests
         .iter()
         .map(|line| {
@@ -3126,8 +3104,7 @@ fn guest_refusal(ics: &str, patch: &EventPatch) -> Option<CaldavError> {
     // Someone who is not listed may be the organizer under another address.
     let is_guest = properties(&event, "ATTENDEE")
         .iter()
-        .flat_map(|line| calendar_addresses(line))
-        .any(|address| address.eq_ignore_ascii_case(user));
+        .any(|line| invitation::address(line).eq_ignore_ascii_case(user));
     is_guest.then(|| {
         CaldavError::InvalidInput(format!(
             "{organizer} organizes this meeting, and only the organizer can change its time, \
@@ -3639,11 +3616,8 @@ fn apply_patch(ics: &str, patch: &EventPatch) -> Result<String, CaldavError> {
         }
         replace_event_property(&mut lines, "ATTENDEE", values);
         if let Some(organizer) = organizer {
-            let is_other = |line: &String| {
-                !calendar_addresses(line)
-                    .iter()
-                    .any(|one| one.eq_ignore_ascii_case(organizer))
-            };
+            let is_other =
+                |line: &String| !invitation::address(line).eq_ignore_ascii_case(organizer);
             if event_components(&lines)
                 .iter()
                 .flat_map(|component| properties(component, "ORGANIZER"))
@@ -6460,6 +6434,10 @@ mod tests {
             let ics = ics.replace(plain, &listed);
             patch_ics(&ics, &moved("alice@example.org")).unwrap();
         }
+        // The sender writes `EMAIL` too, and mail goes to the value.
+        let posing = "ORGANIZER;EMAIL=bob@example.org:mailto:alice@example.org";
+        let posing = ics.replace(plain, posing);
+        assert!(patch_ics(&posing, &moved("bob@example.org")).is_err());
         let ics = ics.replace("RSVP=TRUE:mailto:bob@", "RSVP=TRUE:Mailto:bob%40");
         assert!(patch_ics(&ics, &moved("bob@example.org")).is_err());
     }

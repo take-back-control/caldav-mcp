@@ -1208,6 +1208,9 @@ impl CaldavMcpService {
         let mut result = async {
             self.rate_limit_check(&ctx, Category::Write)?;
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let email = self
+                .own_email(&token.0, Some(&params.event_href), identity.as_ref())
+                .await?;
             let mut event = self
                 .caldav
                 .update_event(
@@ -1233,7 +1236,7 @@ impl CaldavMcpService {
                 )
                 .await
                 .map_err(map_caldav_err)?;
-            mark_unanswered(&mut event, email_of(identity.as_ref()));
+            mark_unanswered(&mut event, email);
             written_result(event)
         }
         .instrument(span.clone())
@@ -1279,9 +1282,12 @@ impl CaldavMcpService {
                 .get_event_raw(&token.0, &params.event_href)
                 .await
                 .map_err(map_caldav_err)?;
+            let email = self
+                .own_email(&token.0, Some(&params.event_href), identity.as_ref())
+                .await?;
             for event in &mut components {
                 crate::caldav_client::show_in_own_zone(event);
-                mark_unanswered(event, email_of(identity.as_ref()));
+                mark_unanswered(event, email);
             }
             let count = components.len();
             let mut raw = RawEventResult {
@@ -1378,6 +1384,9 @@ impl CaldavMcpService {
                 ));
             }
             let token = token_from_ctx(&ctx).ok_or_else(missing_token_err)?;
+            let email = self
+                .own_email(&token.0, Some(&params.event_href), identity.as_ref())
+                .await?;
             let (href, id) = (&params.event_href, &params.recurrence_id);
             let (etag, mail) = (params.etag.as_deref(), params.send_scheduling_messages);
             let mut event = if params.and_later {
@@ -1390,7 +1399,7 @@ impl CaldavMcpService {
                     .await
             }
             .map_err(map_caldav_err)?;
-            mark_unanswered(&mut event, email_of(identity.as_ref()));
+            mark_unanswered(&mut event, email);
             written_result(event)
         }
         .instrument(span.clone())

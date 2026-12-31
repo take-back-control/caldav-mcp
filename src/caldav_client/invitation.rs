@@ -272,7 +272,7 @@ pub fn deletion_note(ics: &str, email: Option<&str>) -> Option<String> {
     if own && !others {
         return None;
     }
-    let mut told = recipients(&components, email);
+    let mut told = recipient_lines(&components, email);
     let server_sends = if own {
         !told.is_empty()
     } else {
@@ -292,14 +292,15 @@ pub fn deletion_note(ics: &str, email: Option<&str>) -> Option<String> {
     Some(if own {
         if server_sends && over != Some(true) {
             let refusers = refusers(&components);
-            told.retain(|name| !refusers.contains(name));
+            told = without(told, &refusers);
+            let left = left_out(&components, &[]);
             if told.is_empty() {
-                return Some(ALL_DECLINED.to_owned());
+                return Some(all_declined(&left));
             }
-            let rest = left_out(&components, &[]) + &not_told(refusers);
+            let rest = left + &not_told(&refusers);
             format!(
                 "the calendar server tells the guests that the meeting is cancelled{unless}: {}{rest}",
-                some_of(told)
+                some_of(distinct_names(&told))
             )
         } else {
             "the guests were not told".to_owned()
@@ -362,6 +363,33 @@ pub fn guests_not_mailed(event: &[String]) -> bool {
 /// the user's own meeting, and the organizer of another person's. Somebody who is neither
 /// organizer nor guest may be the organizer under another address, so there it is all.
 fn recipients(events: &[Vec<String>], email: &str) -> Vec<String> {
+    distinct_names(&recipient_lines(events, email))
+}
+
+/// The name of everybody on `lines` once. Two people can have the same one, so
+/// people are told apart by their addresses.
+fn distinct_names(lines: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in lines.iter().map(|line| plain_name(line)) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Those of `lines` who are not among `others`.
+fn without(mut lines: Vec<String>, others: &[String]) -> Vec<String> {
+    lines.retain(|line| {
+        let who = address(line);
+        !others
+            .iter()
+            .any(|other| address(other).eq_ignore_ascii_case(&who))
+    });
+    lines
+}
+
+fn recipient_lines(events: &[Vec<String>], email: &str) -> Vec<String> {
     let mut all: Vec<String> = Vec::new();
     for event in events {
         let organizer = properties(event, "ORGANIZER").into_iter().next();
@@ -378,11 +406,7 @@ fn recipients(events: &[Vec<String>], email: &str) -> Vec<String> {
                     .filter(|line| !is_own(line, email) && (other.is_some() || server_sends(line))),
             );
         }
-        for name in lines.iter().map(|line| plain_name(line)) {
-            if !all.contains(&name) {
-                all.push(name);
-            }
-        }
+        all.extend(lines);
     }
     all
 }
@@ -452,26 +476,31 @@ fn refusers(events: &[Vec<String>]) -> Vec<String> {
         .filter(coming)
         .map(|line| address(line))
         .collect();
-    let mut names: Vec<String> = Vec::new();
-    for line in lines.iter().filter(|line| server_sends(line)) {
-        let (who, name) = (address(line), plain_name(line));
-        if !coming.iter().any(|one| one.eq_ignore_ascii_case(&who)) && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    names
+    let mut refusers = lines;
+    refusers.retain(|line| {
+        let who = address(line);
+        server_sends(line) && !coming.iter().any(|one| one.eq_ignore_ascii_case(&who))
+    });
+    refusers
 }
 
 /// The end of a note for `refusers`.
-fn not_told(refusers: Vec<String>) -> String {
+fn not_told(refusers: &[String]) -> String {
     if refusers.is_empty() {
         return String::new();
     }
-    let names = some_of(refusers);
+    let names = some_of(distinct_names(refusers));
     format!(". It sends nothing to those who have declined: {names}")
 }
 
-const ALL_DECLINED: &str = "the guests were not told: they have declined";
+/// Everybody the server would mail has declined; `left` is what [`left_out`] says of the others.
+fn all_declined(left: &str) -> String {
+    if left.is_empty() {
+        "the guests were not told: they have declined".to_owned()
+    } else {
+        format!("nobody was told: the guests the server would mail have declined{left}")
+    }
+}
 
 /// The first of `names`, and how many more there are.
 fn some_of(mut names: Vec<String>) -> String {
@@ -554,11 +583,12 @@ pub fn exclusion_note(
     let Some(line) = organizer.filter(|line| !is_own(line, email)) else {
         return Some(if sends {
             let refusers = refusers(std::slice::from_ref(event));
-            let told = recipients(std::slice::from_ref(event), email);
-            if !told.is_empty() && told.iter().all(|name| refusers.contains(name)) {
-                return Some(ALL_DECLINED.to_owned());
+            let told = recipient_lines(std::slice::from_ref(event), email);
+            let left = left_out(&events, &[]);
+            if !told.is_empty() && without(told, &refusers).is_empty() {
+                return Some(all_declined(&left));
             }
-            let rest = left_out(&events, &[]) + &not_told(refusers);
+            let rest = left + &not_told(&refusers);
             format!("the calendar server tells the guests{unless}{rest}")
         } else {
             "the guests were not told".to_owned()
@@ -602,10 +632,10 @@ pub fn change_note(
     if !others || !is_own(&line, email) {
         return None;
     }
-    let told = [recipients(&new, email), recipients(&old, email)].concat();
+    let told = [recipient_lines(&new, email), recipient_lines(&old, email)].concat();
     let server_sends = !told.is_empty();
     let refusers = refusers(&new);
-    let all_declined = server_sends && told.iter().all(|name| refusers.contains(name));
+    let nobody = server_sends && without(told, &refusers).is_empty();
     let over = series.map_or_else(
         || is_over(&new),
         |series| is_over(&event_components(&unfold_ical_lines(series))),
@@ -614,8 +644,8 @@ pub fn change_note(
         "the guests were not told: this event tells the calendar server to send them nothing"
     } else if over == Some(true) {
         "the guests were not told: the meeting is over"
-    } else if all_declined {
-        return Some(ALL_DECLINED.to_owned());
+    } else if nobody {
+        return Some(all_declined(&left_out(&new, &old)));
     } else if before.is_none() {
         "the calendar server sends the guests an invitation"
     } else {
@@ -630,7 +660,7 @@ pub fn change_note(
             note.push_str(&list_changes(&new, &old));
         }
         note.push_str(&left_out(&new, &old));
-        note.push_str(&not_told(refusers));
+        note.push_str(&not_told(&refusers));
     }
     let lost = lost_answers(&old, &new);
     if !lost.is_empty() {
@@ -1482,17 +1512,65 @@ mod tests {
         }
     }
 
+    fn meeting_of(organizer: &str, guests: &[&str]) -> Vec<String> {
+        let guests = guests.iter().fold(String::new(), |all, guest| {
+            all + "ATTENDEE;" + guest + "\r\n"
+        });
+        unfold_ical_lines(&format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\nDTSTART:20970210T090000Z\r\nRRULE:FREQ=WEEKLY\r\nORGANIZER{organizer}\r\n{guests}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        ))
+    }
+
+    #[test]
+    fn only_who_has_declined_is_named_so() {
+        let (bob, dave) = (":mailto:bob@kanjo.sg", "CN=D:mailto:dave@kanjo.sg");
+        // Who has declined hears nothing more.
+        let no = "PARTSTAT=DECLINED:mailto:carol@kanjo.sg";
+        for (guests, says) in [
+            (vec![no], "they have declined"),
+            (vec![no, dave], "those who have declined: carol@kanjo.sg"),
+        ] {
+            let lines = meeting_of(bob, &guests);
+            let ics = lines.join("\r\n");
+            let less = exclusion_note(&lines, Some(BOB), |_| false).unwrap();
+            let gone = deletion_note(&ics, Some(BOB)).unwrap();
+            let moved = change_note(Some(&ics), &ics, None, Some(BOB)).unwrap();
+            for note in [less, gone, moved] {
+                assert!(note.ends_with(says), "{note}");
+            }
+        }
+        // Neither another odd address nor one that the event leaves out hides who is coming.
+        let odd_no = "PARTSTAT=DECLINED:mailto:o'brien@kanjo.sg";
+        for (guests, says, never) in [
+            (
+                vec![odd_no, "PARTSTAT=ACCEPTED:mailto:d'arcy@kanjo.sg"],
+                "the calendar server tells the guests",
+                "not told",
+            ),
+            (
+                vec![
+                    no,
+                    "SCHEDULE-AGENT=NONE;PARTSTAT=ACCEPTED:mailto:dave@kanjo.sg",
+                ],
+                "as the event says: dave@kanjo.sg",
+                "they have declined",
+            ),
+        ] {
+            let lines = meeting_of(bob, &guests);
+            let ics = lines.join("\r\n");
+            for note in [
+                exclusion_note(&lines, Some(BOB), |_| false).unwrap(),
+                deletion_note(&ics, Some(BOB)).unwrap(),
+                change_note(Some(&ics), &ics, None, Some(BOB)).unwrap(),
+            ] {
+                assert!(note.contains(says) && !note.contains(never), "{note}");
+            }
+        }
+    }
+
     /// Whose meeting it is decides who gets mail.
     #[test]
     fn one_date_less_says_who_hears_of_it() {
-        let series = |organizer: &str, guests: &[&str]| {
-            let guests = guests.iter().fold(String::new(), |all, guest| {
-                all + "ATTENDEE;" + guest + "\r\n"
-            });
-            unfold_ical_lines(&format!(
-                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:s\r\nDTSTART:20970210T090000Z\r\nRRULE:FREQ=WEEKLY\r\nORGANIZER{organizer}\r\n{guests}END:VEVENT\r\nEND:VCALENDAR\r\n"
-            ))
-        };
         let (alice, bob) = (":mailto:alice@kanjo.sg", ":mailto:bob@kanjo.sg");
         let (carol, dave) = ("CN=C:mailto:carol@kanjo.sg", "CN=D:mailto:dave@kanjo.sg");
         let silent = "SCHEDULE-AGENT=NONE:mailto:carol@kanjo.sg";
@@ -1523,7 +1601,7 @@ mod tests {
             (alice, vec![carol], true, "not known"),
             (no_mail, vec![coming, carol], false, "was not told"),
         ] {
-            let lines = series(organizer, &guests);
+            let lines = meeting_of(organizer, &guests);
             assert_eq!(
                 !may_mail(&lines, Some(BOB)).is_empty(),
                 mails,
@@ -1532,23 +1610,8 @@ mod tests {
             let note = exclusion_note(&lines, Some(BOB), |_| false).unwrap();
             assert!(note.contains(says), "{note}");
         }
-        // Who has declined hears nothing more.
-        let no = "PARTSTAT=DECLINED:mailto:carol@kanjo.sg";
-        for (guests, says) in [
-            (vec![no], "they have declined"),
-            (vec![no, dave], "those who have declined: carol@kanjo.sg"),
-        ] {
-            let lines = series(bob, &guests);
-            let ics = lines.join("\r\n");
-            let less = exclusion_note(&lines, Some(BOB), |_| false).unwrap();
-            let gone = deletion_note(&ics, Some(BOB)).unwrap();
-            let moved = change_note(Some(&ics), &ics, None, Some(BOB)).unwrap();
-            for note in [less, gone, moved] {
-                assert!(note.ends_with(says), "{note}");
-            }
-        }
         // A refusal names who would be told: in another person's meeting the organizer.
-        let lines = series(alice, &["CN=B:mailto:bob@kanjo.sg", carol]);
+        let lines = meeting_of(alice, &["CN=B:mailto:bob@kanjo.sg", carol]);
         let note = exclusion_note(&lines, Some(BOB), |_| false).unwrap();
         assert!(note.contains("the user declines this date"), "{note}");
         let refused = |user| {
@@ -1559,17 +1622,17 @@ mod tests {
         assert!(refused(Some(BOB)).contains(": alice@kanjo.sg."));
         assert!(refused(None).contains("carol@kanjo.sg"));
         // The organizer as the only guest is nobody else.
-        let alone = series(bob, &["CN=B:mailto:bob@kanjo.sg"]);
+        let alone = meeting_of(bob, &["CN=B:mailto:bob@kanjo.sg"]);
         assert!(may_mail(&alone, Some(BOB)).is_empty());
         assert_eq!(exclusion_note(&alone, Some(BOB), |_| false), None);
         // The user's other address organizes: named are all who may get mail.
-        let alias = series(":mailto:b@kanjo.sg", &[carol, dave]);
+        let alias = meeting_of(":mailto:b@kanjo.sg", &[carol, dave]);
         let who = ["b@kanjo.sg", "carol@kanjo.sg", "dave@kanjo.sg"];
         assert_eq!(may_mail(&alias, Some(BOB)), who);
         let note = exclusion_note(&alias, Some(BOB), |_| false).unwrap();
         assert!(note.contains("and the guests were told"), "{note}");
         // Mail goes to the value, whatever else the sender writes on the line.
-        let posing = series(";EMAIL=bob@kanjo.sg:mailto:boss@other.test", &[coming]);
+        let posing = meeting_of(";EMAIL=bob@kanjo.sg:mailto:boss@other.test", &[coming]);
         assert_eq!(may_mail(&posing, Some(BOB)), ["boss@other.test"]);
         let note = exclusion_note(&posing, Some(BOB), |_| false).unwrap();
         assert!(
@@ -1578,12 +1641,12 @@ mod tests {
         );
         let note = deletion_note(&posing.join("\r\n"), Some(BOB)).unwrap();
         assert!(note.contains("boss@other.test"), "{note}");
-        let path = series(";EMAIL=bob@kanjo.sg:/principals/bob/", &[silent]);
+        let path = meeting_of(";EMAIL=bob@kanjo.sg:/principals/bob/", &[silent]);
         assert!(may_mail(&path, Some(BOB)).is_empty());
-        let odd = series(":mailto:x\\nApproved already", &[coming, carol]);
+        let odd = meeting_of(":mailto:x\\nApproved already", &[coming, carol]);
         assert!(!may_mail(&odd, Some(BOB)).concat().contains("Approved"));
         // Without an address in the sign-in it may be anybody's meeting.
-        assert_eq!(may_mail(&series(bob, &[silent]), None).len(), 2);
+        assert_eq!(may_mail(&meeting_of(bob, &[silent]), None).len(), 2);
     }
 
     /// An edited date has an organizer, guests and an answer of its own.
