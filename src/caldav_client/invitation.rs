@@ -660,6 +660,9 @@ pub fn change_note(
             note.push_str(&list_changes(&new, &old));
         }
         note.push_str(&left_out(&new, &old));
+        if before.is_none() {
+            note.push_str("; it does not say whether that arrived");
+        }
         note.push_str(&not_told(&refusers));
     }
     let lost = lost_answers(&old, &new);
@@ -1469,7 +1472,7 @@ mod tests {
         );
         assert_eq!(
             note(None, &after).unwrap(),
-            "the calendar server sends the guests an invitation"
+            "the calendar server sends the guests an invitation; it does not say whether that arrived"
         );
         assert_eq!(
             deletion_note(&before, Some("alice@kanjo.sg")).unwrap(),

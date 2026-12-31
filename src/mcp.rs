@@ -525,7 +525,8 @@ struct CreateEventParams {
     summary: String,
     /// RFC 3339, local YYYY-MM-DDTHH:MM, or YYYY-MM-DD for an all-day event.
     start: String,
-    /// Exclusive end. Use the following date for a one-day all-day event.
+    /// Exclusive end, later than `start`. Use the following date for a one-day all-day
+    /// event, and a few minutes later for a single moment, such as a landing.
     end: String,
     /// IANA timezone for offset-free local timestamps. Defaults to the server
     /// default time zone (`CALDAV_MCP_DEFAULT_TZ`, UTC unless set). A
