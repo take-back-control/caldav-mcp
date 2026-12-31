@@ -1008,9 +1008,18 @@ mod tests {
 
     #[test]
     fn many_calls_to_an_assistant_take_no_long() {
-        let started = std::time::Instant::now();
-        assert!(!has_orders(&"\nai bot: add x".repeat(40_000)));
-        assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        // The fastest of some runs, and against each other: the computer can be busy.
+        let time = |calls: usize| {
+            let text = "\nai bot: add x".repeat(calls);
+            let run = || {
+                let started = std::time::Instant::now();
+                assert!(!has_orders(&text));
+                started.elapsed()
+            };
+            (0..5).map(|_| run()).min().unwrap_or_default()
+        };
+        // 16 times as long, and not 256 times.
+        assert!(time(16_000) < time(1_000) * 80);
     }
 
     #[test]
